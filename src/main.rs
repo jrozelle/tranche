@@ -231,6 +231,8 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
         tokio::spawn(resolver.clone().cover_trickle(database.clone(), std::time::Duration::from_secs(pace)));
         // Fiches détaillées des libraires (résumé, format, dimensions) : un appel toutes les 6 s.
         tokio::spawn(libraires::details_trickle(database.clone(), resolver.http.clone(), std::time::Duration::from_secs(6)));
+        // Séries jamais passées par la BnF : une toutes les 3 minutes.
+        tokio::spawn(series::refresh_trickle(database.clone(), resolver.http.clone(), std::time::Duration::from_secs(180)));
     }
     match resolve::with_db(&database, |c| resolve::align_all_types(c)).await {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : type aligné sur sa série")),

@@ -7,6 +7,7 @@
 
 use crate::{bnf, db, resolve, wikidata};
 use anyhow::Result;
+use rusqlite::OptionalExtension;
 
 pub struct Report {
     pub series: String,
@@ -29,6 +30,48 @@ fn publisher_words(publishers: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Tâche de fond : une série possédée jamais mise à jour (importée, ou née d'une fiche Google sans tomes) passe par
+/// la BnF toutes les `pace`, la plus ancienne d'abord. Ses tomes apprennent leurs titres, et les livres seuls qui les
+/// portent s'y rangent. Au premier refus (la BnF bloque toute l'adresse au-delà de quelques dizaines d'appels), pause
+/// d'une heure.
+pub async fn refresh_trickle(database: db::Db, http: reqwest::Client, pace: std::time::Duration) {
+    loop {
+        let next: Option<(String, String)> = resolve::with_db(&database, |c| {
+            Ok(c.query_row(
+                "SELECT s.id, s.name FROM series s
+                  WHERE s.deleted_at IS NULL AND s.refreshed_at IS NULL
+                    AND EXISTS (SELECT 1 FROM series_entry e
+                                  JOIN series_entry_edition l ON l.entry_id = e.id AND l.deleted_at IS NULL
+                                  JOIN copy k ON k.edition_id = l.edition_id AND k.deleted_at IS NULL
+                                 WHERE e.series_id = s.id AND e.deleted_at IS NULL)
+                  ORDER BY s.created_at LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })
+        .await
+        .unwrap_or(None);
+        let pause = match next {
+            None => pace * 10,
+            Some((id, name)) => match refresh(&database, &http, &id).await {
+                Ok(r) => {
+                    tracing::info!("série « {name} » mise à jour en tâche de fond : {} tomes connus", r.entries);
+                    for p in resolve::with_db(&database, |c| crate::api::reconcile_titles(c)).await.unwrap_or_default() {
+                        tracing::info!("{p}");
+                    }
+                    pace
+                }
+                Err(e) => {
+                    tracing::warn!("série « {name} » : {e:#} ; reprise dans une heure");
+                    std::time::Duration::from_secs(3600)
+                }
+            },
+        };
+        tokio::time::sleep(pause).await;
+    }
 }
 
 pub async fn refresh(database: &db::Db, http: &reqwest::Client, series_id: &str) -> Result<Report> {
