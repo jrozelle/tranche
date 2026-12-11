@@ -2,7 +2,7 @@
 // Le téléphone garde tout : le verdict en magasin ne dépend jamais du réseau.
 
 const DB_NAME = 'tranche';
-const DB_VERSION = 2; // 2 : read_mark (livres lus)
+const DB_VERSION = 3; // 2 : read_mark (livres lus) ; 3 : synchro complète forcée (marques manquées en v2)
 export const TABLES = ['edition', 'contributor', 'edition_contributor', 'series', 'series_entry', 'series_entry_edition', 'copy', 'read_mark'];
 
 let dbp;
@@ -24,12 +24,15 @@ function open() {
     const timer = setTimeout(fallback, 3000);
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
+      req.onupgradeneeded = (e) => {
         const db = req.result;
         // Montée de version : seules les tables qui manquent sont créées (la copie locale et la file restent).
         for (const t of TABLES) if (!db.objectStoreNames.contains(t)) db.createObjectStore(t, { keyPath: 'id' });
         if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
         if (!db.objectStoreNames.contains('outbox')) db.createObjectStore('outbox', { keyPath: 'op_id' });
+        // Nouvelle version de la base (souvent : une table de plus) : synchro complète. Une version précédente de l'app
+        // a pu recevoir ces lignes sans les garder, tout en notant « synchronisé jusqu'ici ».
+        if (e.oldVersion > 0) req.transaction.objectStore('meta').delete('since');
       };
       req.onsuccess = () => {
         clearTimeout(timer);
