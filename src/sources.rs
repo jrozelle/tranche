@@ -26,7 +26,8 @@ pub async fn google_books(http: &reqwest::Client, isbn13: &str) -> Result<Option
         .get("https://www.googleapis.com/books/v1/volumes")
         .timeout(SOURCE_TIMEOUT)
         .query(&[("q", format!("isbn:{isbn13}"))]);
-    if let Ok(key) = std::env::var("TRANCHE_GOOGLE_KEY") {
+    // Une variable vide (compose : `${TRANCHE_GOOGLE_KEY:-}`) n'est pas une clé : Google la refuse.
+    if let Some(key) = std::env::var("TRANCHE_GOOGLE_KEY").ok().filter(|k| !k.trim().is_empty()) {
         req = req.query(&[("key", key)]);
     }
     let v: Value = req.send().await?.error_for_status()?.json().await?;
