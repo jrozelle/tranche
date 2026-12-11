@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=29';
-import * as sync from './sync.js?v=29';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=29';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=29';
+import * as store from './store.js?v=30';
+import * as sync from './sync.js?v=30';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=30';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=30';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -360,6 +360,8 @@ async function reload() {
     assoc = assocFromRoute(route.query);
     if (assoc) renderAssocBar();
   }
+  // Rafale : une fiche arrivée par la synchro met à jour le titre et le compte de la barre.
+  if (tab === 'scan' && mode === 'inventaire' && !assoc) updateInventoryBar();
   if (view) view.scrollTop = top;
   for (const s of $$('.strip[data-strip]')) if (strips.has(s.dataset.strip)) s.scrollLeft = strips.get(s.dataset.strip);
   updateStripNav();
@@ -1104,6 +1106,9 @@ function updateInventoryBar() {
   const last = inventory[inventory.length - 1];
   // Une fiche reçue entre-temps : l'exemplaire ajouté a pu être fusionné avec un livre importé (confirmé).
   for (const it of inventory) {
+    // Le vrai titre dès que la fiche arrive, à la place de « ISBN … ».
+    const ed = cat.editions.get(cat.copies.find((x) => x.id === it.copyId)?.edition_id) ?? cat.byIsbn.get(it.isbn);
+    if (ed?.title && !PROVISIONAL.test(ed.title)) it.title = ed.title;
     if (it.what !== 'attente') continue;
     const c = cat.copies.find((x) => x.id === it.copyId);
     if (!c && cat.byIsbn.has(it.isbn)) it.what = 'confirme'; // exemplaire fusionné par le serveur
@@ -1897,8 +1902,15 @@ function renderLibraryResults() {
   // envoie Astérix parmi les petites séries.
   const size = new Map();
   for (const sid of groups.keys()) size.set(sid, new Set(cat.copies.filter((c) => cat.entriesOf(c.edition_id).some((e) => e.series_id === sid)).map((c) => c.edition_id)).size);
-  const big = [...groups].filter(([sid]) => size.get(sid) >= 3);
-  const small = [...groups].filter(([sid]) => size.get(sid) < 3);
+  // Une petite série d'un univers bien fourni (Le Chant et l'Épée près de Drizzt) a son étagère elle aussi.
+  const uni = new Map();
+  for (const sid of groups.keys()) {
+    const u = cat.series.get(sid).universe?.trim();
+    if (u) uni.set(u, (uni.get(u) ?? 0) + size.get(sid));
+  }
+  const shelfed = (sid) => size.get(sid) >= 3 || (uni.get(cat.series.get(sid).universe?.trim()) ?? 0) >= 3;
+  const big = [...groups].filter(([sid]) => shelfed(sid));
+  const small = [...groups].filter(([sid]) => !shelfed(sid));
   const shelves = big.map(([sid, list]) => {
     const se = cat.series.get(sid);
     return shelfOf(
@@ -2209,7 +2221,7 @@ function renderSeriesPage(seriesId) {
     const title = multi ? `Intégrale ${nums.replace('-', ' à ')}` : entryTitle(t.entry, s) || ed?.title || `Tome ${t.entry.number}`;
     return card({ attrs: `data-tile="${h(t.entry.id)}"`, cls: `tile possede${t.entry.id === focusEntry ? ' focus' : ''}`, cov: cover(ed), pills: num + own + eo, title, sub: multi && !PROVISIONAL.test(ed?.title ?? '') ? h(ed?.title ?? '') : '' });
   };
-  const unplacedCard = (u) => card({ attrs: `data-open="${h(u.ed.id)}"`, cls: 'tile possede', cov: cover(u.ed), pills: u.kind === 'hs' ? '<span class="pill">HS</span>' : '', title: displayTitle(u.ed), sub: u.kind === 'hs' ? 'Hors-série' : u.kind === 'integrale' ? '<span class="tone-muted">tomes à préciser</span>' : '<span class="tone-muted">sans numéro</span>' });
+  const unplacedCard = (u) => card({ attrs: `data-open="${h(u.ed.id)}"`, cls: 'tile possede', cov: cover(u.ed), pills: u.kind === 'hs' ? '<span class="pill">HS</span>' : '', title: displayTitle(u.ed), sub: u.kind === 'hs' ? 'Hors-série' : u.kind === 'integrale' ? '<span class="tone-muted">tomes à préciser</span>' : regular.length ? '<span class="tone-muted">sans numéro</span>' : '' });
   const items = mapTiles(seriesId, st);
   const checking = ui.check?.series === seriesId;
   const mapBtn = (it) => {
@@ -2303,7 +2315,7 @@ function renderSeriesPage(seriesId) {
     ${unverified.length ? `<p class="todo-line">${unverified.length} édition${unverified.length > 1 ? 's' : ''} à confirmer <button class="link" data-a="assoc">Scanner</button></p>` : ''}
     ${missingHtml}
     ${numbered.length + nInt ? `<h2 class="sec">Dans la bibliothèque <span class="sub">${numbered.length + nInt} livre${numbered.length + nInt > 1 ? 's' : ''}${nInt ? ` (dont ${nInt} intégrale${nInt > 1 ? 's' : ''})` : ''}</span></h2><div class="grid">${numbered.map(tileCard).join('')}${integrales.map(tileCard).join('')}${unplacedInt.map(unplacedCard).join('')}</div>` : ''}
-    ${noNumber.length ? `<h2 class="sec">Sans numéro <span class="sub">${noNumber.length}</span></h2><div class="grid">${noNumber.map(unplacedCard).join('')}</div>` : ''}
+    ${noNumber.length ? `<h2 class="sec">${regular.length ? 'Sans numéro' : 'Dans la bibliothèque'} <span class="sub">${noNumber.length}</span></h2><div class="grid">${noNumber.map(unplacedCard).join('')}</div>` : ''}
     ${hsList.length ? `<h2 class="sec">Hors-séries <span class="sub">${hsList.length}</span></h2><div class="grid">${hsList.map(unplacedCard).join('')}</div>` : ''}
     ${upcoming.length ? `<h2 class="sec">À paraître <span class="sub">${upcoming.length}</span></h2><ul class="list cols">${upcoming.map(missingRow).join('')}</ul>` : ''}
     ${siblings.length ? `<h2 class="sec">Dans le même univers</h2><div class="grid">${siblings.map(seriesCard).join('')}</div>` : ''}
@@ -3485,10 +3497,22 @@ function openUnplacedSheet(unplaced) {
   openSheet(`<h2>Livres sans numéro de tome</h2>
     <p class="sub">Intégrales : indiquez les tomes qu’elles contiennent, sinon ces tomes apparaîtront à acheter.</p>
     <ul class="list">${unplaced.map(({ ed, entry }) => `<li>${cover(ed, 'small')}<div><b>${h(ed.title)}</b><div class="sub">${h(cat.series.get(entry.series_id)?.name ?? '')} · ${{ integrale: 'intégrale', hs: 'hors-série', autre: 'sans numéro' }[cat.kindOf(entry, ed)]}</div></div>
-      <button class="btn small" data-place-ed="${h(ed.id)}" data-sid="${h(entry.series_id)}">${cat.kindOf(entry, ed) === 'integrale' ? 'Indiquer les tomes' : 'C’est le tome…'}</button></li>`).join('')}</ul>`);
-  $('#sheet').onclick = (e) => {
+      <div class="row-acts">${cat.kindOf(entry, ed) === 'integrale' ? '' : `<button class="btn small" data-hs-ed="${h(ed.id)}" data-sid="${h(entry.series_id)}">Hors-série</button>`}<button class="btn small" data-place-ed="${h(ed.id)}" data-sid="${h(entry.series_id)}">${cat.kindOf(entry, ed) === 'integrale' ? 'Indiquer les tomes' : 'C’est le tome…'}</button></div></li>`).join('')}</ul>`);
+  $('#sheet').onclick = async (e) => {
     const b = e.target.closest('[data-place-ed]');
     if (b) openPlaceSheet(cat.editions.get(b.dataset.placeEd), b.dataset.sid);
+    // Hors-série (préquelle, album spécial) : rangé à part, il ne réclame plus de numéro.
+    const hs = e.target.closest('[data-hs-ed]');
+    if (hs) {
+      hs.disabled = true;
+      await sync.queue({ kind: 'place_edition', edition_id: hs.dataset.hsEd, series_id: hs.dataset.sid, number: 'HS' });
+      await sync.sync();
+      await reload();
+      toast(sync.state.pending ? 'Hors ligne : ce sera enregistré à la prochaine synchronisation' : 'Rangé en hors-série');
+      const left = unplacedBooks().filter(({ ed }) => !me || cat.copiesOf(ed.id).some((c) => c.owner === me));
+      if (left.length) openUnplacedSheet(left);
+      else closeSheet();
+    }
   };
 }
 

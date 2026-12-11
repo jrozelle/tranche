@@ -1,7 +1,7 @@
 // Caméra et lecture des codes-barres EAN-13.
 // Safari sur iPhone n'a pas l'API BarcodeDetector activée : on utilise alors zxing-wasm (copie locale, marche hors ligne).
 
-import { decodeEan13, toGray } from './ean.js?v=29';
+import { decodeEan13, toGray } from './ean.js?v=30';
 
 let detector = null;
 const pick = (codes) => codes.find((c) => /^\d{8,13}$/.test(c.rawValue))?.rawValue ?? null;
@@ -34,7 +34,6 @@ export class Scanner {
     this.last = { code: null, at: 0 };
     this.torch = false;
     this.maybe = null;
-    this.diag = { t0: Date.now(), n: { h: 0, v: 0, f: 0 }, ms: { h: 0, v: 0, f: 0, fb: 0 }, band: null };
   }
 
   async start() {
@@ -61,7 +60,6 @@ export class Scanner {
     this.video.muted = true;
     await this.video.play();
     await this.tuneCamera();
-    this.report('début');
     // Un canvas par bande (horizontale, verticale) : pas de réallocation d'une image à l'autre.
     const bands = [0, 1].map(() => {
       const canvas = document.createElement('canvas');
@@ -86,9 +84,7 @@ export class Scanner {
           // verticale (livre tenu en hauteur, code-barre debout), lues vite (pas de rotation ni d'inversion) ;
           // une fois l'image entière avec tous les essais, pour un code tenu de travers ou hors du cadre.
           const k = ++n % 4;
-          const kind = k === 0 ? 'f' : k === 2 ? 'v' : 'h';
-          const t0 = performance.now();
-          let code = null, reader = null;
+          let code = null;
           if (k === 0) {
             // Image entière réduite à 1080 px de long : lue en entier (1920 px), elle bloquait la caméra environ 140 ms
             // sur iPhone, une image sur quatre. Un code tenu de travers ou hors du cadre reste assez grand pour être lu.
@@ -98,30 +94,19 @@ export class Scanner {
             if (whole.canvas.width !== w || whole.canvas.height !== h) { whole.canvas.width = w; whole.canvas.height = h; }
             whole.ctx.drawImage(v, 0, 0, w, h);
             code = pick(await det.detect(native ? whole.canvas : whole.ctx.getImageData(0, 0, w, h)));
-            reader = 'zxing-image';
           } else {
             const { canvas, ctx } = bands[k === 2 ? 1 : 0];
             this.band(canvas, ctx, k === 2);
             const img = native ? null : ctx.getImageData(0, 0, canvas.width, canvas.height);
             code = pick(await det.detect(native ? canvas : img, { tryRotate: false, tryInvert: false }));
-            reader = `zxing-${kind}`;
-            if (!code) {
-              const t1 = performance.now();
-              code = this.fallback(img ?? ctx.getImageData(0, 0, canvas.width, canvas.height));
-              this.diag.ms.fb += performance.now() - t1;
-              reader = `secours-${kind}`;
-            }
-            if (k === 1) this.diag.band = canvas;
+            if (!code) code = this.fallback(img ?? ctx.getImageData(0, 0, canvas.width, canvas.height));
           }
-          this.diag.n[kind]++;
-          this.diag.ms[kind] += performance.now() - t0;
           // Le même code reste devant la caméra : relu seulement après 1,5 s d'absence (chaque lecture repousse l'échéance).
           if (code && code === this.last.code && Date.now() - this.last.at <= 1500) this.last.at = Date.now();
           else if (code) {
             this.last = { code, at: Date.now() };
-            this.report(`lu ${code} par ${reader}`);
             this.onCode(code);
-          } else if (Date.now() - this.diag.t0 > 8000) this.report('rien lu en 8 s', true);
+          }
         } catch {
           /* image illisible : on continue */
         }
@@ -186,33 +171,7 @@ export class Scanner {
     }
   }
 
-  /** Diagnostic (temporaire) : mesures de la visée en cours envoyées au serveur, avec l'image de la bande de visée
-   *  quand rien n'a été lu ; puis une nouvelle visée commence. */
-  report(what, withImage = false) {
-    const d = this.diag;
-    const secs = (Date.now() - d.t0) / 1000;
-    if (d.n.h + d.n.v + d.n.f > 0) {
-      const avg = (k) => (d.n[k] ? Math.round(d.ms[k] / d.n[k]) : '-');
-      const track = this.stream?.getVideoTracks()[0];
-      const set = track?.getSettings?.() ?? {};
-      const caps = track?.getCapabilities?.() ?? {};
-      const info = [
-        what,
-        `visée ${secs.toFixed(1)} s`,
-        `${((d.n.h + d.n.v + d.n.f) / secs).toFixed(1)} im/s`,
-        `ms h/v/image/secours ${avg('h')}/${avg('v')}/${avg('f')}/${d.n.h + d.n.v ? Math.round(d.ms.fb / (d.n.h + d.n.v)) : '-'}`,
-        `vidéo ${this.video.videoWidth}x${this.video.videoHeight} écran ${this.video.clientWidth}x${this.video.clientHeight}`,
-        `zoom ${set.zoom ?? '-'} (max ${caps.zoom?.max ?? '-'}) mise au point ${set.focusMode ?? '-'} ${set.frameRate ? Math.round(set.frameRate) + ' i/s' : ''}`,
-      ].join(' · ');
-      const send = (blob) => fetch(`/api/scan-diag?info=${encodeURIComponent(info)}`, { method: 'POST', body: blob ?? '', credentials: 'same-origin' }).catch(() => {});
-      if (withImage && d.band) d.band.toBlob((b) => send(b), 'image/jpeg', 0.8);
-      else send(null);
-    }
-    this.diag = { t0: Date.now(), n: { h: 0, v: 0, f: 0 }, ms: { h: 0, v: 0, f: 0, fb: 0 }, band: null };
-  }
-
   stop() {
-    if (this.running && Date.now() - this.diag.t0 > 3000) this.report('arrêt sans lecture', true);
     this.running = false;
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
@@ -220,7 +179,6 @@ export class Scanner {
   }
 
   pause(p = true) {
-    if (!p && this.paused) this.report('reprise'); // nouvelle visée (les mesures de l'écran de verdict ne comptent pas)
     this.paused = p;
     // Reprise : le livre qu'on vient de lire est sans doute encore devant la caméra ; il ne revient qu'après
     // 1,5 s sans le voir (ou après un autre code).

@@ -376,7 +376,8 @@ export class Catalog {
     const catalogueIncomplete = !!s && (!s.refreshed_at || unknown.length > tiles.length);
     const integralesToPlace = unplaced.filter((u) => u.kind === 'integrale').length;
     // Un livre sans numéro qui n'est ni intégrale ni hors-série (« Ascender ») : peut-être une intégrale aussi.
-    const othersToPlace = unplaced.filter((u) => u.kind === 'autre').length;
+    // Sauf dans une série sans aucun tome numéroté (one-shot) : il n'y a pas de numéro à trouver.
+    const othersToPlace = tiles.length ? unplaced.filter((u) => u.kind === 'autre').length : 0;
     const holdBuy = integralesToPlace + othersToPlace > 0;
     // Tomes sans doute dans l'intégrale non rangée : numéro → livre qui le contient probablement.
     const suspects = new Map();
@@ -394,7 +395,7 @@ export class Catalog {
     let tone = 'muted';
     if (integralesToPlace) label = short = `⚠ ${integralesToPlace > 1 ? `${integralesToPlace} intégrales` : '1 intégrale'} : tomes à préciser`;
     else if (othersToPlace) label = short = `⚠ ${pl(othersToPlace, 'livre', 'livres')} sans numéro`;
-    else if (catalogueIncomplete) label = short = lastOwned ? `T.${lastOwned} · tomes parus inconnus` : 'tomes parus inconnus';
+    else if (catalogueIncomplete && tiles.length) label = short = lastOwned ? `T.${lastOwned} · tomes parus inconnus` : 'tomes parus inconnus';
     else if (!published) label = short = pl(seen.size, 'livre', 'livres');
     else if (!followed) label = short = `${pl(owned, 'tome', 'tomes')} · non complétée`;
     else if (missing) {

@@ -1301,3 +1301,5 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 @media (pointer: coarse) {
   input, select, textarea { font-size: 16px !important; }
 }
+/* Liste des livres sans numéro : « Hors-série » et « C’est le tome… » côte à côte, à droite. */
+.list .row-acts { display: flex; gap: .4rem; flex: none; flex-wrap: wrap; justify-content: flex-end; }

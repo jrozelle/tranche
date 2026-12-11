@@ -90,36 +90,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/series/{id}/refresh", post(refresh_series))
         .route("/api/export.json", get(export_json))
         .route("/api/export.csv", get(export_csv))
-        .route("/api/scan-diag", post(scan_diag))
         .route("/vignettes/{name}", get(vignette))
         .with_state(state)
-}
-
-#[derive(Deserialize)]
-struct DiagQuery {
-    info: String,
-}
-
-/// Diagnostic du scanner (temporaire) : mesures d'une visée envoyées par le téléphone, écrites au journal, et pour une
-/// visée sans lecture l'image de la bande de visée (JPEG), gardée dans data/scan-diag (les 40 dernières).
-async fn scan_diag(auth: Auth, State(st): State<AppState>, Query(q): Query<DiagQuery>, body: axum::body::Bytes) -> ApiResult<Response> {
-    let info: String = q.info.chars().filter(|c| !c.is_control()).take(2000).collect();
-    let mut saved = String::new();
-    if body.len() > 2 && body.len() < 1_500_000 && body[..2] == [0xFF, 0xD8] {
-        if let Some(dir) = st.resolver.covers_dir.parent().map(|d| d.join("scan-diag")) {
-            tokio::fs::create_dir_all(&dir).await?;
-            let name = format!("{}-{}.jpg", db::now_ms(), auth.user.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>());
-            tokio::fs::write(dir.join(&name), &body).await?;
-            saved = format!(" image {name}");
-            let mut files: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-            files.sort();
-            for old in files.iter().rev().skip(40) {
-                let _ = std::fs::remove_file(old);
-            }
-        }
-    }
-    tracing::info!("scan-diag {} : {info}{saved}", auth.user);
-    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Miniature d'une couverture (cartes, listes) ; la couverture entière reste sous /covers/.
@@ -695,13 +667,42 @@ fn parse_numbers(raw: &str) -> Result<Vec<String>> {
     Ok(numbers)
 }
 
+/// Tome « HS » propre à ce livre : son tome hors numérotation actuel s'il en a un, sinon un nouveau. Jamais un HS
+/// partagé : deux hors-séries d'une série sont deux livres différents.
+fn hors_serie_entry(c: &Connection, edition_id: &str, series_id: &str, now: i64) -> Result<String> {
+    let own: Option<String> = c
+        .query_row(
+            "SELECT e.id FROM series_entry_edition l JOIN series_entry e ON e.id = l.entry_id AND e.deleted_at IS NULL
+              WHERE l.edition_id = ?1 AND l.deleted_at IS NULL AND e.series_id = ?2 AND e.out_of_numbering = 1
+                AND NOT EXISTS (SELECT 1 FROM series_entry_edition o WHERE o.entry_id = e.id AND o.deleted_at IS NULL AND o.edition_id <> ?1)",
+            [edition_id, series_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = own {
+        c.execute("UPDATE series_entry SET number = 'HS', updated_at = ?2 WHERE id = ?1", rusqlite::params![id, now])?;
+        return Ok(id);
+    }
+    let id = db::new_id();
+    let title: String = c.query_row("SELECT title FROM edition WHERE id = ?1", [edition_id], |r| r.get(0))?;
+    c.execute(
+        "INSERT INTO series_entry (id, series_id, number, title, out_of_numbering, created_at, updated_at) VALUES (?1, ?2, 'HS', ?3, 1, ?4, ?4)",
+        rusqlite::params![id, series_id, title, now],
+    )?;
+    Ok(id)
+}
+
 fn place_edition(c: &Connection, op: &Value) -> Result<Value> {
     let edition_id = op["edition_id"].as_str().ok_or_else(|| anyhow!("edition_id manquant"))?;
     let series_id = op["series_id"].as_str().ok_or_else(|| anyhow!("series_id manquant"))?;
     let raw = op["number"].as_str().map(str::trim).unwrap_or("");
-    let numbers = parse_numbers(raw)?;
-    let entries: Vec<String> = numbers.iter().map(|n| db::ensure_entry(c, series_id, Some(n), None, false)).collect::<Result<_>>()?;
     let now = db::now_ms();
+    let entries: Vec<String> = if raw.eq_ignore_ascii_case("hs") {
+        vec![hors_serie_entry(c, edition_id, series_id, now)?]
+    } else {
+        let numbers = parse_numbers(raw)?;
+        numbers.iter().map(|n| db::ensure_entry(c, series_id, Some(n), None, false)).collect::<Result<_>>()?
+    };
     let old: Vec<String> = c
         .prepare(
             "SELECT l.entry_id FROM series_entry_edition l JOIN series_entry e ON e.id = l.entry_id
@@ -981,6 +982,31 @@ mod tests {
             .unwrap();
         nums.sort();
         assert_eq!(nums, vec!["2", "4", "5", "6"]);
+    }
+
+    /// « Hors-série » : le livre sans numéro garde son tome à lui, marqué HS ; un tome numéroté le perd.
+    #[test]
+    fn place_hors_serie() {
+        let c = base();
+        let s = db::ensure_series(&c, "Civil War", "comics").unwrap();
+        let t1 = db::ensure_entry(&c, &s, Some("1"), Some("Civil War"), false).unwrap();
+        let loose = db::ensure_entry(&c, &s, None, Some("Prélude"), true).unwrap();
+        let ed = edition(&c, None, "Prélude");
+        db::link_entry_edition(&c, &loose, &ed).unwrap();
+        place_edition(&c, &json!({ "edition_id": ed, "series_id": s, "number": "HS" })).unwrap();
+        let n: String = c.query_row("SELECT number FROM series_entry WHERE id = ?1", [&loose], |r| r.get(0)).unwrap();
+        assert_eq!(n, "HS");
+        // Un livre rangé au tome 1 qui devient hors-série : nouveau tome HS, le tome 1 reste.
+        let ed1 = edition(&c, None, "Civil War");
+        db::link_entry_edition(&c, &t1, &ed1).unwrap();
+        let r = place_edition(&c, &json!({ "edition_id": ed1, "series_id": s, "number": "hs" })).unwrap();
+        let hs = r["entries"][0].as_str().unwrap().to_string();
+        assert_ne!(hs, loose);
+        assert_ne!(hs, t1);
+        let linked_t1: bool = c
+            .query_row("SELECT EXISTS (SELECT 1 FROM series_entry_edition WHERE entry_id = ?1 AND edition_id = ?2 AND deleted_at IS NULL)", [&t1, &ed1], |r| r.get(0))
+            .unwrap();
+        assert!(!linked_t1);
     }
 
     #[test]
