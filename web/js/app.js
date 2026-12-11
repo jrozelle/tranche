@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=33';
-import * as sync from './sync.js?v=33';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=33';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=33';
+import * as store from './store.js?v=34';
+import * as sync from './sync.js?v=34';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=34';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=34';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1880,9 +1880,15 @@ function renderLibraryResults() {
   $('#f-sort option[value=recent]').hidden = !recent.length;
   const shelfOf = (title, list, attrs = '', more = '') => `<section class="shelf"${attrs}><div class="shelf-h">${title}${more}</div>
       <div class="strip-wrap"><button class="strip-nav prev" aria-label="Précédents" tabindex="-1">‹</button><div class="strip"${attrs.replace('data-sid', 'data-strip')}>${list}</div><button class="strip-nav next" aria-label="Suivants" tabindex="-1">›</button></div></section>`;
-  const recentShelf = recent.length >= 4 && !filtered() && ui.sort !== 'recent'
+  const fresh = !filtered() ? freshForMe() : [];
+  const recentShelf = (fresh.length
+    ? shelfOf('<h2>Le nouveau tome de ta série est sorti</h2>', fresh.map(({ entry, ed, s }) => card({
+      attrs: `data-edition="${h(ed.id)}"`, cls: 'fresh', cov: cover(ed), pills: '<span class="pill new">Nouveau</span>',
+      title: entryTitle(entry, s) || ed.title, sub: h(`${s.name} · T.${entry.number}`),
+    })).join(''))
+    : '') + (recent.length >= 4 && !filtered() && ui.sort !== 'recent'
     ? shelfOf('<h2>Ajoutés récemment</h2>', recent.map((x) => bookCard(x)).join(''))
-    : '';
+    : '');
   if (ui.sort !== 'serie') {
     out.innerHTML = `${recentShelf}<div class="grid">${items.map((x) => bookCard(x)).join('')}</div>`;
     return afterShelves();
@@ -3539,6 +3545,29 @@ function openUnplacedSheet(unplaced) {
       else closeSheet();
     }
   };
+}
+
+/** Tome lu par la personne connectée, quelle que soit l'édition (album, intégrale). */
+const entryReadByMe = (entry) => !!me && (cat.linksByEntry.get(entry.id) ?? []).some((id) => cat.readMark(id, me));
+
+/** « Le nouveau tome de ta série est sorti » : tomes découverts par la BnF depuis moins de 3 mois, pas encore
+ *  possédés, dans une série dont on a lu tous les tomes qu'on a. Le plus récent d'abord. */
+function freshForMe() {
+  if (!me) return [];
+  const out = [];
+  const since = Date.now() - 90 * 24 * 3600e3;
+  for (const s of cat.series.values()) {
+    const tiles = cat.grid(s.id);
+    const news = tiles.filter((t) => t.entry.discovered_at > since && t.state === 'manquant');
+    if (!news.length) continue;
+    const mine = tiles.filter((t) => t.state === 'possede' && t.copies.some((c) => c.owner === me));
+    if (!mine.length || !mine.every((t) => entryReadByMe(t.entry))) continue;
+    for (const t of news) {
+      const ed = (cat.linksByEntry.get(t.entry.id) ?? []).map((id) => cat.editions.get(id)).find(Boolean);
+      if (ed) out.push({ entry: t.entry, ed, s });
+    }
+  }
+  return out.sort((a, b) => b.entry.discovered_at - a.entry.discovered_at);
 }
 
 /** Lu par la personne connectée (l'édition, ou tous ses tomes lus ailleurs) : la marque, ou null. */

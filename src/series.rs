@@ -41,13 +41,15 @@ pub async fn refresh_trickle(database: db::Db, http: reqwest::Client, pace: std:
         let next: Option<(String, String)> = resolve::with_db(&database, |c| {
             Ok(c.query_row(
                 "SELECT s.id, s.name FROM series s
-                  WHERE s.deleted_at IS NULL AND s.refreshed_at IS NULL
+                  WHERE s.deleted_at IS NULL
+                    AND (s.refreshed_at IS NULL OR (s.followed = 1 AND s.refreshed_at < ?1))
                     AND EXISTS (SELECT 1 FROM series_entry e
                                   JOIN series_entry_edition l ON l.entry_id = e.id AND l.deleted_at IS NULL
                                   JOIN copy k ON k.edition_id = l.edition_id AND k.deleted_at IS NULL
                                  WHERE e.series_id = s.id AND e.deleted_at IS NULL)
-                  ORDER BY s.created_at LIMIT 1",
-                [],
+                  ORDER BY s.refreshed_at IS NOT NULL, s.refreshed_at, s.created_at LIMIT 1",
+                // Séries suivies : de nouveau tous les 30 jours, pour voir paraître leurs nouveaux tomes.
+                [db::now_ms() - 30 * 24 * 3600 * 1000],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
@@ -75,6 +77,12 @@ pub async fn refresh_trickle(database: db::Db, http: reqwest::Client, pace: std:
 }
 
 pub async fn refresh(database: &db::Db, http: &reqwest::Client, series_id: &str) -> Result<Report> {
+    let started = db::now_ms();
+    // Déjà passée par la BnF : les tomes qu'on y découvre maintenant sont de nouveaux tomes (voir plus bas).
+    let known_before: bool = {
+        let sid = series_id.to_string();
+        resolve::with_db(database, move |c| Ok(c.query_row("SELECT refreshed_at IS NOT NULL FROM series WHERE id = ?1", [&sid], |r| r.get(0))?)).await?
+    };
     let sid = series_id.to_string();
     let (name, book_type, bnf_ids): (String, String, String) = resolve::with_db(database, move |c| {
         Ok(c.query_row("SELECT name, book_type, bnf_ids FROM series WHERE id = ?1", [&sid], |r| {
@@ -153,6 +161,21 @@ pub async fn refresh(database: &db::Db, http: &reqwest::Client, series_id: &str)
         tracing::warn!("Wikidata, série {series_id} : {e:#}");
         0
     });
+    if known_before {
+        let sid = series_id.to_string();
+        let n = resolve::with_db(database, move |c| {
+            let now = db::now_ms();
+            Ok(c.execute(
+                "UPDATE series_entry SET discovered_at = ?3, updated_at = ?3
+                  WHERE series_id = ?1 AND created_at >= ?2 AND out_of_numbering = 0 AND deleted_at IS NULL AND discovered_at IS NULL",
+                rusqlite::params![sid, started, now],
+            )?)
+        })
+        .await?;
+        if n > 0 {
+            tracing::info!("série {series_id} : {n} nouveau(x) tome(s)");
+        }
+    }
     // Les titres des tomes viennent d'arriver : un livre seul qui porte l'un d'eux s'y range.
     for t in resolve::with_db(database, |c| resolve::attach_lone(c)).await.unwrap_or_default() {
         tracing::info!("« {t} » rangé par son titre");

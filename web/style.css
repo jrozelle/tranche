@@ -860,6 +860,8 @@ body[data-view=scan] main { height: 100%; }
 @keyframes sk { to { opacity: .55; } }
 .pill.eo { left: 6px; right: auto; top: 6px; background: var(--accent); color: var(--accent-fg); }
 .pill.own { top: auto; bottom: 6px; right: 6px; background: none; padding: 0; backdrop-filter: none; }
+/* Nouveau tome d'une série lue : pastille accent en haut à gauche. */
+.pill.new { left: 6px; right: auto; top: 6px; background: var(--accent); color: var(--accent-fg); font-weight: 700; }
 /* Lu : coche verte en bas à gauche de la couverture ; sur la fiche, le bouton passe au vert. */
 .pill.read { top: auto; bottom: 6px; left: 6px; right: auto; background: var(--ok); color: #fff; font-weight: 700; min-width: 20px; text-align: center; }
 .btn.is-read { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
