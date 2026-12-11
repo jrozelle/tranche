@@ -1,0 +1,961 @@
+//! API HTTP : authentification par Authelia, synchronisation, opérations, recherche en ligne, export.
+
+use crate::{db, isbn, resolve, series};
+use anyhow::{anyhow, bail, Result};
+use axum::{
+    extract::{FromRequestParts, Path, Query, State},
+    http::{header, request::Parts, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use rusqlite::{types::ValueRef, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: db::Db,
+    pub resolver: resolve::Resolver,
+}
+
+pub struct AppError(anyhow::Error);
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        tracing::error!("{:#}", self.0);
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{:#}", self.0) }))).into_response()
+    }
+}
+
+impl<E: Into<anyhow::Error>> From<E> for AppError {
+    fn from(e: E) -> Self {
+        Self(e.into())
+    }
+}
+
+type ApiResult<T> = Result<T, AppError>;
+
+/// Utilisateur authentifié par Authelia.
+///
+/// Traefik passe chaque requête au middleware forward-auth d'Authelia, qui ajoute `Remote-User`,
+/// `Remote-Name` et `Remote-Groups`. Tranche fait confiance à ces en-têtes : le conteneur ne doit donc
+/// être joignable que par Traefik (aucun port publié). En local, `TRANCHE_DEV_USER` tient lieu d'Authelia.
+pub struct Auth {
+    pub user: String,
+    pub device_id: String,
+}
+
+fn header_str(parts: &Parts, name: &str) -> Option<String> {
+    parts.headers.get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+impl FromRequestParts<AppState> for Auth {
+    type Rejection = (StatusCode, Json<Value>);
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let unauthorized = || (StatusCode::UNAUTHORIZED, Json(json!({ "error": "session Authelia absente ou expirée", "login": "/api/login" })));
+        let user = header_str(parts, "Remote-User")
+            .or_else(|| std::env::var("TRANCHE_DEV_USER").ok())
+            .ok_or_else(unauthorized)?
+            .to_lowercase();
+        let display = header_str(parts, "Remote-Name").unwrap_or_else(|| user.clone());
+        let admin = header_str(parts, "Remote-Groups")
+            .is_some_and(|g| g.split(',').any(|x| x.trim() == "admins"))
+            || std::env::var("TRANCHE_DEV_USER").is_ok();
+        let name = user.clone();
+        resolve::with_db(&state.db, move |c| db::ensure_user(c, &name, &display, admin))
+            .await
+            .map_err(|_| unauthorized())?;
+        let agent = header_str(parts, "User-Agent").unwrap_or_default();
+        Ok(Auth { device_id: format!("{user} · {}", agent.chars().take(80).collect::<String>()), user })
+    }
+}
+
+/// Après une session expirée, la PWA ouvre cette adresse en navigation complète : Traefik renvoie vers
+/// la page de connexion d'Authelia, qui ramène ici, puis à l'accueil. Le service worker ne l'intercepte pas.
+async fn login(_auth: Auth) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response()
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/me", get(me))
+        .route("/api/login", get(login))
+        .route("/healthz", get(healthz))
+        .route("/api/sync", get(sync))
+        .route("/api/ops", post(ops))
+        .route("/api/lookup/{code}", get(lookup))
+        .route("/api/series/{id}/refresh", post(refresh_series))
+        .route("/api/export.json", get(export_json))
+        .route("/api/export.csv", get(export_csv))
+        .with_state(state)
+}
+
+/// Pour le healthcheck Docker : sans authentification, vérifie que la base répond.
+async fn healthz(State(st): State<AppState>) -> Response {
+    match resolve::with_db(&st.db, |c| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?)).await {
+        Ok(_) => (StatusCode::OK, "ok").into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response(),
+    }
+}
+
+async fn me(auth: Auth, State(st): State<AppState>) -> ApiResult<Json<Value>> {
+    let users = resolve::with_db(&st.db, |c| users(c)).await?;
+    Ok(Json(json!({ "user": auth.user, "device": auth.device_id, "users": users })))
+}
+
+fn users(c: &Connection) -> Result<Vec<Value>> {
+    let mut st = c.prepare("SELECT name, display, role FROM user WHERE deleted_at IS NULL ORDER BY name")?;
+    let rows = st.query_map([], |r| {
+        Ok(json!({ "name": r.get::<_, String>(0)?, "display": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)? }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Tables copiées sur les appareils pour le fonctionnement hors ligne.
+const SYNCED: &[&str] =
+    &["edition", "contributor", "edition_contributor", "series", "series_entry", "series_entry_edition", "copy"];
+
+fn rows_as_json(c: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<Value>> {
+    let mut st = c.prepare(sql)?;
+    let names: Vec<String> = st.column_names().map(|s| s.to_string()).collect();
+    let mut rows = st.query(params)?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let mut m = Map::new();
+        for (i, n) in names.iter().enumerate() {
+            let v = match r.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(x) => x.into(),
+                ValueRef::Real(x) => x.into(),
+                ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned().into(),
+                ValueRef::Blob(_) => Value::Null,
+            };
+            m.insert(n.clone(), v);
+        }
+        out.push(Value::Object(m));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct SyncQuery {
+    since: Option<i64>,
+}
+
+/// Tout ce qui a changé depuis `since`, suppressions marquées comprises. Le client garde `now` pour la prochaine fois.
+async fn sync(auth: Auth, State(st): State<AppState>, Query(q): Query<SyncQuery>) -> ApiResult<Json<Value>> {
+    let since = q.since.unwrap_or(0);
+    let me = auth.user.clone();
+    let body = resolve::with_db(&st.db, move |c| {
+        // L'heure est prise sous le verrou : aucune écriture ne peut se glisser entre elle et la lecture.
+        let now = db::now_ms();
+        let mut out = Map::new();
+        out.insert("now".into(), now.into());
+        out.insert("full".into(), (since == 0).into());
+        out.insert("me".into(), me.into());
+        for t in SYNCED {
+            let rows = rows_as_json(c, &format!("SELECT * FROM {t} WHERE updated_at > ?1"), &[&since])?;
+            out.insert(t.to_string(), rows.into());
+        }
+        out.insert("users".into(), users(c)?.into());
+        Ok(Value::Object(out))
+    })
+    .await?;
+    Ok(Json(body))
+}
+
+#[derive(Deserialize)]
+struct OpsBody {
+    ops: Vec<Value>,
+}
+
+/// Opérations envoyées par un appareil, éventuellement après un passage hors ligne.
+/// Chaque opération porte un `op_id` : la rejouer ne change rien.
+async fn ops(auth: Auth, State(st): State<AppState>, Json(body): Json<OpsBody>) -> ApiResult<Json<Value>> {
+    let mut results = Vec::new();
+    for op in body.ops {
+        let op_id = op["op_id"].as_str().unwrap_or_default().to_string();
+        let res = apply_op(&st, &auth, &op_id, &op).await;
+        results.push(match res {
+            Ok(v) => json!({ "op_id": op_id, "ok": true, "result": v }),
+            Err(e) => {
+                tracing::warn!("opération {op_id} refusée : {e:#}");
+                json!({ "op_id": op_id, "ok": false, "error": format!("{e:#}") })
+            }
+        });
+    }
+    Ok(Json(json!({ "results": results })))
+}
+
+async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result<Value> {
+    if op_id.is_empty() {
+        bail!("op_id manquant");
+    }
+    let oid = op_id.to_string();
+    let done = resolve::with_db(&st.db, move |c| {
+        Ok(c.query_row("SELECT result FROM applied_op WHERE op_id = ?1", [&oid], |r| r.get::<_, String>(0)).optional()?)
+    })
+    .await?;
+    if let Some(r) = done {
+        return Ok(serde_json::from_str(&r).unwrap_or(Value::Null));
+    }
+
+    // La fiche en ligne (BnF, Open Library, Google) est cherchée après coup, en arrière-plan : un scan en rafale
+    // ne doit jamais attendre la BnF, que le régulateur de bnf.rs fait patienter plusieurs secondes par appel.
+    let kind = op["kind"].as_str().unwrap_or_default().to_string();
+    let isbn = op["isbn"].as_str().and_then(isbn::normalize);
+    // Un scan « inconnu » fait hors ligne : la fiche est cherchée quand il arrive, pour la prochaine fois.
+    let unknown_scan = kind == "scan" && op["verdict"].as_str() == Some("unknown");
+    let to_resolve = (matches!(kind.as_str(), "add_copy" | "confirm_copy") || unknown_scan).then(|| isbn.clone()).flatten();
+
+    let is_add = kind == "add_copy";
+    let op = op.clone();
+    let user = auth.user.clone();
+    let device = auth.device_id.clone();
+    let oid = op_id.to_string();
+    let result = resolve::with_db(&st.db, move |c| {
+        let tx = c.transaction()?;
+        let result = match kind.as_str() {
+            "add_copy" => add_copy(&tx, &op, isbn.as_deref(), &user)?,
+            "confirm_copy" => confirm_copy(&tx, &op, isbn.as_deref())?,
+            "update_copy" => update_copy(&tx, &op)?,
+            "delete_copy" => set_deleted(&tx, &op, true)?,
+            "restore_copy" => set_deleted(&tx, &op, false)?,
+            "update_edition" => update_edition(&tx, &op)?,
+            "update_series" => update_series(&tx, &op)?,
+            "merge_series" => merge_series(&tx, &op)?,
+            "delete_series" => delete_series(&tx, &op)?,
+            "place_edition" => place_edition(&tx, &op)?,
+            "scan" => record_scan(&tx, &op, &device)?,
+            other => bail!("opération inconnue « {other} »"),
+        };
+        tx.execute(
+            "INSERT INTO applied_op (op_id, device_id, applied_at, result) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![oid, device, db::now_ms(), result.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(result)
+    })
+    .await?;
+
+    if let Some(i) = to_resolve {
+        let (resolver, database) = (st.resolver.clone(), st.db.clone());
+        let added = is_add.then(|| result["copy_id"].as_str().map(str::to_string)).flatten();
+        tokio::spawn(async move {
+            match resolver.resolve(&database, &i).await {
+                Ok(Some(eid)) => {
+                    // Rafale : un livre importé du même tome est confirmé plutôt que dédoublé.
+                    if let Some(copy_id) = added {
+                        if let Err(e) = resolve::with_db(&database, move |c| {
+                            let tx = c.transaction()?;
+                            let r = merge_imported(&tx, &copy_id)?;
+                            tx.commit()?;
+                            Ok(r)
+                        })
+                        .await {
+                            tracing::warn!("fusion après {i} : {e:#}");
+                        }
+                    }
+                    resolver.fetch_cover(&database, &eid).await;
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("résolution {i} : {e:#}"),
+            }
+        });
+    } else if let Some(eid) = result["edition_id"].as_str() {
+        st.resolver.fetch_cover(&st.db, eid).await;
+    }
+    Ok(result)
+}
+
+fn check_owner(c: &Connection, owner: &str) -> Result<()> {
+    if owner == "commun" {
+        return Ok(());
+    }
+    let ok: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM user WHERE name = ?1 AND deleted_at IS NULL)", [owner], |r| r.get(0))?;
+    if ok { Ok(()) } else { Err(anyhow!("propriétaire inconnu « {owner} »")) }
+}
+
+/// Édition pour un ISBN : celle que la résolution a créée, sinon une fiche minimale à compléter.
+fn edition_for(c: &Connection, isbn13: &str, op: &Value) -> Result<String> {
+    if let Some(id) = c.query_row("SELECT id FROM edition WHERE isbn13 = ?1", [isbn13], |r| r.get::<_, String>(0)).optional()? {
+        return Ok(id);
+    }
+    let id = db::new_id();
+    let now = db::now_ms();
+    let title = op["edition"]["title"].as_str().map(str::to_string).unwrap_or_else(|| format!("ISBN {isbn13} (à compléter)"));
+    c.execute(
+        "INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+        rusqlite::params![id, isbn13, title, now],
+    )?;
+    Ok(id)
+}
+
+fn add_copy(c: &Connection, op: &Value, isbn13: Option<&str>, user: &str) -> Result<Value> {
+    let copy_id = op["copy_id"].as_str().ok_or_else(|| anyhow!("copy_id manquant"))?;
+    let owner = op["owner"].as_str().unwrap_or(user);
+    check_owner(c, owner)?;
+    let edition_id = match (isbn13, op["edition_id"].as_str()) {
+        (Some(i), _) => edition_for(c, i, op)?,
+        (None, Some(e)) => e.to_string(),
+        (None, None) => bail!("ni ISBN ni édition"),
+    };
+    if op["edition"].is_object() {
+        apply_edition_fields(c, &edition_id, &op["edition"])?;
+    }
+    // Un deuxième exemplaire d'une édition déjà possédée est un doublon.
+    let owned: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM copy WHERE edition_id = ?1 AND deleted_at IS NULL AND id <> ?2)",
+        [edition_id.as_str(), copy_id],
+        |r| r.get(0),
+    )?;
+    let status = op["status"].as_str().unwrap_or(if owned { "doublon" } else { "possede" });
+    let now = db::now_ms();
+    c.execute(
+        "INSERT INTO copy (id, edition_id, owner, status, purchase_price_cents, purchase_date, notes, created_by, created_at, updated_at, edition_verified)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)
+         ON CONFLICT (id) DO NOTHING",
+        rusqlite::params![
+            copy_id,
+            edition_id,
+            owner,
+            status,
+            op["purchase_price_cents"].as_i64(),
+            op["purchase_date"].as_str(),
+            op["notes"].as_str(),
+            user,
+            now,
+            // « Je les ai » (cochés sur la carte de la série, sans scan) : l'édition est supposée, pas vérifiée.
+            op["edition_verified"].as_bool().unwrap_or(true)
+        ],
+    )?;
+    Ok(json!({ "copy_id": copy_id, "edition_id": edition_id, "status": status }))
+}
+
+/// Un livre importé sans ISBN vient d'être scanné : l'exemplaire passe sur l'édition scannée.
+fn confirm_copy(c: &Connection, op: &Value, isbn13: Option<&str>) -> Result<Value> {
+    let copy_id = op["copy_id"].as_str().ok_or_else(|| anyhow!("copy_id manquant"))?;
+    let isbn13 = isbn13.ok_or_else(|| anyhow!("ISBN manquant ou invalide"))?;
+    let new_edition = edition_for(c, isbn13, op)?;
+    // « guess » : édition déduite (recherche, inventaire), pas encore confirmée par un scan du code-barre.
+    confirm_copy_to(c, copy_id, &new_edition, !op["guess"].as_bool().unwrap_or(false))
+}
+
+/// Passe un exemplaire sur une autre édition (celle du code scanné) et reprend ce que l'ancienne savait.
+fn confirm_copy_to(c: &Connection, copy_id: &str, new_edition: &str, verified: bool) -> Result<Value> {
+    let new_edition = new_edition.to_string();
+    let old_edition: String = c.query_row("SELECT edition_id FROM copy WHERE id = ?1", [copy_id], |r| r.get(0))?;
+    let now = db::now_ms();
+    c.execute(
+        "UPDATE copy SET edition_id = ?2, edition_verified = ?4, updated_at = ?3 WHERE id = ?1",
+        rusqlite::params![copy_id, new_edition, now, verified],
+    )?;
+    if old_edition != new_edition {
+        // L'édition sans ISBN venait de l'import : on lui reprend ce que la nouvelle fiche n'a pas.
+        c.execute(
+            "UPDATE edition SET
+                price_cents = COALESCE(price_cents, (SELECT price_cents FROM edition WHERE id = ?2)),
+                updated_at = ?3
+             WHERE id = ?1",
+            rusqlite::params![new_edition, old_edition, now],
+        )?;
+        let mut links = c.prepare("SELECT entry_id FROM series_entry_edition WHERE edition_id = ?1 AND deleted_at IS NULL")?;
+        let entries: Vec<String> = links.query_map([&old_edition], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for e in &entries {
+            db::link_entry_edition(c, e, &new_edition)?;
+        }
+        let still_used: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM copy WHERE edition_id = ?1 AND deleted_at IS NULL)",
+            [&old_edition],
+            |r| r.get(0),
+        )?;
+        if !still_used {
+            c.execute(
+                "UPDATE edition SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND isbn13 IS NULL",
+                rusqlite::params![old_edition, now],
+            )?;
+            c.execute(
+                "UPDATE series_entry_edition SET deleted_at = ?2, updated_at = ?2 WHERE edition_id = ?1",
+                rusqlite::params![old_edition, now],
+            )?;
+        }
+    }
+    Ok(json!({ "copy_id": copy_id, "edition_id": new_edition }))
+}
+
+/// Après un ajout par code-barre (rafale) : si le même propriétaire avait déjà ce tome en exemplaire importé
+/// non vérifié, c'est le même livre. L'ancien exemplaire est confirmé sur la nouvelle édition et le neuf retiré.
+/// Une seule fusion par ajout. Renvoie l'id de l'exemplaire confirmé.
+pub fn merge_imported(c: &Connection, copy_id: &str) -> Result<Option<String>> {
+    let Some((edition, owner)): Option<(String, String)> = c
+        .query_row("SELECT edition_id, owner FROM copy WHERE id = ?1 AND deleted_at IS NULL", [copy_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let old: Option<String> = c
+        .query_row(
+            "SELECT DISTINCT o.id FROM copy o
+               JOIN series_entry_edition lo ON lo.edition_id = o.edition_id AND lo.deleted_at IS NULL
+               JOIN series_entry_edition ln ON ln.entry_id = lo.entry_id AND ln.deleted_at IS NULL AND ln.edition_id = ?1
+             WHERE o.id <> ?2 AND o.owner = ?3 AND o.edition_verified = 0 AND o.deleted_at IS NULL
+             ORDER BY o.created_at LIMIT 1",
+            rusqlite::params![edition, copy_id, owner],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(old) = old else { return Ok(None) };
+    let now = db::now_ms();
+    c.execute("UPDATE copy SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", rusqlite::params![copy_id, now])?;
+    confirm_copy_to(c, &old, &edition, true)?;
+    Ok(Some(old))
+}
+
+fn update_copy(c: &Connection, op: &Value) -> Result<Value> {
+    let copy_id = op["copy_id"].as_str().ok_or_else(|| anyhow!("copy_id manquant"))?;
+    let now = db::now_ms();
+    if let Some(owner) = op["owner"].as_str() {
+        check_owner(c, owner)?;
+        c.execute("UPDATE copy SET owner = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![copy_id, owner, now])?;
+    }
+    if let Some(v) = op["status"].as_str() {
+        c.execute("UPDATE copy SET status = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![copy_id, v, now])?;
+    }
+    // Champs facultatifs : une valeur nulle (ou un texte vide) efface vraiment le champ.
+    for field in ["notes", "condition", "purchase_date"] {
+        let v = match op.get(field) {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(Some(s.as_str())),
+            Some(Value::String(_)) | Some(Value::Null) => Some(None),
+            _ => None,
+        };
+        if let Some(v) = v {
+            c.execute(&format!("UPDATE copy SET {field} = ?2, updated_at = ?3 WHERE id = ?1"), rusqlite::params![copy_id, v, now])?;
+        }
+    }
+    for field in ["purchase_price_cents", "estimated_value_cents"] {
+        let v = match op.get(field) {
+            Some(Value::Null) => Some(None),
+            Some(x) => x.as_i64().map(Some),
+            None => None,
+        };
+        if let Some(v) = v {
+            c.execute(&format!("UPDATE copy SET {field} = ?2, updated_at = ?3 WHERE id = ?1"), rusqlite::params![copy_id, v, now])?;
+        }
+    }
+    Ok(json!({ "copy_id": copy_id }))
+}
+
+fn set_deleted(c: &Connection, op: &Value, deleted: bool) -> Result<Value> {
+    let copy_id = op["copy_id"].as_str().ok_or_else(|| anyhow!("copy_id manquant"))?;
+    let now = db::now_ms();
+    c.execute(
+        "UPDATE copy SET deleted_at = ?2, updated_at = ?3 WHERE id = ?1",
+        rusqlite::params![copy_id, deleted.then_some(now), now],
+    )?;
+    Ok(json!({ "copy_id": copy_id }))
+}
+
+/// Correction manuelle : les champs modifiés sont verrouillés contre les mises à jour automatiques.
+fn apply_edition_fields(c: &Connection, edition_id: &str, fields: &Value) -> Result<()> {
+    const EDITABLE: &[&str] = &["title", "subtitle", "publisher", "published", "pages", "language", "book_type", "price_cents"];
+    let (locked, sources): (String, String) =
+        c.query_row("SELECT locked, sources FROM edition WHERE id = ?1", [edition_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut locked: Vec<String> = serde_json::from_str(&locked).unwrap_or_default();
+    let mut sources: Map<String, Value> = serde_json::from_str(&sources).unwrap_or_default();
+    let now = db::now_ms();
+    for f in EDITABLE {
+        let v = &fields[*f];
+        if v.is_null() {
+            continue;
+        }
+        let sql = format!("UPDATE edition SET {f} = ?2, updated_at = ?3 WHERE id = ?1");
+        match v {
+            Value::Number(n) => c.execute(&sql, rusqlite::params![edition_id, n.as_i64(), now])?,
+            Value::String(s) => c.execute(&sql, rusqlite::params![edition_id, s, now])?,
+            _ => continue,
+        };
+        if !locked.iter().any(|l| l == f) {
+            locked.push(f.to_string());
+        }
+        sources.insert(f.to_string(), "manuel".into());
+    }
+    c.execute(
+        "UPDATE edition SET locked = ?2, sources = ?3, updated_at = ?4 WHERE id = ?1",
+        rusqlite::params![edition_id, serde_json::to_string(&locked)?, Value::Object(sources).to_string(), now],
+    )?;
+    // Série et tome saisis à la main.
+    if let Some(name) = fields["series"].as_str().filter(|s| !s.trim().is_empty()) {
+        let number = fields["number"].as_str().map(str::to_string);
+        let s = crate::bnf::SeriesRef { title: name.to_string(), number, bnf_id: None };
+        resolve::attach_series(c, edition_id, &s)?;
+    }
+    Ok(())
+}
+
+fn update_edition(c: &Connection, op: &Value) -> Result<Value> {
+    let edition_id = op["edition_id"].as_str().ok_or_else(|| anyhow!("edition_id manquant"))?;
+    apply_edition_fields(c, edition_id, &op["edition"])?;
+    Ok(json!({ "edition_id": edition_id }))
+}
+
+/// Univers (regroupement de séries d'un même monde) et suivi d'une série. Un univers vide la sort de son groupe.
+fn update_series(c: &Connection, op: &Value) -> Result<Value> {
+    let series_id = op["series_id"].as_str().ok_or_else(|| anyhow!("series_id manquant"))?;
+    let now = db::now_ms();
+    if let Some(u) = op.get("universe") {
+        let u = u.as_str().map(str::trim).filter(|s| !s.is_empty());
+        c.execute("UPDATE series SET universe = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![series_id, u, now])?;
+    }
+    if let Some(f) = op["followed"].as_bool() {
+        c.execute("UPDATE series SET followed = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![series_id, f, now])?;
+    }
+    Ok(json!({ "series_id": series_id }))
+}
+
+/// Fusionne une série dans une autre (doublon créé par la BnF sous un autre intitulé) : chaque tome rejoint
+/// le tome de même numéro de la série cible, ou y est déplacé ; la série absorbée renvoie vers la cible.
+fn merge_series(c: &Connection, op: &Value) -> Result<Value> {
+    let from = op["series_id"].as_str().ok_or_else(|| anyhow!("series_id manquant"))?;
+    let into = op["into_series_id"].as_str().ok_or_else(|| anyhow!("into_series_id manquant"))?;
+    anyhow::ensure!(from != into, "une série ne peut pas être fusionnée avec elle-même");
+    let alive: bool = c
+        .query_row("SELECT EXISTS (SELECT 1 FROM series WHERE id = ?1 AND deleted_at IS NULL)", [into], |r| r.get(0))?;
+    anyhow::ensure!(alive, "série cible introuvable");
+    let now = db::now_ms();
+    let entries: Vec<(String, Option<String>, bool)> = c
+        .prepare("SELECT id, number, out_of_numbering FROM series_entry WHERE series_id = ?1 AND deleted_at IS NULL")?
+        .query_map([from], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (entry, number, oon) in entries {
+        let target: Option<String> = match (&number, oon) {
+            (Some(n), false) => c
+                .query_row(
+                    "SELECT id FROM series_entry WHERE series_id = ?1 AND number = ?2 AND out_of_numbering = 0 AND deleted_at IS NULL",
+                    [into, n.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            _ => None,
+        };
+        match target {
+            Some(t) => {
+                let editions: Vec<String> = c
+                    .prepare("SELECT edition_id FROM series_entry_edition WHERE entry_id = ?1 AND deleted_at IS NULL")?
+                    .query_map([&entry], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for ed in editions {
+                    c.execute(
+                        "INSERT INTO series_entry_edition (id, entry_id, edition_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
+                         ON CONFLICT (entry_id, edition_id) DO UPDATE SET deleted_at = NULL, updated_at = ?4",
+                        rusqlite::params![db::new_id(), t, ed, now],
+                    )?;
+                }
+                c.execute(
+                    "UPDATE series_entry_edition SET deleted_at = ?2, updated_at = ?2 WHERE entry_id = ?1 AND deleted_at IS NULL",
+                    rusqlite::params![entry, now],
+                )?;
+                c.execute("UPDATE series_entry SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", rusqlite::params![entry, now])?;
+            }
+            None => {
+                c.execute("UPDATE series_entry SET series_id = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![entry, into, now])?;
+            }
+        }
+    }
+    c.execute(
+        "UPDATE series SET deleted_at = ?2, merged_into = ?3, updated_at = ?2 WHERE id = ?1",
+        rusqlite::params![from, now, into],
+    )?;
+    // Les autres séries déjà fusionnées dans celle-ci suivent.
+    c.execute("UPDATE series SET merged_into = ?2, updated_at = ?3 WHERE merged_into = ?1", rusqlite::params![from, into, now])?;
+    Ok(json!({ "series_id": into }))
+}
+
+/// Supprime une série sans livre possédé (tomes et liens compris). Avec des livres, il faut fusionner.
+fn delete_series(c: &Connection, op: &Value) -> Result<Value> {
+    let id = op["series_id"].as_str().ok_or_else(|| anyhow!("series_id manquant"))?;
+    let owned: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM copy k JOIN series_entry_edition l ON l.edition_id = k.edition_id AND l.deleted_at IS NULL
+                         JOIN series_entry e ON e.id = l.entry_id AND e.deleted_at IS NULL
+                        WHERE e.series_id = ?1 AND k.deleted_at IS NULL)",
+        [id],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(!owned, "cette série contient des livres : fusionnez-la dans une autre série");
+    let now = db::now_ms();
+    c.execute(
+        "UPDATE series_entry_edition SET deleted_at = ?2, updated_at = ?2
+          WHERE deleted_at IS NULL AND entry_id IN (SELECT id FROM series_entry WHERE series_id = ?1)",
+        rusqlite::params![id, now],
+    )?;
+    c.execute("UPDATE series_entry SET deleted_at = ?2, updated_at = ?2 WHERE series_id = ?1 AND deleted_at IS NULL", rusqlite::params![id, now])?;
+    c.execute("UPDATE series SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", rusqlite::params![id, now])?;
+    Ok(json!({ "series_id": id }))
+}
+
+/// Range une édition comme tome N de sa série : sert aux livres importés sans numéro (« hors numérotation »)
+/// et aux erreurs de rangement. Les anciens tomes hors numérotation de cette édition, devenus vides, disparaissent.
+/// « 3 » : un tome ; « 1-3 » : une intégrale des tomes 1 à 3 ; « 10,11,12 » ou « 2,4-6 » : une liste.
+fn parse_numbers(raw: &str) -> Result<Vec<String>> {
+    let mut numbers: Vec<String> = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b): (u32, u32) = (a.trim().parse()?, b.trim().parse()?);
+                anyhow::ensure!(a >= 1 && a < b && b - a < 50, "plage de tomes invalide");
+                numbers.extend((a..=b).map(|n| n.to_string()));
+            }
+            None => {
+                anyhow::ensure!(db::is_regular_number(part), "numéro de tome invalide");
+                numbers.push(part.to_string());
+            }
+        }
+    }
+    anyhow::ensure!(!numbers.is_empty(), "numéro de tome invalide");
+    anyhow::ensure!(numbers.len() <= 50, "trop de tomes");
+    numbers.dedup();
+    Ok(numbers)
+}
+
+fn place_edition(c: &Connection, op: &Value) -> Result<Value> {
+    let edition_id = op["edition_id"].as_str().ok_or_else(|| anyhow!("edition_id manquant"))?;
+    let series_id = op["series_id"].as_str().ok_or_else(|| anyhow!("series_id manquant"))?;
+    let raw = op["number"].as_str().map(str::trim).unwrap_or("");
+    let numbers = parse_numbers(raw)?;
+    let entries: Vec<String> = numbers.iter().map(|n| db::ensure_entry(c, series_id, Some(n), None, false)).collect::<Result<_>>()?;
+    let now = db::now_ms();
+    let old: Vec<String> = c
+        .prepare(
+            "SELECT l.entry_id FROM series_entry_edition l JOIN series_entry e ON e.id = l.entry_id
+             WHERE l.edition_id = ?1 AND e.series_id = ?2 AND l.deleted_at IS NULL",
+        )?
+        .query_map([edition_id, series_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for e in old.iter().filter(|e| !entries.contains(e)) {
+        c.execute(
+            "UPDATE series_entry_edition SET deleted_at = ?3, updated_at = ?3 WHERE entry_id = ?1 AND edition_id = ?2",
+            rusqlite::params![e, edition_id, now],
+        )?;
+        c.execute(
+            "UPDATE series_entry SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND out_of_numbering = 1
+             AND NOT EXISTS (SELECT 1 FROM series_entry_edition l WHERE l.entry_id = series_entry.id AND l.deleted_at IS NULL)",
+            rusqlite::params![e, now],
+        )?;
+    }
+    for entry in &entries {
+        c.execute(
+            "INSERT INTO series_entry_edition (id, entry_id, edition_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT (entry_id, edition_id) DO UPDATE SET deleted_at = NULL, updated_at = excluded.updated_at",
+            rusqlite::params![db::new_id(), entry, edition_id, now],
+        )?;
+    }
+    Ok(json!({ "edition_id": edition_id, "entries": entries }))
+}
+
+/// Livres possédés rangés hors numérotation (import sans numéro de tome) dont le titre est celui
+/// d'un tome numéroté de la même série : on les y range. Renvoie une ligne par livre rangé.
+pub fn reconcile_titles(c: &Connection) -> Result<Vec<String>> {
+    let mut q = c.prepare(
+        "SELECT DISTINCT e.id, e.title, se.series_id, s.name
+           FROM copy cp
+           JOIN edition e ON e.id = cp.edition_id AND e.deleted_at IS NULL
+           JOIN series_entry_edition l ON l.edition_id = e.id AND l.deleted_at IS NULL
+           JOIN series_entry se ON se.id = l.entry_id AND se.deleted_at IS NULL AND se.out_of_numbering = 1
+           JOIN series s ON s.id = se.series_id
+          WHERE cp.deleted_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM series_entry_edition l2 JOIN series_entry x ON x.id = l2.entry_id
+                             WHERE l2.edition_id = e.id AND l2.deleted_at IS NULL AND x.series_id = se.series_id
+                               AND x.out_of_numbering = 0 AND x.deleted_at IS NULL)",
+    )?;
+    let todo: Vec<(String, String, String, String)> =
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut done = Vec::new();
+    for (edition_id, title, series_id, series_name) in todo {
+        let key = db::name_key(&title);
+        if key.is_empty() || key == db::name_key(&series_name) {
+            continue;
+        }
+        let mut q = c.prepare(
+            "SELECT number, title FROM series_entry WHERE series_id = ?1 AND out_of_numbering = 0 AND deleted_at IS NULL AND title IS NOT NULL",
+        )?;
+        let matches: Vec<String> = q
+            .query_map([&series_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter(|(_, t)| db::name_key(t) == key)
+            .map(|(n, _)| n)
+            .collect();
+        // Un seul tome du même titre : sans ambiguïté. Plusieurs (« Journal de guerre » 4 et 5) : on laisse l'humain choisir.
+        if let [number] = matches.as_slice() {
+            place_edition(c, &json!({ "edition_id": edition_id, "series_id": series_id, "number": number }))?;
+            done.push(format!("{series_name} : « {title} » rangé comme tome {number}"));
+        }
+    }
+    Ok(done)
+}
+
+fn record_scan(c: &Connection, op: &Value, device: &str) -> Result<Value> {
+    let now = db::now_ms();
+    c.execute(
+        "INSERT INTO scan_event (id, code, verdict, mode, device_id, scanned_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) ON CONFLICT (id) DO NOTHING",
+        rusqlite::params![
+            op["op_id"].as_str(),
+            op["code"].as_str().unwrap_or(""),
+            op["verdict"].as_str().unwrap_or(""),
+            op["mode"].as_str().unwrap_or(""),
+            device,
+            op["scanned_at"].as_i64().unwrap_or(now),
+            now
+        ],
+    )?;
+    Ok(Value::Null)
+}
+
+/// Recherche en ligne d'un code lu, pour le verdict « inconnu » quand le réseau le permet.
+async fn lookup(_auth: Auth, State(st): State<AppState>, Path(code): Path<String>) -> ApiResult<Response> {
+    let Some(isbn13) = isbn::normalize(&code) else {
+        return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": "ce code n'est pas un ISBN" }))).into_response());
+    };
+    let id = st.resolver.resolve(&st.db, &isbn13).await?;
+    // Une nouvelle série connue : on va chercher ses autres tomes, sans faire attendre le verdict.
+    if let Some(eid) = &id {
+        let eid = eid.clone();
+        let stale = resolve::with_db(&st.db, move |c| {
+            let mut q = c.prepare(
+                "SELECT DISTINCT s.id FROM series s JOIN series_entry e ON e.series_id = s.id
+                 JOIN series_entry_edition l ON l.entry_id = e.id WHERE l.edition_id = ?1 AND s.refreshed_at IS NULL",
+            )?;
+            Ok(q.query_map([&eid], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await?;
+        for sid in stale {
+            let (db, http) = (st.db.clone(), st.resolver.http.clone());
+            tokio::spawn(async move {
+                if let Err(e) = series::refresh(&db, &http, &sid).await {
+                    tracing::warn!("tomes de la série {sid} : {e:#}");
+                }
+            });
+        }
+    }
+    Ok(Json(json!({ "isbn13": isbn13, "edition_id": id })).into_response())
+}
+
+async fn refresh_series(_auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let r = series::refresh(&st.db, &st.resolver.http, &id).await?;
+    // Les tomes nouvellement connus permettent souvent de ranger des livres importés sans numéro.
+    let placed = resolve::with_db(&st.db, |c| reconcile_titles(c)).await.unwrap_or_default();
+    for p in &placed {
+        tracing::info!("{p}");
+    }
+    // Les couvertures des tomes nouvellement connus arrivent par la tâche de fond du serveur.
+    Ok(Json(json!({ "series": r.series, "notices": r.notices, "kept": r.kept, "entries": r.entries })))
+}
+
+async fn export_json(_auth: Auth, State(st): State<AppState>) -> ApiResult<Response> {
+    let body = resolve::with_db(&st.db, |c| {
+        let mut out = Map::new();
+        out.insert("exported_at".into(), db::now_ms().into());
+        for t in SYNCED.iter().chain(&["scan_event"]) {
+            out.insert(t.to_string(), rows_as_json(c, &format!("SELECT * FROM {t}"), &[])?.into());
+        }
+        out.insert("users".into(), users(c)?.into());
+        Ok(Value::Object(out))
+    })
+    .await?;
+    Ok((
+        [(header::CONTENT_DISPOSITION, "attachment; filename=\"tranche.json\"")],
+        Json(body),
+    )
+        .into_response())
+}
+
+fn csv_field(v: &Value) -> String {
+    let s = match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    if s.contains([',', '"', '\n', ';']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
+/// Un exemplaire par ligne, avec sa fiche, sa série et ses auteurs : de quoi tout reprendre dans un tableur.
+async fn export_csv(_auth: Auth, State(st): State<AppState>) -> ApiResult<Response> {
+    let rows = resolve::with_db(&st.db, |c| {
+        rows_as_json(
+            c,
+            "SELECT c.id AS copy_id, e.isbn13, e.title, e.subtitle,
+                    (SELECT group_concat(name, ' / ') FROM (SELECT ct.name FROM edition_contributor ec
+                        JOIN contributor ct ON ct.id = ec.contributor_id
+                        WHERE ec.edition_id = e.id AND ec.deleted_at IS NULL ORDER BY ec.position)) AS authors,
+                    e.publisher, e.published, e.book_type,
+                    (SELECT s.name FROM series_entry_edition l JOIN series_entry se ON se.id = l.entry_id
+                        JOIN series s ON s.id = se.series_id WHERE l.edition_id = e.id AND l.deleted_at IS NULL LIMIT 1) AS series,
+                    (SELECT se.number FROM series_entry_edition l JOIN series_entry se ON se.id = l.entry_id
+                        WHERE l.edition_id = e.id AND l.deleted_at IS NULL LIMIT 1) AS number,
+                    c.owner, c.status, e.price_cents, c.purchase_price_cents, c.purchase_date,
+                    c.estimated_value_cents, c.edition_verified, c.notes
+             FROM copy c JOIN edition e ON e.id = c.edition_id
+             WHERE c.deleted_at IS NULL ORDER BY series, number, e.title",
+            &[],
+        )
+    })
+    .await?;
+    let cols = [
+        "copy_id", "isbn13", "title", "subtitle", "authors", "publisher", "published", "book_type", "series", "number",
+        "owner", "status", "price_cents", "purchase_price_cents", "purchase_date", "estimated_value_cents",
+        "edition_verified", "notes",
+    ];
+    let mut out = cols.join(",") + "\n";
+    for r in rows {
+        out += &cols.iter().map(|c| csv_field(&r[*c])).collect::<Vec<_>>().join(",");
+        out.push('\n');
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"tranche.csv\""),
+        ],
+        out,
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn numbers_list() {
+        assert_eq!(parse_numbers("2,4-6").unwrap(), vec!["2", "4", "5", "6"]);
+        assert_eq!(parse_numbers("1-3").unwrap(), vec!["1", "2", "3"]);
+        assert_eq!(parse_numbers(" 10, 11 ,12,13").unwrap(), vec!["10", "11", "12", "13"]);
+        assert_eq!(parse_numbers("7").unwrap(), vec!["7"]);
+        assert!(parse_numbers("").is_err());
+        assert!(parse_numbers("3-1").is_err());
+        assert!(parse_numbers("1-60").is_err());
+        assert!(parse_numbers("HS").is_err());
+    }
+
+    fn base() -> Connection {
+        let c = db::open(Path::new(":memory:")).unwrap();
+        db::declare_user(&c, "alice", "Alice").unwrap();
+        c
+    }
+
+    fn edition(c: &Connection, isbn: Option<&str>, title: &str) -> String {
+        let id = db::new_id();
+        c.execute("INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, ?2, ?3, 0, 0)", rusqlite::params![id, isbn, title]).unwrap();
+        id
+    }
+
+    #[test]
+    fn place_list_links_entries() {
+        let c = base();
+        let s = db::ensure_series(&c, "Descender", "comics").unwrap();
+        let ed = edition(&c, None, "Descender intégrale");
+        place_edition(&c, &json!({ "edition_id": ed, "series_id": s, "number": "2,4-6" })).unwrap();
+        let mut nums: Vec<String> = c
+            .prepare("SELECT e.number FROM series_entry e JOIN series_entry_edition l ON l.entry_id = e.id WHERE l.edition_id = ?1 AND l.deleted_at IS NULL")
+            .unwrap()
+            .query_map([&ed], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        nums.sort();
+        assert_eq!(nums, vec!["2", "4", "5", "6"]);
+    }
+
+    #[test]
+    fn add_copy_unverified() {
+        let c = base();
+        let ed = edition(&c, None, "Largo Winch 3");
+        add_copy(&c, &json!({ "copy_id": "c1", "edition_id": ed, "edition_verified": false }), None, "alice").unwrap();
+        add_copy(&c, &json!({ "copy_id": "c2", "edition_id": ed }), None, "alice").unwrap();
+        let v = |id: &str| c.query_row("SELECT edition_verified FROM copy WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).unwrap();
+        assert!(!v("c1"));
+        assert!(v("c2"));
+    }
+
+    #[test]
+    fn update_copy_clears_fields() {
+        let c = base();
+        let ed = edition(&c, None, "Largo Winch 3");
+        add_copy(&c, &json!({ "copy_id": "c1", "edition_id": ed }), None, "alice").unwrap();
+        update_copy(&c, &json!({ "copy_id": "c1", "purchase_price_cents": 500, "condition": "bon", "notes": "[EO]" })).unwrap();
+        update_copy(&c, &json!({ "copy_id": "c1", "purchase_price_cents": null, "condition": null, "notes": "" })).unwrap();
+        let (p, cond, n): (Option<i64>, Option<String>, Option<String>) = c
+            .query_row("SELECT purchase_price_cents, condition, notes FROM copy WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!((p, cond, n), (None, None, None));
+        // Un champ absent de l'opération ne change pas.
+        update_copy(&c, &json!({ "copy_id": "c1", "estimated_value_cents": 1200 })).unwrap();
+        update_copy(&c, &json!({ "copy_id": "c1", "status": "doublon" })).unwrap();
+        let v: Option<i64> = c.query_row("SELECT estimated_value_cents FROM copy WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, Some(1200));
+    }
+
+    /// Rafale : la résolution (simulée) rattache l'ISBN au tome 3 ; l'exemplaire importé du tome 3 est confirmé,
+    /// le nouvel exemplaire disparaît.
+    #[test]
+    fn burst_merges_imported_copy() {
+        let c = base();
+        let s = db::ensure_series(&c, "Largo Winch", "bd").unwrap();
+        let entry = db::ensure_entry(&c, &s, Some("3"), Some("OPA"), false).unwrap();
+        let imported = edition(&c, None, "OPA");
+        db::link_entry_edition(&c, &entry, &imported).unwrap();
+        c.execute(
+            "INSERT INTO copy (id, edition_id, owner, status, edition_verified, created_at, updated_at) VALUES ('old', ?1, 'alice', 'possede', 0, 0, 0)",
+            [&imported],
+        )
+        .unwrap();
+        // L'ajout par code-barre arrive avant la fiche : édition minimale, pas encore dans la série.
+        add_copy(&c, &json!({ "copy_id": "new", "isbn": "9782803612345" }), Some("9782803612345"), "alice").unwrap();
+        assert_eq!(merge_imported(&c, "new").unwrap(), None);
+        // La résolution a trouvé la fiche et la range dans la série.
+        let scanned: String = c.query_row("SELECT id FROM edition WHERE isbn13 = '9782803612345'", [], |r| r.get(0)).unwrap();
+        db::link_entry_edition(&c, &entry, &scanned).unwrap();
+        assert_eq!(merge_imported(&c, "new").unwrap().as_deref(), Some("old"));
+        let (ed, ok): (String, bool) = c.query_row("SELECT edition_id, edition_verified FROM copy WHERE id = 'old'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(ed, scanned);
+        assert!(ok);
+        let gone: bool = c.query_row("SELECT deleted_at IS NOT NULL FROM copy WHERE id = 'new'", [], |r| r.get(0)).unwrap();
+        assert!(gone);
+        // Une seule fusion : rien d'autre à fusionner ensuite.
+        assert_eq!(merge_imported(&c, "old").unwrap(), None);
+    }
+
+    #[test]
+    fn merge_series_moves_entries() {
+        let c = base();
+        let a = db::ensure_series(&c, "Astérix", "bd").unwrap();
+        let b = db::ensure_series(&c, "Une aventure d'Astérix le Gaulois", "bd").unwrap();
+        let a29 = db::ensure_entry(&c, &a, Some("29"), Some("La Rose et le glaive"), false).unwrap();
+        let b29 = db::ensure_entry(&c, &b, Some("29"), None, false).unwrap();
+        let b30 = db::ensure_entry(&c, &b, Some("30"), None, false).unwrap();
+        let ed = edition(&c, Some("9782864970361"), "La Rose et le glaive");
+        db::link_entry_edition(&c, &b29, &ed).unwrap();
+        add_copy(&c, &json!({ "copy_id": "c1", "edition_id": ed }), None, "alice").unwrap();
+        assert!(delete_series(&c, &json!({ "series_id": b })).is_err());
+        merge_series(&c, &json!({ "series_id": b, "into_series_id": a })).unwrap();
+        let linked: bool = c
+            .query_row("SELECT EXISTS (SELECT 1 FROM series_entry_edition WHERE entry_id = ?1 AND edition_id = ?2 AND deleted_at IS NULL)", [&a29, &ed], |r| r.get(0))
+            .unwrap();
+        assert!(linked);
+        let moved: String = c.query_row("SELECT series_id FROM series_entry WHERE id = ?1", [&b30], |r| r.get(0)).unwrap();
+        assert_eq!(moved, a);
+        // La BnF renvoie encore l'ancien intitulé : on retombe sur la série fusionnée.
+        assert_eq!(db::ensure_series(&c, "Une aventure d'Astérix le Gaulois", "bd").unwrap(), a);
+        // Une série vide se supprime ; un nouveau livre la fait réapparaître.
+        let v = db::ensure_series(&c, "Vide", "bd").unwrap();
+        delete_series(&c, &json!({ "series_id": v })).unwrap();
+        assert_eq!(db::ensure_series(&c, "Vide", "bd").unwrap(), v);
+        let dead: bool = c.query_row("SELECT deleted_at IS NOT NULL FROM series WHERE id = ?1", [&v], |r| r.get(0)).unwrap();
+        assert!(!dead);
+    }
+}

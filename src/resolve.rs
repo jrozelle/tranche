@@ -1,0 +1,426 @@
+//! Résolution d'un ISBN en fiche d'édition : cache local, puis BnF, Google Books et Open Library en parallèle,
+//! fusion champ par champ avec une priorité par source. Les champs corrigés à la main ne sont jamais écrasés.
+
+use crate::{bnf, db, sources};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Map, Value};
+use std::path::PathBuf;
+
+#[derive(Clone)]
+pub struct Resolver {
+    pub http: reqwest::Client,
+    pub covers_dir: PathBuf,
+}
+
+pub async fn with_db<T: Send + 'static>(
+    db: &db::Db,
+    f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut conn = db.lock().map_err(|_| anyhow::anyhow!("verrou de base empoisonné"))?;
+        f(&mut conn)
+    })
+    .await?
+}
+
+/// Valeurs fusionnées, chacune avec sa source.
+#[derive(Default, Debug)]
+pub struct Merged {
+    pub fields: Vec<(&'static str, Value, &'static str)>,
+    pub contributors: Vec<(String, String)>,
+    pub series: Option<bnf::SeriesRef>,
+    pub cover_url: Option<String>,
+}
+
+impl Merged {
+    fn put(&mut self, field: &'static str, v: Option<Value>, src: &'static str) {
+        if let Some(v) = v.filter(|v| !v.is_null() && v.as_str() != Some("")) {
+            if !self.fields.iter().any(|(f, _, _)| *f == field) {
+                self.fields.push((field, v, src));
+            }
+        }
+    }
+}
+
+pub fn merge(notice: Option<&bnf::Notice>, google: Option<&sources::Partial>, ol: Option<&sources::Partial>) -> Merged {
+    let mut m = Merged::default();
+    if let Some(n) = notice {
+        m.put("title", Some(n.title.clone().into()), "bnf");
+        m.put("subtitle", n.subtitle.clone().map(Into::into), "bnf");
+        m.put("publisher", n.publisher.clone().map(Into::into), "bnf");
+        m.put("published", n.year.clone().map(Into::into), "bnf");
+        m.put("pages", n.pages.map(Into::into), "bnf");
+        m.put("language", n.language.clone().map(Into::into), "bnf");
+        m.put("price_cents", n.price_cents.map(Into::into), "bnf");
+        m.put("book_type", Some(guess_type(n).into()), "devine");
+        m.contributors = n.contributors.clone();
+        m.series = n.series.clone();
+    }
+    for (p, src) in [(google, "google"), (ol, "openlibrary")] {
+        let Some(p) = p else { continue };
+        m.put("title", p.title.clone().map(Into::into), src);
+        m.put("subtitle", p.subtitle.clone().map(Into::into), src);
+        m.put("publisher", p.publisher.clone().map(Into::into), src);
+        m.put("published", p.published.clone().map(Into::into), src);
+        m.put("pages", p.pages.map(Into::into), src);
+        m.put("language", p.language.clone().map(Into::into), src);
+        m.put("description", p.description.clone().map(Into::into), src);
+        m.put("price_cents", p.price_cents.map(Into::into), src);
+        if m.contributors.is_empty() {
+            m.contributors = p.authors.iter().map(|a| (a.clone(), "auteur".to_string())).collect();
+        }
+    }
+    // Couverture : celle de la BnF correspond à l'édition française exacte ; Open Library puis Google en repli.
+    m.cover_url = notice
+        .and_then(|n| n.ark.as_deref())
+        .map(bnf::cover_url)
+        .or_else(|| ol.and_then(|p| p.cover_url.clone()))
+        .or_else(|| google.and_then(|p| p.cover_url.clone()));
+    m
+}
+
+fn guess_type(n: &bnf::Notice) -> &'static str {
+    let publisher = n.publisher.as_deref().unwrap_or("").to_lowercase();
+    const MANGA: &[&str] = &["kana", "ki-oon", "pika", "kurokawa", "glénat manga", "akata", "kazé", "doki-doki", "naban"];
+    const COMICS: &[&str] = &["urban", "panini", "delcourt comics", "hicomics", "komics initiative"];
+    if MANGA.iter().any(|m| publisher.contains(m)) {
+        "manga"
+    } else if COMICS.iter().any(|m| publisher.contains(m)) {
+        "comics"
+    } else if n.illustrated && n.pages.is_none_or(|p| p <= 120) {
+        "bd"
+    } else if n.illustrated {
+        "livre_illustre"
+    } else {
+        "roman"
+    }
+}
+
+/// Crée ou met à jour l'édition d'un ISBN, en respectant les champs verrouillés. Renvoie son id.
+pub fn upsert_edition(conn: &Connection, isbn13: &str, m: &Merged, fetched: bool) -> Result<String> {
+    let now = db::now_ms();
+    let existing: Option<(String, String, String)> = conn
+        .query_row("SELECT id, sources, locked FROM edition WHERE isbn13 = ?1", [isbn13], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    let (id, mut srcs, locked) = match existing {
+        Some((id, s, l)) => (
+            id,
+            serde_json::from_str::<Map<String, Value>>(&s).unwrap_or_default(),
+            serde_json::from_str::<Vec<String>>(&l).unwrap_or_default(),
+        ),
+        None => {
+            let id = db::new_id();
+            let title = m.fields.iter().find(|(f, _, _)| *f == "title").and_then(|(_, v, _)| v.as_str()).unwrap_or(isbn13);
+            conn.execute(
+                "INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+                rusqlite::params![id, isbn13, title, now],
+            )?;
+            (id, Map::new(), Vec::new())
+        }
+    };
+    let is_new_type = !srcs.contains_key("book_type");
+    for (field, value, src) in &m.fields {
+        if locked.iter().any(|l| l == field) || (*field == "book_type" && !is_new_type) {
+            continue;
+        }
+        // Une source de priorité plus faible ne remplace pas une valeur déjà fournie par la BnF.
+        if srcs.get(*field).and_then(Value::as_str) == Some("bnf") && *src != "bnf" {
+            continue;
+        }
+        let sql = format!("UPDATE edition SET {field} = ?2 WHERE id = ?1");
+        match value {
+            Value::Number(n) => conn.execute(&sql, rusqlite::params![id, n.as_i64()])?,
+            Value::String(s) => conn.execute(&sql, rusqlite::params![id, s])?,
+            _ => continue,
+        };
+        srcs.insert(field.to_string(), Value::String(src.to_string()));
+    }
+    if let Some(u) = &m.cover_url {
+        conn.execute("UPDATE edition SET cover_url = ?2 WHERE id = ?1 AND cover_url IS NULL", rusqlite::params![id, u])?;
+    }
+    conn.execute(
+        "UPDATE edition SET sources = ?2, updated_at = ?3, fetched_at = CASE WHEN ?4 THEN ?3 ELSE fetched_at END WHERE id = ?1",
+        rusqlite::params![id, Value::Object(srcs).to_string(), now, fetched],
+    )?;
+    let has_contributors: bool =
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM edition_contributor WHERE edition_id = ?1)", [&id], |r| r.get(0))?;
+    if !has_contributors {
+        for (pos, (name, role)) in m.contributors.iter().enumerate() {
+            db::add_edition_contributor(conn, &id, name, role, pos as i64)?;
+        }
+    }
+    if let Some(s) = &m.series {
+        attach_series(conn, &id, s)?;
+    }
+    Ok(id)
+}
+
+/// Rattache une édition au tome de sa série (créés si besoin) et retient l'identifiant BnF de la série.
+pub fn attach_series(conn: &Connection, edition_id: &str, s: &bnf::SeriesRef) -> Result<()> {
+    let book_type: String = conn.query_row("SELECT book_type FROM edition WHERE id = ?1", [edition_id], |r| r.get(0))?;
+    let series_type = if book_type == "roman" || book_type == "autre" { "bd" } else { book_type.as_str() };
+    let series_id = db::ensure_series(conn, &s.title, series_type)?;
+    if let Some(bid) = &s.bnf_id {
+        let ids: String = conn.query_row("SELECT bnf_ids FROM series WHERE id = ?1", [&series_id], |r| r.get(0))?;
+        let mut ids: Vec<String> = serde_json::from_str(&ids).unwrap_or_default();
+        if !ids.contains(bid) {
+            ids.push(bid.clone());
+            conn.execute(
+                "UPDATE series SET bnf_ids = ?2, updated_at = ?3 WHERE id = ?1",
+                rusqlite::params![series_id, serde_json::to_string(&ids)?, db::now_ms()],
+            )?;
+        }
+    }
+    let already: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM series_entry_edition l JOIN series_entry e ON e.id = l.entry_id
+                        WHERE l.edition_id = ?1 AND e.series_id = ?2 AND l.deleted_at IS NULL)",
+        [edition_id, series_id.as_str()],
+        |r| r.get(0),
+    )?;
+    if already {
+        return Ok(());
+    }
+    let title: String = conn.query_row("SELECT title FROM edition WHERE id = ?1", [edition_id], |r| r.get(0))?;
+    let oon = s.number.as_deref().is_none_or(|n| !db::is_regular_number(n));
+    let entry = db::ensure_entry(conn, &series_id, s.number.as_deref(), Some(&title), oon)?;
+    db::link_entry_edition(conn, &entry, edition_id)
+}
+
+impl Resolver {
+    /// Résout un ISBN-13. Renvoie l'id de l'édition, ou None si aucune source ne le connaît.
+    pub async fn resolve(&self, database: &db::Db, isbn13: &str) -> Result<Option<String>> {
+        let isbn = isbn13.to_string();
+        let cached = with_db(database, move |c| {
+            Ok(c.query_row(
+                "SELECT id, fetched_at IS NOT NULL FROM edition WHERE isbn13 = ?1",
+                [&isbn],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?)
+        })
+        .await?;
+        if let Some((id, true)) = cached {
+            return Ok(Some(id));
+        }
+
+        let bnf = bnf::Client::new(self.http.clone());
+        let (n, g, o) = tokio::join!(
+            bnf.by_isbn(isbn13),
+            sources::google_books(&self.http, isbn13),
+            sources::open_library(&self.http, isbn13)
+        );
+        let n = n.inspect_err(|e| tracing::warn!("BnF {isbn13} : {e:#}")).ok().flatten();
+        let g = g.inspect_err(|e| tracing::warn!("Google Books {isbn13} : {e:#}")).ok().flatten();
+        let o = o.inspect_err(|e| tracing::warn!("Open Library {isbn13} : {e:#}")).ok().flatten();
+        if n.is_none() && g.is_none() && o.is_none() {
+            return Ok(cached.map(|(id, _)| id));
+        }
+        let merged = merge(n.as_ref(), g.as_ref(), o.as_ref());
+        let isbn = isbn13.to_string();
+        let id = with_db(database, move |c| {
+            let tx = c.transaction()?;
+            let id = upsert_edition(&tx, &isbn, &merged, true)?;
+            tx.commit()?;
+            Ok(id)
+        })
+        .await?;
+        self.fetch_cover(database, &id).await;
+        Ok(Some(id))
+    }
+
+    /// Copie locale de la couverture, pour qu'elle reste visible hors ligne et sans dépendre des sources.
+    pub async fn fetch_cover(&self, database: &db::Db, edition_id: &str) -> CoverResult {
+        self.fetch_cover_paced(database, edition_id, std::time::Duration::ZERO).await
+    }
+
+    /// Essaie Open Library (par ISBN, sans limite de débit gênante) puis l'URL connue (la BnF le plus souvent),
+    /// en attendant `pace` avant tout appel à la BnF.
+    pub async fn fetch_cover_paced(&self, database: &db::Db, edition_id: &str, pace: std::time::Duration) -> CoverResult {
+        let eid = edition_id.to_string();
+        let Ok(Some((url, isbn13, key))) = with_db(database, move |c| {
+            Ok(c.query_row(
+                "SELECT cover_url, isbn13, COALESCE(isbn13, id) FROM edition
+                 WHERE id = ?1 AND cover_path IS NULL AND (cover_url IS NOT NULL OR isbn13 IS NOT NULL)",
+                [&eid],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()?)
+        })
+        .await
+        else {
+            return CoverResult::Missing;
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(i) = &isbn13 {
+            // Images des libraires indépendants (Place des Libraires, données Tite-Live) : la meilleure couverture
+            // des BD françaises ; un ISBN inconnu y rend une petite vignette PNG, écartée par shrink().
+            candidates.push(format!("https://images.epagine.fr/{}/{i}_1_75.jpg", &i[i.len() - 3..]));
+            candidates.push(format!("https://covers.openlibrary.org/b/isbn/{i}-L.jpg?default=false"));
+        }
+        if let Some(u) = url.filter(|u| !candidates.contains(u)) {
+            candidates.push(u);
+        }
+        let mut unreachable = false;
+        for url in candidates {
+            if url.contains("bnf.fr") && !pace.is_zero() {
+                tokio::time::sleep(pace).await;
+            } else if !pace.is_zero() {
+                // Les autres sources tolèrent bien plus, mais on reste poli.
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            }
+            let key = key.clone();
+            let result: Result<String> = async {
+                let bytes = self.http.get(&url).send().await?.error_for_status()?.bytes().await?;
+                anyhow::ensure!(bytes.len() > 1000, "couverture vide");
+                // Réduite à 480 px de haut : assez pour un écran Retina, assez léger pour tout garder hors ligne.
+                let small = tokio::task::spawn_blocking(move || shrink(&bytes)).await??;
+                tokio::fs::create_dir_all(&self.covers_dir).await?;
+                let name = format!("{key}.jpg");
+                tokio::fs::write(self.covers_dir.join(&name), &small).await?;
+                Ok(name)
+            }
+            .await;
+            match result {
+                Ok(name) => {
+                    let eid = edition_id.to_string();
+                    let _ = with_db(database, move |c| {
+                        c.execute(
+                            "UPDATE edition SET cover_path = ?2, updated_at = ?3 WHERE id = ?1",
+                            rusqlite::params![eid, name, db::now_ms()],
+                        )?;
+                        Ok(())
+                    })
+                    .await;
+                    return CoverResult::Saved;
+                }
+                // Panne réseau ou refus de connexion : rien à retenir, on réessaiera.
+                Err(e) if e.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout() || r.is_request()) => {
+                    tracing::warn!("couverture {url} : {e:#}");
+                    unreachable = true;
+                }
+                Err(e) => tracing::debug!("couverture {url} : {e:#}"),
+            }
+        }
+        if unreachable {
+            return CoverResult::Unreachable;
+        }
+        let eid = edition_id.to_string();
+        let _ = with_db(database, move |c| {
+            c.execute("UPDATE edition SET cover_checked_at = ?2 WHERE id = ?1", rusqlite::params![eid, db::now_ms()])?;
+            Ok(())
+        })
+        .await;
+        CoverResult::Missing
+    }
+
+    /// Cherche les couvertures manquantes, une à la fois, avec `pace` entre deux appels à la BnF.
+    /// La BnF coupe toute l'adresse IP (la prod comprise) au-delà d'un très petit débit : à la première
+    /// panne réseau, on s'arrête (Err) et l'appelant attend avant de reprendre. Les livres possédés passent d'abord.
+    /// Les éditions déjà essayées depuis moins de `retry_days` jours sont sautées. Renvoie (essayées, trouvées).
+    pub async fn fill_covers(&self, database: &db::Db, retry_days: i64, pace: std::time::Duration, limit: usize) -> Result<(usize, usize)> {
+        let since = db::now_ms() - retry_days * 86_400_000;
+        let todo: Vec<(String, String, Option<String>)> = with_db(database, move |c| {
+            let mut q = c.prepare(
+                "SELECT id, isbn13, cover_url FROM edition
+                 WHERE deleted_at IS NULL AND isbn13 IS NOT NULL AND cover_path IS NULL
+                   AND (cover_checked_at IS NULL OR cover_checked_at < ?1)
+                 ORDER BY EXISTS (SELECT 1 FROM copy WHERE copy.edition_id = edition.id AND copy.deleted_at IS NULL) DESC,
+                          -- Puis les autres éditions des tomes possédés : les exemplaires importés sans ISBN leur empruntent leur couverture.
+                          EXISTS (SELECT 1 FROM series_entry_edition l
+                                    JOIN series_entry_edition l2 ON l2.entry_id = l.entry_id AND l2.deleted_at IS NULL
+                                    JOIN copy c2 ON c2.edition_id = l2.edition_id AND c2.deleted_at IS NULL
+                                   WHERE l.edition_id = edition.id AND l.deleted_at IS NULL
+                                     -- … sauf si ce tome a déjà une couverture par une autre de ses éditions.
+                                     AND NOT EXISTS (SELECT 1 FROM series_entry_edition l3 JOIN edition e3 ON e3.id = l3.edition_id
+                                                      WHERE l3.entry_id = l.entry_id AND l3.deleted_at IS NULL AND e3.cover_path IS NOT NULL)) DESC,
+                          cover_url IS NULL, created_at
+                 LIMIT ?2",
+            )?;
+            let rows = q.query_map(rusqlite::params![since, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await?;
+        let (mut tried, mut found) = (0, 0);
+        for (id, isbn, url) in todo {
+            tried += 1;
+            // Fichier déjà là (copié d'une autre instance) : rien à demander à personne.
+            let name = format!("{isbn}.jpg");
+            if self.covers_dir.join(&name).exists() {
+                let eid = id.clone();
+                with_db(database, move |c| {
+                    c.execute("UPDATE edition SET cover_path = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![eid, name, db::now_ms()])?;
+                    Ok(())
+                })
+                .await?;
+                found += 1;
+                continue;
+            }
+            // Open Library d'abord : gratuit pour la BnF, qui coupe l'IP au moindre excès.
+            match self.fetch_cover_paced(database, &id, pace).await {
+                CoverResult::Saved => {
+                    found += 1;
+                    continue;
+                }
+                CoverResult::Unreachable if url.is_some() => anyhow::bail!("source de couverture injoignable, on arrête là"),
+                _ if url.is_some() => continue,
+                _ => {}
+            }
+            // Pas d'URL connue : on demande l'ARK à la BnF, puis on retente avec sa couverture.
+            tokio::time::sleep(pace).await;
+            let ark = bnf::Client::new(self.http.clone()).by_isbn(&isbn).await.context("BnF injoignable")?.and_then(|n| n.ark);
+            let Some(u) = ark.as_deref().map(bnf::cover_url) else { continue };
+            let eid = id.clone();
+            with_db(database, move |c| {
+                c.execute("UPDATE edition SET cover_url = ?2 WHERE id = ?1", rusqlite::params![eid, u])?;
+                Ok(())
+            })
+            .await?;
+            match self.fetch_cover_paced(database, &id, pace).await {
+                CoverResult::Saved => found += 1,
+                CoverResult::Unreachable => anyhow::bail!("source de couverture injoignable, on arrête là"),
+                CoverResult::Missing => {}
+            }
+        }
+        Ok((tried, found))
+    }
+
+    /// Tâche de fond du serveur : une couverture toutes les `pace`, une heure de pause si la BnF refuse,
+    /// six heures quand il n'y a plus rien à chercher.
+    pub async fn cover_trickle(self, database: db::Db, pace: std::time::Duration) {
+        loop {
+            let pause = match self.fill_covers(&database, 30, pace, 200).await {
+                Ok((0, _)) => 6 * 3600,
+                Ok((tried, found)) => {
+                    tracing::info!("couvertures : {found} trouvées sur {tried} essayées");
+                    60
+                }
+                Err(e) => {
+                    tracing::warn!("couvertures : {e:#} ; reprise dans une heure");
+                    3600
+                }
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+        }
+    }
+}
+
+pub enum CoverResult {
+    Saved,
+    Missing,
+    Unreachable,
+}
+
+/// Réduit une image à 480 px de haut au plus et la réencode en JPEG.
+fn shrink(bytes: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes)?;
+    // Vignettes « image non disponible » des sources : trop petites pour être une vraie couverture.
+    anyhow::ensure!(img.width() >= 200 && img.height() >= 250, "vignette de remplacement ({}x{})", img.width(), img.height());
+    let img = if img.height() > 480 { img.resize(10_000, 480, image::imageops::FilterType::Lanczos3) } else { img };
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82).encode_image(&img.to_rgb8())?;
+    Ok(out)
+}

@@ -1,0 +1,87 @@
+// Service worker : l'application et le lecteur de codes-barres sont gardés en cache pour marcher sans réseau.
+// L'API n'est jamais mise en cache (la copie du catalogue vit dans IndexedDB) ; les couvertures le sont.
+
+const VERSION = 'tranche-v14';
+const SHELL = [
+  '/',
+  '/index.html',
+  '/style.css?v=14',
+  '/manifest.webmanifest',
+  // Modules versionnés (app.js les importe avec ?v=14) : jamais un app.js neuf avec un catalog.js ancien.
+  '/js/app.js?v=14',
+  '/js/store.js?v=14',
+  '/js/sync.js?v=14',
+  '/js/catalog.js?v=14',
+  '/js/scanner.js?v=14',
+  '/vendor/barcode-detector-ponyfill.js',
+  '/vendor/zxing_reader.wasm',
+  '/icons/icon.svg',
+  '/icons/icon-180.png',
+  '/icons/icon-512.png',
+];
+
+// Derrière Authelia, une session expirée transforme toute requête en redirection vers la page de connexion :
+// seule une réponse directe et réussie de Tranche est gardée en cache.
+const cacheable = (res) => res.ok && !res.redirected && res.type === 'basic';
+
+// Une nouvelle version s'installe et attend : la page propose « Recharger » (pas de coupure en pleine saisie).
+self.addEventListener('install', (e) => {
+  e.waitUntil(
+    caches
+      .open(VERSION)
+      .then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' }))))
+      .then(async () => {
+        const hasOld = (await caches.keys()).some((k) => k.startsWith('tranche-') && k !== VERSION);
+        if (!hasOld) return self.skipWaiting(); // premier passage : rien à remplacer
+        for (const c of await self.clients.matchAll({ type: 'window' })) c.postMessage({ type: 'update' });
+      }),
+  );
+});
+
+self.addEventListener('message', (e) => {
+  if (e.data?.type === 'skipWaiting') self.skipWaiting();
+  if (e.data?.type === 'hello') e.source?.postMessage({ type: 'update' }); // page ouverte après l'installation
+});
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== VERSION && k !== 'covers').map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener('fetch', (e) => {
+  const url = new URL(e.request.url);
+  if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/')) return;
+
+  if (url.pathname.startsWith('/covers/')) {
+    e.respondWith(
+      caches.open('covers').then(async (c) => {
+        const hit = await c.match(e.request);
+        if (hit) return hit;
+        const res = await fetch(e.request);
+        if (cacheable(res)) c.put(e.request, res.clone());
+        return res;
+      }),
+    );
+    return;
+  }
+
+  // Application : la coquille de CETTE version, depuis son propre cache (démarrage instantané, hors ligne compris).
+  // Seul install() écrit la coquille : jamais un index.html neuf dans le cache d'une version ancienne (il pointerait
+  // vers des modules ?v= absents de ce cache, et l'app ouverte hors ligne resterait blanche).
+  e.respondWith(
+    caches.open(VERSION).then(async (c) => {
+      const key = e.request.mode === 'navigate' ? '/index.html' : e.request;
+      const hit = await c.match(key);
+      if (hit) return hit;
+      try {
+        return await fetch(e.request);
+      } catch {
+        return (e.request.mode === 'navigate' && (await c.match('/index.html'))) || Response.error();
+      }
+    }),
+  );
+});

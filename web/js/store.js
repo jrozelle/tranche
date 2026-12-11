@@ -1,0 +1,190 @@
+// Copie locale du catalogue (IndexedDB) et file d'opérations en attente.
+// Le téléphone garde tout : le verdict en magasin ne dépend jamais du réseau.
+
+const DB_NAME = 'tranche';
+const DB_VERSION = 1;
+export const TABLES = ['edition', 'contributor', 'edition_contributor', 'series', 'series_entry', 'series_entry_edition', 'copy'];
+
+let dbp;
+
+/** Vrai quand IndexedDB est indisponible (vue web intégrée d'iOS, navigation privée) : tout tient en mémoire. */
+export let volatile = false;
+
+function open() {
+  dbp ??= new Promise((resolve) => {
+    // Certaines vues web d'iOS (lien ouvert depuis une appli épinglée) ne répondent jamais à indexedDB.open :
+    // au bout de 3 s, ou à la moindre erreur, on continue en mémoire plutôt que de rester figé.
+    const fallback = () => {
+      if (settled) return;
+      settled = true;
+      volatile = true;
+      resolve(memoryDb());
+    };
+    let settled = false;
+    const timer = setTimeout(fallback, 3000);
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        for (const t of TABLES) db.createObjectStore(t, { keyPath: 'id' });
+        db.createObjectStore('meta');
+        db.createObjectStore('outbox', { keyPath: 'op_id' });
+      };
+      req.onsuccess = () => {
+        clearTimeout(timer);
+        if (settled) return req.result.close();
+        settled = true;
+        resolve(req.result);
+      };
+      req.onerror = req.onblocked = () => {
+        clearTimeout(timer);
+        fallback();
+      };
+    } catch {
+      clearTimeout(timer);
+      fallback();
+    }
+  });
+  return dbp;
+}
+
+/** Imitation minimale d'IndexedDB en mémoire (les seules opérations utilisées ici). */
+function memoryDb() {
+  const keyPaths = { outbox: 'op_id', meta: null };
+  const data = new Map([...TABLES, 'meta', 'outbox'].map((t) => [t, new Map()]));
+  const request = (fn) => {
+    const r = {};
+    queueMicrotask(() => {
+      r.result = fn();
+      r.onsuccess?.();
+    });
+    return r;
+  };
+  return {
+    transaction() {
+      const tx = {
+        objectStore(name) {
+          const m = data.get(name);
+          const kp = name in keyPaths ? keyPaths[name] : 'id';
+          return {
+            get: (k) => request(() => m.get(k)),
+            getAll: () => request(() => [...m.values()].map((v) => structuredClone(v))),
+            put: (v, k) => request(() => m.set(kp ? v[kp] : k, structuredClone(v))),
+            delete: (k) => request(() => m.delete(k)),
+            clear: () => request(() => m.clear()),
+          };
+        },
+      };
+      // oncomplete est posé après les écritures : on le déclenche au tour suivant de la boucle.
+      let complete;
+      Object.defineProperty(tx, 'oncomplete', {
+        get: () => complete,
+        set: (fn) => {
+          complete = fn;
+          setTimeout(() => fn?.(), 0);
+        },
+      });
+      return tx;
+    },
+  };
+}
+
+function done(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+}
+
+function all(store) {
+  return new Promise((resolve, reject) => {
+    const r = store.getAll();
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+
+export async function getMeta(key) {
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const r = db.transaction('meta').objectStore('meta').get(key);
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+
+export async function setMeta(key, value) {
+  const db = await open();
+  const tx = db.transaction('meta', 'readwrite');
+  tx.objectStore('meta').put(value, key);
+  return done(tx);
+}
+
+/** Tout le catalogue local, table par table. */
+export async function loadAll() {
+  const db = await open();
+  const tx = db.transaction(TABLES);
+  const out = {};
+  for (const t of TABLES) out[t] = await all(tx.objectStore(t));
+  return out;
+}
+
+/** Applique un lot reçu du serveur. Un envoi complet remplace la copie locale. */
+export async function applyServerRows(payload) {
+  const db = await open();
+  const tx = db.transaction([...TABLES, 'meta'], 'readwrite');
+  for (const t of TABLES) {
+    const store = tx.objectStore(t);
+    if (payload.full) store.clear();
+    for (const row of payload[t] ?? []) store.put(row);
+  }
+  tx.objectStore('meta').put(payload.now, 'since');
+  tx.objectStore('meta').put(payload.users ?? [], 'users');
+  return done(tx);
+}
+
+/** Ligne créée sur le téléphone en attendant le serveur ; effacée au retour de la synchronisation. */
+export async function putPending(table, row) {
+  const db = await open();
+  const tx = db.transaction(table, 'readwrite');
+  tx.objectStore(table).put({ ...row, _pending: true });
+  return done(tx);
+}
+
+export async function dropPending() {
+  const db = await open();
+  const tx = db.transaction(TABLES, 'readwrite');
+  for (const t of TABLES) {
+    const store = tx.objectStore(t);
+    for (const row of await all(store)) if (row._pending) store.delete(row.id);
+  }
+  return done(tx);
+}
+
+export async function enqueue(op) {
+  const db = await open();
+  const tx = db.transaction('outbox', 'readwrite');
+  tx.objectStore('outbox').put({ ...op, queued_at: Date.now() });
+  return done(tx);
+}
+
+export async function dequeue(opIds) {
+  const db = await open();
+  const tx = db.transaction('outbox', 'readwrite');
+  for (const id of opIds) tx.objectStore('outbox').delete(id);
+  return done(tx);
+}
+
+export async function outbox() {
+  const db = await open();
+  const ops = await all(db.transaction('outbox').objectStore('outbox'));
+  return ops.sort((a, b) => a.queued_at - b.queued_at);
+}
+
+export async function reset() {
+  const db = await open();
+  const tx = db.transaction([...TABLES, 'meta', 'outbox'], 'readwrite');
+  for (const t of [...TABLES, 'outbox']) tx.objectStore(t).clear();
+  tx.objectStore('meta').delete('since');
+  return done(tx);
+}

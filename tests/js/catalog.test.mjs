@@ -1,0 +1,159 @@
+// Tests du moteur de réponse et de l'état des séries : node --test web/js/
+// Jeu figé extrait de la copie locale (Largo Winch, Astérix, Moréa, Thorgal, Descender, Ascender, Cupcake girls, XIII).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { Catalog } from '../../web/js/catalog.js';
+
+const data = JSON.parse(readFileSync(new URL('./fixtures/catalog-fixture.json', import.meta.url)));
+const cat = new Catalog(data, data.year);
+const sid = (name) => [...cat.series.values()].find((s) => s.name === name).id;
+const exactNum = (q) => {
+  const a = cat.answer(q);
+  return a.exact ? `${a.seriesHit.name} ${a.exact.entry.number}` : null;
+};
+
+test('série + numéro : la tuile exacte', () => {
+  assert.equal(exactNum('largo winch 23'), 'Largo Winch 23');
+  assert.equal(exactNum('asterix 38'), 'Astérix 38');
+  assert.equal(exactNum('morea 3'), 'Moréa 3');
+  assert.equal(exactNum('moréa tome 3'), 'Moréa 3');
+  assert.equal(exactNum('Astérix T.14'), 'Astérix 14');
+});
+
+test('un numéro est un filtre strict', () => {
+  const r = cat.search('asterix 3', 100);
+  assert.ok(r.length > 0);
+  assert.ok(r.every((d) => d.numbers.includes('3')), 'asterix 3 ne doit jamais donner le 38');
+  assert.ok(!r.some((d) => d.numbers.includes('38')));
+});
+
+test("ISBN d'une autre édition : vous l'avez dans une autre édition", () => {
+  const a = cat.answer('9782877648905');
+  assert.equal(a.kind, 'isbn');
+  assert.equal(a.verdict.kind, 'owned_other');
+  assert.ok(a.mine.length >= 1, 'le livre possédé est aussi listé');
+});
+
+test('ISBN-10 accepté', () => {
+  const a = cat.answer('2012101461');
+  assert.equal(a.kind, 'isbn');
+  assert.notEqual(a.verdict.kind, 'invalid');
+});
+
+test('auteur en nom complet', () => {
+  const a = cat.answer('Christophe Arleston');
+  assert.ok(a.mine.length > 0, 'des livres possédés');
+});
+
+test('faute de frappe dans le nom de série', () => {
+  assert.equal(cat.searchSeries('asterxi')[0]?.name, 'Astérix');
+  assert.ok(cat.answer('asterxi').mine.length > 0);
+});
+
+test('Thorgal : intégrale non rangée, pas de « manque le 9 »', () => {
+  const st = cat.seriesState(sid('Thorgal'));
+  assert.equal(st.integralesToPlace, 1);
+  assert.match(st.label, /1 intégrale : tomes à préciser/);
+});
+
+test('Thorgal : le Cycle de Qâ rangé sur 10-13 couvre ces tomes', () => {
+  const copy = data.copy.find((c) => cat.editions.get(c.edition_id)?.title === 'Le Cycle de Qâ');
+  const th = sid('Thorgal');
+  const d2 = structuredClone(data);
+  const entries = d2.series_entry.filter((e) => e.series_id === th && ['10', '11', '12', '13'].includes(e.number));
+  for (const e of entries) d2.series_entry_edition.push({ entry_id: e.id, edition_id: copy.edition_id, deleted_at: null });
+  d2.series_entry_edition = d2.series_entry_edition.filter((l) => !(l.edition_id === copy.edition_id && d2.series_entry.find((e) => e.id === l.entry_id)?.number === 'Intégrale'));
+  const c2 = new Catalog(d2, d2.year);
+  const st = c2.seriesState(th);
+  assert.equal(st.integralesToPlace, 0);
+  assert.deepEqual([...st.inIntegrale].sort((a, b) => a - b), [10, 11, 12, 13]);
+  assert.ok(!st.missingTiles.some((t) => ['10', '11', '12', '13'].includes(t.entry.number)));
+});
+
+test('Thorgal T29 : édition de référence courante, pas le tirage à 150 €', () => {
+  const th = sid('Thorgal');
+  const t29 = cat.grid(th).find((t) => t.entry.number === '29');
+  const m = cat.medians(th);
+  assert.ok(t29.edition.pages <= 1.3 * m.pages);
+  assert.ok(t29.edition.price_cents < 5000);
+});
+
+test('Astérix : tomes inconnus du catalogue', () => {
+  const st = cat.seriesState(sid('Astérix'));
+  assert.deepEqual(st.unknown, [25, 31, 34, 35, 36]);
+  assert.ok(!st.catalogueIncomplete);
+});
+
+test('Cupcake girls : tomes parus inconnus, jamais « à jour »', () => {
+  const st = cat.seriesState(sid('Cupcake girls'));
+  assert.ok(st.catalogueIncomplete);
+  assert.equal(st.label, 'T.19 · tomes parus inconnus');
+  assert.notEqual(st.tone, 'ok');
+});
+
+test('Descender : intégrales 1-3 et 4-6', () => {
+  const tiles = cat.grid(sid('Descender'));
+  assert.ok(tiles.filter((t) => t.regular).every((t) => t.inIntegrale));
+  assert.match(cat.seriesState(sid('Descender')).label, /À jour · 6\/6/);
+});
+
+test('Ascender : un livre sans numéro, pas « manque le 1 »', () => {
+  const st = cat.seriesState(sid('Ascender'));
+  assert.ok(!/manque/.test(st.label), st.label);
+  assert.match(st.label, /sans numéro/);
+});
+
+test('thorgal 10 : sans doute dans le Cycle de Qâ, jamais un « il vous manque » franc', () => {
+  const a = cat.answer('thorgal 10');
+  assert.equal(a.verdict.kind, 'missing');
+  assert.ok(a.verdict.doubt?.probable, 'le T.10 est pré-coché par le titre de l’intégrale');
+  assert.equal(a.verdict.doubt.ed.title, 'Le Cycle de Qâ');
+  const st = cat.seriesState(sid('Thorgal'));
+  assert.deepEqual([...st.suspects.keys()], ['10', '11', '12', '13']);
+});
+
+test('descender 4 : vous l’avez, dans l’intégrale 4-6', () => {
+  const a = cat.answer('descender 4');
+  assert.equal(a.kind, 'tome');
+  assert.equal(a.seriesHit.name, 'Descender');
+  assert.equal(a.verdict.kind, 'owned');
+  assert.ok(a.verdict.viaIntegrale);
+});
+
+test('Astérix : le dénominateur est le plus grand numéro paru, les inconnus comptés à part', () => {
+  const st = cat.seriesState(sid('Astérix'));
+  assert.equal(st.published, 41);
+  assert.deepEqual(st.unknownPub, [25, 31, 34, 35, 36]);
+  assert.match(st.label, /\/41 · .*5 inconnus/);
+});
+
+test('integrale : aucune fiche fantôme « manque »', () => {
+  const a = cat.answer('integrale');
+  assert.ok(a.missing.every((d) => cat.kindOf(d.entry, null) !== 'integrale'), a.missing.map((d) => d.entry.title).join(' | '));
+});
+
+test('un titre exact répond aussi (carte verdict)', () => {
+  const t = cat.grid(sid('Astérix')).find((x) => x.entry.number === '5');
+  const a = cat.answer(t.entry.title);
+  assert.ok(a.verdict, 'un verdict pour un titre exact');
+  assert.equal(a.verdict.entry.id, t.entry.id);
+});
+
+test('éditeurs : une seule graphie, jamais une ville', async () => {
+  const { publisherName } = await import('../../web/js/catalog.js');
+  assert.equal(publisherName('Éd. du Lombard'), 'Le Lombard');
+  assert.equal(publisherName('le Lombard'), 'Le Lombard');
+  assert.equal(publisherName('les Éditions du Lombard'), 'Le Lombard');
+  assert.equal(publisherName('les éd. Blake et Mortimer'), 'Éditions Blake et Mortimer');
+  assert.equal(publisherName('Hachette livre'), 'Hachette');
+  assert.equal(publisherName('Paris'), null);
+});
+
+test('auteurs : scénario avant dessin, rôle déduit de la série', () => {
+  const t = cat.grid(sid('Astérix')).find((x) => x.state === 'possede' && x.regular);
+  const c = cat.credits(t.copies[0].edition_id);
+  assert.ok(c.length >= 2, JSON.stringify(c));
+  assert.equal(c[0].role, 'scenario', JSON.stringify(c));
+  assert.ok(c.some((x) => x.role === 'dessin'));
+});
