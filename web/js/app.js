@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=23';
-import * as sync from './sync.js?v=23';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=23';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=23';
+import * as store from './store.js?v=24';
+import * as sync from './sync.js?v=24';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=24';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=24';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -565,15 +565,47 @@ async function assocScan(code, force = false) {
     return toast(`Ce code n'est pas un ISBN (${h(code)})`);
   }
   if (assoc.done.some((d) => d.isbn === isbn)) return feedback('beep');
-  const v = cat.verdict(isbn);
+  let v = cat.verdict(isbn);
+  if (!v.edition && !force && !assoc.single) {
+    // File de plusieurs livres : un code inconnu n'est pas forcément celui du livre affiché (pile prise dans le
+    // désordre, livre sauté). On cherche d'abord sa fiche, pour le donner au bon livre ou demander.
+    scanner?.pause();
+    toast('Code inconnu : recherche du livre…');
+    if (await sync.lookup(isbn)) {
+      await reload();
+      v = cat.verdict(isbn);
+    }
+    c = assocCurrent();
+    if (!c) return scanner?.pause(false);
+    if (!v.edition) {
+      // Introuvable (ou hors ligne) : rien ne dit que c'est le livre affiché, on le fait confirmer.
+      const ed = cat.editions.get(c.edition_id);
+      const en = cat.entriesOf(ed.id)[0];
+      feedback('unknown');
+      openSheet(`<h2>Livre introuvable</h2>
+        <p>Ce code-barre n’est dans aucun catalogue${sync.state.online ? '' : ' (hors ligne)'}. Est-ce bien <b>${en && /^\d/.test(en.number ?? '') ? `T.${h(en.number)} · ` : ''}${h(ed.title)}</b> ?</p>
+        <div class="actions"><button class="btn primary" data-a="yes">Oui, lui associer ce code</button><button class="btn" data-a="no">Non, rescanner</button></div>`);
+      $('#sheet').onclick = (e) => {
+        const a = e.target.closest('[data-a]')?.dataset.a;
+        if (!a) return;
+        closeSheet();
+        scanner?.pause(false);
+        if (a === 'yes') assocScan(code, true);
+      };
+      return;
+    }
+  }
   let tomeTxt = '';
   if (v.edition && !force) {
     // Les livres se prennent dans n'importe quel ordre : le code va au livre de la file qui a ce tome.
     const scanned = new Set(cat.entriesOf(v.edition.id).map((e) => e.id));
-    const k = assoc.ids.findIndex((id) => {
+    const open = (id) => {
       const x = cat.copies.find((y) => y.id === id);
-      return x && !x.edition_verified && !assoc.done.some((d) => d.copyId === id) && cat.entriesOf(x.edition_id).some((e) => scanned.has(e.id));
-    });
+      return x && !x.edition_verified && !assoc.done.some((d) => d.copyId === id) ? x : null;
+    };
+    let k = assoc.ids.findIndex((id) => open(id) && cat.entriesOf(open(id).edition_id).some((e) => scanned.has(e.id)));
+    // Fiche rangée dans aucune série : son titre (ou son « tome N ») désigne peut-être un livre de la file.
+    if (k < 0 && !scanned.size) k = assoc.ids.findIndex((id) => open(id) && sameBook(v.edition, open(id)));
     if (k >= 0 && assoc.ids[k] !== c.id) {
       assoc.i = k;
       c = assocCurrent();
@@ -591,13 +623,15 @@ async function assocScan(code, force = false) {
         const lab = (en, e) => (en && /^\d/.test(en.number ?? '') ? `T.${en.number}` : `« ${e.title} »`);
         // Tome marqué manquant mais présent sur l'étagère : le vrai sens de la situation, c'est « je l'ai ».
         const absent = !cat.copiesOfEntry(sameSeries.id).length;
+        // Ce tome a déjà reçu un code pendant cette file : l'un des deux scans s'est trompé de livre.
+        const twice = assoc.done.some((d) => cat.entriesOf(cat.copies.find((x) => x.id === d.copyId)?.edition_id).some((e) => e.id === sameSeries.id));
         openSheet(absent
           ? `<h2>Le ${h(lab(sameSeries, v.edition))} n’est pas dans la bibliothèque</h2>
           <p>Ce code est celui du <b>${h(lab(sameSeries, v.edition))}</b>${entryTitle(sameSeries) ? ` (${h(entryTitle(sameSeries))})` : ''}, marqué manquant. Vous l’avez sur l’étagère ?</p>
           <div class="actions"><button class="btn primary" data-a="add">Je l’ai : l’ajouter</button><button class="btn" data-a="no">Non, rescanner</button></div>
           <p class="hint"><button class="link" data-a="yes">C’est en fait le ${h(lab(curEn, cur))} : lui associer ce code</button></p>`
           : `<h2>Ce n'est pas le même livre ?</h2>
-          <p>Ce code est celui du <b>${h(lab(sameSeries, v.edition))}</b>, qui n’est pas dans la liste à confirmer. L’associer quand même au <b>${h(lab(curEn, cur))}</b> ?</p>
+          <p>Ce code est celui du <b>${h(lab(sameSeries, v.edition))}</b>, ${twice ? 'qui a déjà reçu un code tout à l’heure : l’un des deux scans s’est trompé de livre' : 'qui n’est pas dans la liste à confirmer'}. L’associer quand même au <b>${h(lab(curEn, cur))}</b> ?</p>
           <div class="actions"><button class="btn primary" data-a="no">Non, rescanner</button><button class="btn" data-a="yes">Associer quand même</button></div>`);
         $('#sheet').onclick = async (e) => {
           const a = e.target.closest('[data-a]')?.dataset.a;
@@ -635,6 +669,22 @@ async function assocScan(code, force = false) {
     };
     return;
   }
+  // Fiche connue mais rangée dans aucune série, qui ne ressemble pas au livre affiché : on demande.
+  if (!force && !assoc.single && v.edition && !itsSeries.length && !sameBook(v.edition, c)) {
+    scanner?.pause();
+    feedback('unknown');
+    openSheet(`<h2>Ce n'est pas le même livre ?</h2>
+      <p>Ce code-barre est celui de <b>${h(v.edition.title)}</b>. L’associer quand même à <b>${h(ed.title)}</b> ?</p>
+      <div class="actions"><button class="btn primary" data-a="no">Non, rescanner</button><button class="btn" data-a="yes">Associer quand même</button></div>`);
+    $('#sheet').onclick = (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (!a) return;
+      closeSheet();
+      scanner?.pause(false);
+      if (a === 'yes') assocScan(code, true);
+    };
+    return;
+  }
   scanner?.pause();
   await store.putPending('copy', { ...c, edition_verified: 1, updated_at: Date.now() });
   await sync.queue({ kind: 'confirm_copy', copy_id: c.id, isbn });
@@ -654,6 +704,15 @@ async function assocScan(code, force = false) {
   if (assoc.single) return endAssoc(true);
   nextAssoc();
   setTimeout(() => scanner?.pause(false), 600);
+}
+
+/** La fiche `ed` (rangée dans aucune série) est-elle le livre importé `copy` ? Même titre, ou « tome N » du même numéro. */
+function sameBook(ed, copy) {
+  const mine = cat.editions.get(copy.edition_id);
+  const t = normalize(ed.title);
+  if (!t || [mine?.title, ...cat.entriesOf(copy.edition_id).map((e) => e.title)].some((x) => x && normalize(x) === t)) return true;
+  const n = /\btome (\d+)$/.exec(t)?.[1];
+  return !!n && cat.entriesOf(copy.edition_id).some((e) => String(e.number) === n);
 }
 
 async function endAssoc(navigate) {

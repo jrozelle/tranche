@@ -414,11 +414,14 @@ fn confirm_copy_to(c: &Connection, copy_id: &str, new_edition: &str, verified: b
             [&old_edition],
             |r| r.get(0),
         )?;
-        if !still_used {
-            c.execute(
+        // L'édition sans ISBN de l'import disparaît avec ses liens. Une édition avec ISBN (deviné à l'import,
+        // ou celle d'un code scanné par erreur) reste une vraie édition de son tome : on garde son rangement.
+        if !still_used
+            && c.execute(
                 "UPDATE edition SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND isbn13 IS NULL",
                 rusqlite::params![old_edition, now],
-            )?;
+            )? > 0
+        {
             c.execute(
                 "UPDATE series_entry_edition SET deleted_at = ?2, updated_at = ?2 WHERE edition_id = ?1",
                 rusqlite::params![old_edition, now],
@@ -971,6 +974,37 @@ mod tests {
         assert!(gone);
         // Une seule fusion : rien d'autre à fusionner ensuite.
         assert_eq!(merge_imported(&c, "old").unwrap(), None);
+    }
+
+    /// Un exemplaire rangé sur l'édition (avec ISBN) d'un tome reçoit le code d'un autre tome : l'édition quittée
+    /// reste rangée à son tome, sinon une erreur de scan efface ce que le catalogue savait.
+    #[test]
+    fn confirm_keeps_links_of_isbn_edition() {
+        let c = base();
+        let s = db::ensure_series(&c, "Largo Winch", "bd").unwrap();
+        let t3 = db::ensure_entry(&c, &s, Some("3"), Some("OPA"), false).unwrap();
+        let t4 = db::ensure_entry(&c, &s, Some("4"), Some("Business Blues"), false).unwrap();
+        let ed3 = edition(&c, Some("9782803612345"), "OPA");
+        let ed4 = edition(&c, Some("9782803612352"), "Business Blues");
+        db::link_entry_edition(&c, &t3, &ed3).unwrap();
+        db::link_entry_edition(&c, &t4, &ed4).unwrap();
+        c.execute(
+            "INSERT INTO copy (id, edition_id, owner, status, edition_verified, created_at, updated_at) VALUES ('k', ?1, 'alice', 'possede', 0, 0, 0)",
+            [&ed4],
+        )
+        .unwrap();
+        confirm_copy_to(&c, "k", &ed3, true).unwrap();
+        let linked = |ed: &str, en: &str| -> bool {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM series_entry_edition WHERE edition_id = ?1 AND entry_id = ?2 AND deleted_at IS NULL)",
+                [ed, en],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(linked(&ed4, &t4), "l'édition du tome 4 reste au tome 4");
+        let alive: bool = c.query_row("SELECT deleted_at IS NULL FROM edition WHERE id = ?1", [&ed4], |r| r.get(0)).unwrap();
+        assert!(alive);
     }
 
     #[test]

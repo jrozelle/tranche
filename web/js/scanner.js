@@ -1,7 +1,7 @@
 // Caméra et lecture des codes-barres EAN-13.
 // Safari sur iPhone n'a pas l'API BarcodeDetector activée : on utilise alors zxing-wasm (copie locale, marche hors ligne).
 
-import { decodeEan13, toGray } from './ean.js?v=23';
+import { decodeEan13, toGray } from './ean.js?v=24';
 
 let detector = null;
 const pick = (codes) => codes.find((c) => /^\d{8,13}$/.test(c.rawValue))?.rawValue ?? null;
