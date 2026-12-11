@@ -22,16 +22,42 @@ pub struct Partial {
 
 /// Google Books sans clé : quota réduit mais suffisant pour un foyer. Une clé se passe par TRANCHE_GOOGLE_KEY.
 pub async fn google_books(http: &reqwest::Client, isbn13: &str) -> Result<Option<Partial>> {
-    let mut req = http
-        .get("https://www.googleapis.com/books/v1/volumes")
-        .timeout(SOURCE_TIMEOUT)
-        .query(&[("q", format!("isbn:{isbn13}"))]);
+    let v = google_query(http, &[("q", format!("isbn:{isbn13}"))]).await?;
+    Ok(v["items"].get(0).map(google_partial))
+}
+
+/// Recherche Google Books (livres en français) : chaque résultat avec son ISBN-13.
+pub async fn google_search(http: &reqwest::Client, q: &str) -> Result<Vec<(String, Partial)>> {
+    let v = google_query(http, &[("q", q.to_string()), ("langRestrict", "fr".into()), ("maxResults", "40".into()), ("printType", "books".into())]).await?;
+    Ok(v["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|it| {
+                    let isbn = it["volumeInfo"]["industryIdentifiers"]
+                        .as_array()?
+                        .iter()
+                        .find(|i| i["type"] == "ISBN_13")?["identifier"]
+                        .as_str()?
+                        .to_string();
+                    Some((isbn, google_partial(it)))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+async fn google_query(http: &reqwest::Client, params: &[(&str, String)]) -> Result<Value> {
+    let mut req = http.get("https://www.googleapis.com/books/v1/volumes").timeout(SOURCE_TIMEOUT).query(params);
     // Une variable vide (compose : `${TRANCHE_GOOGLE_KEY:-}`) n'est pas une clé : Google la refuse.
     if let Some(key) = std::env::var("TRANCHE_GOOGLE_KEY").ok().filter(|k| !k.trim().is_empty()) {
         req = req.query(&[("key", key)]);
     }
-    let v: Value = req.send().await?.error_for_status()?.json().await?;
-    let Some(item) = v["items"].get(0) else { return Ok(None) };
+    Ok(req.send().await?.error_for_status()?.json().await?)
+}
+
+fn google_partial(item: &Value) -> Partial {
     let info = &item["volumeInfo"];
     let s = |k: &str| info[k].as_str().map(str::to_string);
     let cover = info["imageLinks"]["thumbnail"]
@@ -42,7 +68,7 @@ pub async fn google_books(http: &reqwest::Client, isbn13: &str) -> Result<Option
         .filter(|p| p.get("currencyCode").and_then(Value::as_str) == Some("EUR"))
         .and_then(|p| p.get("amount")?.as_f64())
         .map(|a| (a * 100.0).round() as i64);
-    Ok(Some(Partial {
+    Partial {
         title: s("title"),
         subtitle: s("subtitle"),
         authors: info["authors"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
@@ -53,7 +79,7 @@ pub async fn google_books(http: &reqwest::Client, isbn13: &str) -> Result<Option
         description: s("description"),
         cover_url: cover,
         price_cents: price,
-    }))
+    }
 }
 
 /// Open Library : notice et couverture. La couverture n'est retenue que si elle existe vraiment.

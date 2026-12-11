@@ -72,6 +72,18 @@ pub fn merge(notice: Option<&bnf::Notice>, google: Option<&sources::Partial>, ol
             m.contributors = p.authors.iter().map(|a| (a.clone(), "auteur".to_string())).collect();
         }
     }
+    // Une intégrale que la BnF décrit comme un tome (titre « Gideon Falls », n° 2) quand une autre source la nomme
+    // « Intégrale Volume 2 » : ce n'est pas le tome 2. Rangée « Intégrale 2 », hors numérotation, sous le titre parlant.
+    if let (Some(n), Some(s)) = (notice, m.series.as_mut()) {
+        if !says_integrale(&n.title) {
+            if let Some(t) = [google, ol].into_iter().flatten().filter_map(|p| p.title.as_deref()).find(|t| says_integrale(t)) {
+                s.number = s.number.take().map(|v| format!("Intégrale {v}"));
+                if let Some(f) = m.fields.iter_mut().find(|(f, _, _)| *f == "title") {
+                    *f = ("title", t.into(), "google");
+                }
+            }
+        }
+    }
     // Couverture : celle de la BnF correspond à l'édition française exacte ; Open Library puis Google en repli.
     m.cover_url = notice
         .and_then(|n| n.ark.as_deref())
@@ -79,6 +91,11 @@ pub fn merge(notice: Option<&bnf::Notice>, google: Option<&sources::Partial>, ol
         .or_else(|| ol.and_then(|p| p.cover_url.clone()))
         .or_else(|| google.and_then(|p| p.cover_url.clone()));
     m
+}
+
+/// Le titre dit « intégrale » (accents et casse ignorés).
+pub fn says_integrale(t: &str) -> bool {
+    db::name_key(t).split(' ').any(|w| w == "integrale")
 }
 
 fn guess_type(n: &bnf::Notice) -> &'static str {
@@ -559,6 +576,23 @@ fn shrink(bytes: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// La BnF dit « Gideon Falls », tome 2 ; Google dit « Gideon Falls Intégrale Volume 2 » : c'est une intégrale.
+    #[test]
+    fn integrale_seen_by_google() {
+        let n = bnf::Notice {
+            title: "Gideon Falls".into(),
+            series: Some(bnf::SeriesRef { title: "Gideon Falls".into(), number: Some("2".into()), bnf_id: None }),
+            ..Default::default()
+        };
+        let g = sources::Partial { title: Some("Gideon Falls Intégrale Volume 2".into()), ..Default::default() };
+        let m = merge(Some(&n), Some(&g), None);
+        assert_eq!(m.series.unwrap().number.as_deref(), Some("Intégrale 2"));
+        assert_eq!(m.fields.iter().find(|(f, _, _)| *f == "title").unwrap().1, "Gideon Falls Intégrale Volume 2");
+        // Un vrai tome 2 : rien ne change.
+        let g2 = sources::Partial { title: Some("Péché originel".into()), ..Default::default() };
+        assert_eq!(merge(Some(&n), Some(&g2), None).series.unwrap().number.as_deref(), Some("2"));
+    }
+
     /// Un poche classé « livre illustré » par devinette prend le type « roman » de ses voisins de série.
     #[test]
     fn guessed_type_follows_series() {
