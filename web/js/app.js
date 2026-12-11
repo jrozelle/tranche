@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=30';
-import * as sync from './sync.js?v=30';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=30';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=30';
+import * as store from './store.js?v=31';
+import * as sync from './sync.js?v=31';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=31';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=31';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -2597,6 +2597,8 @@ function renderBookPage(editionId) {
   const entry = entries.find((e) => !e.out_of_numbering) ?? entries[0];
   const s = entry ? cat.series.get(entry.series_id) : null;
   const mine = copies.length > 0;
+  // Pas cette édition, mais le tome est là : dans une intégrale ou une autre édition. Surtout pas « il vous manque ».
+  const viaOther = !mine && entry && !entry.out_of_numbering ? cat.copiesOfEntry(entry.id) : [];
   const year = ed.published ? String(ed.published).slice(0, 4) : '';
   const special = cat.isSpecial(ed);
   const publisher = cat.publisherOf(ed);
@@ -2662,7 +2664,13 @@ function renderBookPage(editionId) {
   // Ligne d'état : chez qui (une ligne par personne), ou ce qui manque.
   let stateLine = '';
   const doubt = !mine && s && entry && !entry.out_of_numbering && cat.isPublished(entry) ? cat.doubt(s.id, entry) : null;
-  if (mine) {
+  if (viaOther.length) {
+    const holder = cat.editions.get(viaOther[0].edition_id);
+    const ns = numbersIn(holder.id, s.id);
+    const integ = ns.includes('-') || ns.includes(',');
+    const who = [...new Set(viaOther.map((c) => c.owner))].map(ownerName).join(', ');
+    stateLine = `<span class="dot st-possede"></span>Vous l’avez ${integ ? `dans l’intégrale ${h(ns)}` : 'dans une autre édition'} : <a class="link" href="#livre/${encodeURIComponent(holder.id)}">${h(displayTitle(holder))}</a> · chez ${h(who)}`;
+  } else if (mine) {
     stateLine = [...new Set(copies.map((c) => c.owner))].map((o) => {
       const cs = copies.filter((c) => c.owner === o);
       const other = cs.filter((c) => c.status !== 'possede' && c.status !== 'doublon');
@@ -2693,7 +2701,7 @@ function renderBookPage(editionId) {
   const oldOnly = !mine && onlyOldEdition(ed);
   // Tome manquant : le panier d'abord (le geste du rayon), « Je l'ai acheté » ensuite ; l'EAN se copie d'un tap sur sa ligne.
   const inBasket = entry && basket.has(entry.id);
-  const buyActions = !mine
+  const buyActions = viaOther.length ? '' : !mine
     ? `${entry && s && cat.isPublished(entry) ? `<button class="btn ${inBasket ? '' : 'primary'}" data-act="basket" aria-pressed="${!!inBasket}">${inBasket ? 'Dans le panier ✓' : 'Au panier'}</button>` : ''}${entry && s ? `<button class="btn" data-act="bought">Je l’ai acheté…</button>` : ''}`
     : needsPlace ? `<button class="btn primary" data-act="place">${cat.kindOf(entries[0], ed) === 'integrale' ? 'Indiquer les tomes contenus' : 'Indiquer son numéro de tome'}</button>` : '';
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
