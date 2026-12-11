@@ -129,6 +129,10 @@ pub async fn fetch(http: &reqwest::Client, isbn13: &str) -> Result<Option<Detail
         .timeout(Duration::from_secs(20))
         .send()
         .await?;
+    // Livre inconnu du site : réponse normale, pas une panne (sinon la tâche de fond butait sur lui à chaque reprise).
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !res.status().is_success() {
         anyhow::bail!("leslibraires : {}", res.status());
     }
