@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=28';
-import * as sync from './sync.js?v=28';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=28';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=28';
+import * as store from './store.js?v=29';
+import * as sync from './sync.js?v=29';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=29';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=29';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];

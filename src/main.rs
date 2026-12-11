@@ -232,9 +232,15 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
         // Fiches détaillées des libraires (résumé, format, dimensions) : un appel toutes les 6 s.
         tokio::spawn(libraires::details_trickle(database.clone(), resolver.http.clone(), std::time::Duration::from_secs(6)));
     }
+    match resolve::with_db(&database, |c| resolve::align_all_types(c)).await {
+        Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : type aligné sur sa série")),
+        Err(e) => tracing::warn!("types alignés sur les séries : {e:#}"),
+    }
     let app = api::router(api::AppState { db: database, resolver })
         .nest_service("/covers", ServeDir::new(covers))
         .fallback_service(ServeDir::new(web))
+        // gzip : la synchro complète (2 Mo de JSON) en pèse dix fois moins ; les images ne sont pas recompressées.
+        .layer(tower_http::compression::CompressionLayer::new())
         .layer(tower_http::trace::TraceLayer::new_for_http());
     let addr = std::env::var("TRANCHE_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;

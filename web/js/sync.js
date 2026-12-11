@@ -5,7 +5,7 @@
 // Quand elle expire, Traefik répond par une redirection vers cette page (ou un 401) : l'application continue
 // hors ligne et propose de se reconnecter, sans jamais perdre les opérations en attente.
 
-import * as store from './store.js?v=28'; // même version que app.js : un seul module en mémoire
+import * as store from './store.js?v=29'; // même version que app.js : un seul module en mémoire
 
 let running = null;
 const listeners = new Set();
@@ -62,6 +62,15 @@ export async function queue(op) {
   state.pending = (await store.outbox()).length;
   emit();
   sync();
+  // Livre ajouté ou confirmé par son code : le serveur cherche sa fiche (titre, couverture, série) après coup.
+  // On revient la chercher sans attendre la prochaine action.
+  if (op.isbn && (op.kind === 'add_copy' || op.kind === 'confirm_copy')) followUp();
+}
+
+let followTimers = [];
+function followUp() {
+  for (const t of followTimers) clearTimeout(t);
+  followTimers = [4000, 12000, 30000].map((ms) => setTimeout(sync, ms));
 }
 
 /** Retire une opération pas encore envoyée (pour « Annuler »). Renvoie false si elle est déjà partie. */
@@ -76,7 +85,11 @@ export async function unqueue(predicate) {
 }
 
 export function sync() {
-  running ??= doSync().finally(() => (running = null));
+  running ??= doSync().finally(async () => {
+    running = null;
+    // Une opération mise en file pendant cette synchro n'attend pas la prochaine action pour partir.
+    if (state.online && (await store.outbox()).length) sync();
+  });
   return running;
 }
 

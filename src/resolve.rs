@@ -205,6 +205,55 @@ pub fn attach_lone(conn: &Connection) -> Result<Vec<String>> {
     let mut done = Vec::new();
     for (eid, title) in lone {
         if attach_by_title(conn, &eid)?.is_some() {
+            align_type(conn, &eid)?;
+            done.push(title);
+        }
+    }
+    Ok(done)
+}
+
+/// Type seulement deviné (« ill. » dans la notice d'un poche à cartes, édition illustrée d'un roman) : le livre prend
+/// le type de la majorité des livres possédés de sa série, s'ils sont au moins deux à s'accorder. Un type donné par
+/// une source ou corrigé à la main ne bouge pas.
+pub fn align_type(conn: &Connection, edition_id: &str) -> Result<bool> {
+    let (current, sources, locked): (String, String, String) =
+        conn.query_row("SELECT book_type, sources, locked FROM edition WHERE id = ?1", [edition_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let guessed = serde_json::from_str::<Map<String, Value>>(&sources).unwrap_or_default().get("book_type").and_then(Value::as_str) == Some("devine");
+    if !guessed || serde_json::from_str::<Vec<String>>(&locked).unwrap_or_default().iter().any(|f| f == "book_type") {
+        return Ok(false);
+    }
+    let top: Option<(String, i64, i64)> = conn
+        .query_row(
+            "WITH sib AS (
+               SELECT DISTINCT o.id, o.book_type FROM series_entry_edition l
+                 JOIN series_entry e ON e.id = l.entry_id AND e.deleted_at IS NULL
+                 JOIN series_entry e2 ON e2.series_id = e.series_id AND e2.deleted_at IS NULL
+                 JOIN series_entry_edition l2 ON l2.entry_id = e2.id AND l2.deleted_at IS NULL
+                 JOIN edition o ON o.id = l2.edition_id AND o.deleted_at IS NULL AND o.id <> ?1
+                 JOIN copy k ON k.edition_id = o.id AND k.deleted_at IS NULL
+                WHERE l.edition_id = ?1 AND l.deleted_at IS NULL)
+             SELECT book_type, count(*), (SELECT count(*) FROM sib) FROM sib GROUP BY book_type ORDER BY count(*) DESC LIMIT 1",
+            [edition_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((ty, n, all)) = top else { return Ok(false) };
+    if ty == current || n < 2 || n * 2 <= all {
+        return Ok(false);
+    }
+    conn.execute("UPDATE edition SET book_type = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![edition_id, ty, db::now_ms()])?;
+    Ok(true)
+}
+
+/// Au démarrage : chaque livre possédé au type deviné s'aligne sur sa série. Renvoie les titres changés.
+pub fn align_all_types(conn: &Connection) -> Result<Vec<String>> {
+    let eds: Vec<(String, String)> = conn
+        .prepare("SELECT DISTINCT e.id, e.title FROM edition e JOIN copy k ON k.edition_id = e.id AND k.deleted_at IS NULL WHERE e.deleted_at IS NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = Vec::new();
+    for (id, title) in eds {
+        if align_type(conn, &id)? {
             done.push(title);
         }
     }
@@ -276,6 +325,7 @@ impl Resolver {
             let tx = c.transaction()?;
             let id = upsert_edition(&tx, &isbn, &merged, true)?;
             attach_by_title(&tx, &id)?;
+            align_type(&tx, &id)?;
             tx.commit()?;
             Ok(id)
         })
@@ -509,6 +559,32 @@ fn shrink(bytes: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// Un poche classé « livre illustré » par devinette prend le type « roman » de ses voisins de série.
+    #[test]
+    fn guessed_type_follows_series() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        db::declare_user(&c, "alice", "Alice").unwrap();
+        let s = db::ensure_series(&c, "Le cycle de Dune", "roman").unwrap();
+        let mut ids = Vec::new();
+        for (n, ty, src) in [("1", "roman", "bnf"), ("2", "roman", "devine"), ("3", "livre_illustre", "devine"), ("4", "bd", "manuel")] {
+            let e = db::ensure_entry(&c, &s, Some(n), None, false).unwrap();
+            let ed = db::new_id();
+            c.execute(
+                "INSERT INTO edition (id, title, book_type, sources, created_at, updated_at) VALUES (?1, 'Dune', ?2, ?3, 0, 0)",
+                rusqlite::params![ed, ty, format!("{{\"book_type\":\"{src}\"}}")],
+            )
+            .unwrap();
+            db::link_entry_edition(&c, &e, &ed).unwrap();
+            c.execute("INSERT INTO copy (id, edition_id, owner, status, created_at, updated_at) VALUES (?1, ?2, 'alice', 'possede', 0, 0)", [db::new_id(), ed.clone()]).unwrap();
+            ids.push(ed);
+        }
+        assert!(align_type(&c, &ids[2]).unwrap());
+        let ty: String = c.query_row("SELECT book_type FROM edition WHERE id = ?1", [&ids[2]], |r| r.get(0)).unwrap();
+        assert_eq!(ty, "roman");
+        assert!(!align_type(&c, &ids[3]).unwrap(), "corrigé à la main : ne bouge pas");
+        assert!(!align_type(&c, &ids[0]).unwrap(), "type donné par la BnF : ne bouge pas");
+    }
+
     use super::*;
 
     #[test]
