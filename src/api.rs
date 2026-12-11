@@ -404,6 +404,7 @@ fn confirm_copy_to(c: &Connection, copy_id: &str, new_edition: &str, verified: b
              WHERE id = ?1",
             rusqlite::params![new_edition, old_edition, now],
         )?;
+        inherit_blank(c, &old_edition, &new_edition, now)?;
         let mut links = c.prepare("SELECT entry_id FROM series_entry_edition WHERE edition_id = ?1 AND deleted_at IS NULL")?;
         let entries: Vec<String> = links.query_map([&old_edition], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         for e in &entries {
@@ -429,6 +430,35 @@ fn confirm_copy_to(c: &Connection, copy_id: &str, new_edition: &str, verified: b
         }
     }
     Ok(json!({ "copy_id": copy_id, "edition_id": new_edition }))
+}
+
+/// Code introuvable dans les catalogues : la fiche minimale (« ISBN … (à compléter) ») reprend ce que l'ancienne
+/// édition savait du livre (titre, auteurs, couverture…), sans source : une résolution réussie plus tard la remplace.
+fn inherit_blank(c: &Connection, old: &str, new: &str, now: i64) -> Result<()> {
+    let blank: bool = c.query_row(
+        "SELECT fetched_at IS NULL AND sources = '{}' AND title LIKE 'ISBN % (à compléter)' FROM edition WHERE id = ?1",
+        [new],
+        |r| r.get(0),
+    )?;
+    if !blank {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE edition SET (title, subtitle, publisher, book_type, language, description, cover_path, collection, updated_at) =
+           (SELECT title, subtitle, publisher, book_type, language, description, cover_path, collection, ?3 FROM edition WHERE id = ?2)
+         WHERE id = ?1",
+        rusqlite::params![new, old, now],
+    )?;
+    let mut q = c.prepare("SELECT contributor_id, role, position FROM edition_contributor WHERE edition_id = ?1 AND deleted_at IS NULL")?;
+    let people: Vec<(String, String, i64)> = q.query_map([old], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (who, role, pos) in people {
+        c.execute(
+            "INSERT INTO edition_contributor (id, edition_id, contributor_id, role, position, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) ON CONFLICT (edition_id, contributor_id, role) DO NOTHING",
+            rusqlite::params![db::new_id(), new, who, role, pos, now],
+        )?;
+    }
+    Ok(())
 }
 
 /// Après un ajout par code-barre (rafale) : si le même propriétaire avait déjà ce tome en exemplaire importé
@@ -1005,6 +1035,28 @@ mod tests {
         assert!(linked(&ed4, &t4), "l'édition du tome 4 reste au tome 4");
         let alive: bool = c.query_row("SELECT deleted_at IS NULL FROM edition WHERE id = ?1", [&ed4], |r| r.get(0)).unwrap();
         assert!(alive);
+    }
+
+    /// Code introuvable : la fiche minimale du code scanné reprend le titre et les auteurs de l'édition quittée.
+    #[test]
+    fn confirm_fills_blank_edition() {
+        let c = base();
+        let old = edition(&c, Some("9782810208005"), "Silent Jenny");
+        db::add_edition_contributor(&c, &old, "Mathieu Bablet", "auteur", 0).unwrap();
+        c.execute(
+            "INSERT INTO copy (id, edition_id, owner, status, edition_verified, created_at, updated_at) VALUES ('k', ?1, 'alice', 'possede', 0, 0, 0)",
+            [&old],
+        )
+        .unwrap();
+        confirm_copy(&c, &json!({ "copy_id": "k" }), Some("9782810211494")).unwrap();
+        let (title, n): (String, i64) = c
+            .query_row(
+                "SELECT title, (SELECT count(*) FROM edition_contributor k WHERE k.edition_id = e.id) FROM edition e WHERE isbn13 = '9782810211494'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((title.as_str(), n), ("Silent Jenny", 1));
     }
 
     #[test]
