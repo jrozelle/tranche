@@ -1,19 +1,19 @@
 // Service worker : l'application et le lecteur de codes-barres sont gardés en cache pour marcher sans réseau.
 // L'API n'est jamais mise en cache (la copie du catalogue vit dans IndexedDB) ; les couvertures le sont.
 
-const VERSION = 'tranche-v22';
+const VERSION = 'tranche-v23';
 const SHELL = [
   '/',
   '/index.html',
-  '/style.css?v=22',
+  '/style.css?v=23',
   '/manifest.webmanifest',
-  // Modules versionnés (app.js les importe avec ?v=22) : jamais un app.js neuf avec un catalog.js ancien.
-  '/js/app.js?v=22',
-  '/js/store.js?v=22',
-  '/js/sync.js?v=22',
-  '/js/catalog.js?v=22',
-  '/js/scanner.js?v=22',
-  '/js/ean.js?v=22',
+  // Modules versionnés (app.js les importe avec ?v=23) : jamais un app.js neuf avec un catalog.js ancien.
+  '/js/app.js?v=23',
+  '/js/store.js?v=23',
+  '/js/sync.js?v=23',
+  '/js/catalog.js?v=23',
+  '/js/scanner.js?v=23',
+  '/js/ean.js?v=23',
   '/vendor/barcode-detector-ponyfill.js',
   '/vendor/zxing_reader.wasm',
   '/icons/icon.svg',

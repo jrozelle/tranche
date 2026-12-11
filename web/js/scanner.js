@@ -1,7 +1,7 @@
 // Caméra et lecture des codes-barres EAN-13.
 // Safari sur iPhone n'a pas l'API BarcodeDetector activée : on utilise alors zxing-wasm (copie locale, marche hors ligne).
 
-import { decodeEan13, toGray } from './ean.js?v=22';
+import { decodeEan13, toGray } from './ean.js?v=23';
 
 let detector = null;
 const pick = (codes) => codes.find((c) => /^\d{8,13}$/.test(c.rawValue))?.rawValue ?? null;
@@ -67,6 +67,10 @@ export class Scanner {
       const canvas = document.createElement('canvas');
       return { canvas, ctx: canvas.getContext('2d', { willReadFrequently: true }) };
     });
+    const whole = (() => {
+      const canvas = document.createElement('canvas');
+      return { canvas, ctx: canvas.getContext('2d', { willReadFrequently: true }) };
+    })();
     let n = 0;
     const next = () => {
       if (!alive()) return;
@@ -86,7 +90,14 @@ export class Scanner {
           const t0 = performance.now();
           let code = null, reader = null;
           if (k === 0) {
-            code = pick(await det.detect(this.video));
+            // Image entière réduite à 1080 px de long : lue en entier (1920 px), elle bloquait la caméra environ 140 ms
+            // sur iPhone, une image sur quatre. Un code tenu de travers ou hors du cadre reste assez grand pour être lu.
+            const v = this.video;
+            const r = Math.min(1, 1080 / Math.max(v.videoWidth, v.videoHeight));
+            const w = Math.round(v.videoWidth * r), h = Math.round(v.videoHeight * r);
+            if (whole.canvas.width !== w || whole.canvas.height !== h) { whole.canvas.width = w; whole.canvas.height = h; }
+            whole.ctx.drawImage(v, 0, 0, w, h);
+            code = pick(await det.detect(native ? whole.canvas : whole.ctx.getImageData(0, 0, w, h)));
             reader = 'zxing-image';
           } else {
             const { canvas, ctx } = bands[k === 2 ? 1 : 0];
