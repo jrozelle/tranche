@@ -214,7 +214,7 @@ pub fn attach_lone(conn: &Connection) -> Result<Vec<String>> {
 
 /// Type seulement deviné (« ill. » dans la notice d'un poche à cartes, édition illustrée d'un roman) : le livre prend
 /// le type de la majorité des livres possédés de sa série, s'ils sont au moins deux à s'accorder. Un type donné par
-/// une source ou corrigé à la main ne bouge pas.
+/// une source ou corrigé à la main ne bouge pas. « Autre » (type inconnu) ne sert jamais de modèle.
 pub fn align_type(conn: &Connection, edition_id: &str) -> Result<bool> {
     let (current, sources, locked): (String, String, String) =
         conn.query_row("SELECT book_type, sources, locked FROM edition WHERE id = ?1", [edition_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -229,7 +229,7 @@ pub fn align_type(conn: &Connection, edition_id: &str) -> Result<bool> {
                  JOIN series_entry e ON e.id = l.entry_id AND e.deleted_at IS NULL
                  JOIN series_entry e2 ON e2.series_id = e.series_id AND e2.deleted_at IS NULL
                  JOIN series_entry_edition l2 ON l2.entry_id = e2.id AND l2.deleted_at IS NULL
-                 JOIN edition o ON o.id = l2.edition_id AND o.deleted_at IS NULL AND o.id <> ?1
+                 JOIN edition o ON o.id = l2.edition_id AND o.deleted_at IS NULL AND o.id <> ?1 AND o.book_type <> 'autre'
                  JOIN copy k ON k.edition_id = o.id AND k.deleted_at IS NULL
                 WHERE l.edition_id = ?1 AND l.deleted_at IS NULL)
              SELECT book_type, count(*), (SELECT count(*) FROM sib) FROM sib GROUP BY book_type ORDER BY count(*) DESC LIMIT 1",
@@ -583,6 +583,18 @@ mod tests {
         assert_eq!(ty, "roman");
         assert!(!align_type(&c, &ids[3]).unwrap(), "corrigé à la main : ne bouge pas");
         assert!(!align_type(&c, &ids[0]).unwrap(), "type donné par la BnF : ne bouge pas");
+        // Deux voisins « autre » ne font pas une majorité.
+        let s2 = db::ensure_series(&c, "Seigneur des anneaux", "roman").unwrap();
+        let mut eds = Vec::new();
+        for (n, ty) in [("1", "livre_illustre"), ("2", "autre"), ("3", "autre")] {
+            let e = db::ensure_entry(&c, &s2, Some(n), None, false).unwrap();
+            let ed = db::new_id();
+            c.execute("INSERT INTO edition (id, title, book_type, sources, created_at, updated_at) VALUES (?1, 'x', ?2, '{\"book_type\":\"devine\"}', 0, 0)", rusqlite::params![ed, ty]).unwrap();
+            db::link_entry_edition(&c, &e, &ed).unwrap();
+            c.execute("INSERT INTO copy (id, edition_id, owner, status, created_at, updated_at) VALUES (?1, ?2, 'alice', 'possede', 0, 0)", [db::new_id(), ed.clone()]).unwrap();
+            eds.push(ed);
+        }
+        assert!(!align_type(&c, &eds[0]).unwrap());
     }
 
     use super::*;
