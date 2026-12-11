@@ -1,7 +1,10 @@
 // Caméra et lecture des codes-barres EAN-13.
 // Safari sur iPhone n'a pas l'API BarcodeDetector activée : on utilise alors zxing-wasm (copie locale, marche hors ligne).
 
+import { decodeEan13, toGray } from './ean.js?v=20';
+
 let detector = null;
+const pick = (codes) => codes.find((c) => /^\d{8,13}$/.test(c.rawValue))?.rawValue ?? null;
 
 async function getDetector() {
   if (detector) return detector;
@@ -30,6 +33,7 @@ export class Scanner {
     this.paused = false;
     this.last = { code: null, at: 0 };
     this.torch = false;
+    this.maybe = null;
   }
 
   async start() {
@@ -47,8 +51,11 @@ export class Scanner {
     this.video.muted = true;
     await this.video.play();
     await this.tuneCamera();
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    // Un canvas par bande (horizontale, verticale) : pas de réallocation d'une image à l'autre.
+    const bands = [0, 1].map(() => {
+      const canvas = document.createElement('canvas');
+      return { canvas, ctx: canvas.getContext('2d', { willReadFrequently: true }) };
+    });
     let n = 0;
     const next = () => {
       if (!this.running) return;
@@ -60,13 +67,20 @@ export class Scanner {
       if (!this.running) return;
       if (!this.paused && this.video.readyState >= 2 && this.video.videoWidth) {
         try {
-          // Le plus souvent : la bande autour du cadre de visée, lue vite (pas de rotation ni d'inversion).
-          // Une image sur quatre : l'image entière avec tous les essais, pour un code tenu de travers ou hors du cadre.
-          const full = ++n % 4 === 0;
-          const src = full ? this.video : this.band(canvas, ctx);
-          const input = full || native ? src : ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const codes = await det.detect(input, full ? undefined : { tryRotate: false, tryInvert: false });
-          const code = codes.find((c) => /^\d{8,13}$/.test(c.rawValue))?.rawValue;
+          // Sur quatre images : deux fois la bande horizontale autour du cadre de visée, une fois une bande
+          // verticale (livre tenu en hauteur, code-barre debout), lues vite (pas de rotation ni d'inversion) ;
+          // une fois l'image entière avec tous les essais, pour un code tenu de travers ou hors du cadre.
+          const k = ++n % 4;
+          let code = null;
+          if (k === 0) {
+            code = pick(await det.detect(this.video));
+          } else {
+            const { canvas, ctx } = bands[k === 2 ? 1 : 0];
+            this.band(canvas, ctx, k === 2);
+            const img = native ? null : ctx.getImageData(0, 0, canvas.width, canvas.height);
+            code = pick(await det.detect(native ? canvas : img, { tryRotate: false, tryInvert: false }));
+            if (!code) code = this.fallback(img ?? ctx.getImageData(0, 0, canvas.width, canvas.height));
+          }
           // Le même code reste devant la caméra : relu seulement après 1,5 s d'absence (chaque lecture repousse l'échéance).
           if (code && code === this.last.code && Date.now() - this.last.at <= 1500) this.last.at = Date.now();
           else if (code) {
@@ -82,20 +96,42 @@ export class Scanner {
     next();
   }
 
-  /** Copie dans `canvas` la bande de l'image vidéo qui entoure le cadre de visée (.scan-frame), en tenant compte du recadrage « cover ». */
-  band(canvas, ctx) {
+  /** Lecture de secours (marge trop étroite pour zxing) : retenue seulement si l'image précédente lue ainsi donnait le même code. */
+  fallback(img) {
+    const code = decodeEan13(toGray(img), img.width, img.height);
+    const prev = this.maybe;
+    this.maybe = code ? { code, at: Date.now() } : prev;
+    return code && prev?.code === code && Date.now() - prev.at < 1000 ? code : null;
+  }
+
+  /** Copie dans `canvas` une bande de l'image vidéo autour du cadre de visée (.scan-frame), en tenant compte du recadrage
+   *  « cover ». Horizontale : toute la largeur visible. Verticale : toute la hauteur visible, tournée d'un quart de tour
+   *  pour que les barres d'un code debout soient verticales. */
+  band(canvas, ctx, vertical = false) {
     const v = this.video;
     const vw = v.videoWidth, vh = v.videoHeight;
     const ew = v.clientWidth || vw, eh = v.clientHeight || vh;
     const scale = Math.max(ew / vw, eh / vh);
     const ox = (vw * scale - ew) / 2, oy = (vh * scale - eh) / 2;
-    // Cadre affiché de 34 % à 56 % de la hauteur : on lit de 22 % à 68 %, toute la largeur visible.
-    const sx = Math.max(0, ox / scale), sw = Math.min(vw - sx, ew / scale);
-    const sy = Math.max(0, (oy + 0.22 * eh) / scale), sh = Math.min(vh - sy, (0.46 * eh) / scale);
-    const k = Math.min(1, 1280 / sw);
+    let sx, sy, sw, sh;
+    if (vertical) {
+      // Le tiers central de la largeur, sur toute la hauteur visible.
+      sx = Math.max(0, (ox + 0.3 * ew) / scale); sw = Math.min(vw - sx, (0.4 * ew) / scale);
+      sy = Math.max(0, oy / scale); sh = Math.min(vh - sy, eh / scale);
+    } else {
+      // Cadre affiché de 34 % à 56 % de la hauteur : on lit de 22 % à 68 %, toute la largeur visible.
+      sx = Math.max(0, ox / scale); sw = Math.min(vw - sx, ew / scale);
+      sy = Math.max(0, (oy + 0.22 * eh) / scale); sh = Math.min(vh - sy, (0.46 * eh) / scale);
+    }
+    const long = vertical ? sh : sw;
+    const k = Math.min(1, 1280 / long);
     const w = Math.round(sw * k), h = Math.round(sh * k);
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const cw = vertical ? h : w, ch = vertical ? w : h;
+    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+    ctx.save();
+    if (vertical) { ctx.translate(cw, 0); ctx.rotate(Math.PI / 2); }
     ctx.drawImage(v, sx, sy, sw, sh, 0, 0, w, h);
+    ctx.restore();
     return canvas;
   }
 

@@ -26,7 +26,7 @@ Les captures viennent d'une copie de démonstration, les noms des propriétaires
 ## Technique
 
 - **Serveur** : Rust (Axum, SQLite). Il sert l'API et l'application, résout les ISBN (BnF, Google Books, Open Library) et garde les couvertures.
-- **Client** : PWA en JavaScript natif, sans étape de compilation. Le catalogue entier est copié dans IndexedDB ; le verdict se calcule sur le téléphone en quelques millisecondes. La lecture des codes-barres passe par zxing-wasm (copie locale dans `web/vendor`), car Safari sur iPhone n'a pas l'API BarcodeDetector.
+- **Client** : PWA en JavaScript natif, sans étape de compilation. Le catalogue entier est copié dans IndexedDB ; le verdict se calcule sur le téléphone en quelques millisecondes. La lecture des codes-barres passe par zxing-wasm (copie locale dans `web/vendor`), car Safari sur iPhone n'a pas l'API BarcodeDetector. Quand zxing ne lit rien, un petit lecteur EAN-13 maison (`web/js/ean.js`) prend le relais : il accepte les codes imprimés sur l'illustration sans marge claire, que zxing refuse, et ne retient une lecture que si deux images de suite la confirment.
 
 ## Démarrage
 
