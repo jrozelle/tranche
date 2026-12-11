@@ -2,6 +2,29 @@
 
 Le catalogue de la bibliothèque du foyer. Il répond en magasin, même sans réseau, à « est-ce qu'on l'a déjà ? » et « quel est le prochain tome qui nous manque ? ».
 
+<p align="center">
+  <img src="docs/captures/mobile-bibliotheque.webp" width="190" alt="Bibliothèque rangée en étagères par série">
+  <img src="docs/captures/mobile-recherche.webp" width="190" alt="Recherche : « Vous l'avez », avec le propriétaire">
+  <img src="docs/captures/mobile-serie.webp" width="190" alt="Série : tomes possédés, en intégrale et manquants">
+  <img src="docs/captures/mobile-acheter.webp" width="190" alt="À acheter : albums manquants et budget par série">
+</p>
+
+<p align="center">
+  <img src="docs/captures/bureau-serie.webp" width="780" alt="Page d'une série sur ordinateur">
+</p>
+
+Ce qu'il sait faire :
+
+- **Scanner** le code-barre au dos d'un album, un par un ou en rafale devant l'étagère, même hors ligne.
+- **Répondre tout de suite** : vous l'avez, vous l'avez dans une autre édition, ou il vous manque.
+- **Suivre les séries** : tomes possédés, rangés dans une intégrale, manquants ou à paraître, d'après la BnF.
+- **Préparer les achats** : liste des albums manquants par série, avec le prix neuf actuel et un budget.
+- **Partager une bibliothèque** à plusieurs, chaque livre ayant son propriétaire.
+
+Les captures viennent d'une copie de démonstration, les noms des propriétaires y sont fictifs.
+
+## Technique
+
 - **Serveur** : Rust (Axum, SQLite). Il sert l'API et l'application, résout les ISBN (BnF, Google Books, Open Library) et garde les couvertures.
 - **Client** : PWA en JavaScript natif, sans étape de compilation. Le catalogue entier est copié dans IndexedDB ; le verdict se calcule sur le téléphone en quelques millisecondes. La lecture des codes-barres passe par zxing-wasm (copie locale dans `web/vendor`), car Safari sur iPhone n'a pas l'API BarcodeDetector.
 
