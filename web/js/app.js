@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=26';
-import * as sync from './sync.js?v=26';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=26';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=26';
+import * as store from './store.js?v=27';
+import * as sync from './sync.js?v=27';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=27';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=27';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -3497,7 +3497,12 @@ function unplacedBooks() {
     seen.add(c.edition_id);
     const ed = cat.editions.get(c.edition_id);
     const entries = cat.entriesOf(ed.id);
-    if (entries.length && entries.every((e) => e.out_of_numbering) && cat.kindOf(entries[0], ed) !== 'hs') out.push({ ed, entry: entries[0] });
+    if (!entries.length || !entries.every((e) => e.out_of_numbering) || cat.kindOf(entries[0], ed) === 'hs') continue;
+    // One-shot (série sans aucun tome numéroté) : pas de numéro à trouver, ni de tomes qui apparaîtraient à acheter.
+    // Sauf une intégrale, dont on ne sait pas encore quels tomes elle contient.
+    const numbered = (cat.entriesBySeries.get(entries[0].series_id) ?? []).some((e) => !e.out_of_numbering);
+    if (!numbered && cat.kindOf(entries[0], ed) !== 'integrale') continue;
+    out.push({ ed, entry: entries[0] });
   }
   return out.sort((x, y) => normalize(x.ed.title).localeCompare(normalize(y.ed.title)));
 }
