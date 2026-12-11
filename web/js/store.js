@@ -143,6 +143,15 @@ export async function applyServerRows(payload) {
   return done(tx);
 }
 
+/** Remet une ligne telle que le serveur l'a envoyée (annulation d'une modification locale pas encore partie). */
+export async function restoreRow(table, row) {
+  const db = await open();
+  const tx = db.transaction(table, 'readwrite');
+  const { _pending, ...clean } = row;
+  tx.objectStore(table).put(clean);
+  return done(tx);
+}
+
 /** Ligne créée sur le téléphone en attendant le serveur ; effacée au retour de la synchronisation. */
 export async function putPending(table, row) {
   const db = await open();

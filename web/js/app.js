@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=17';
-import * as sync from './sync.js?v=17';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=17';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=17';
+import * as store from './store.js?v=18';
+import * as sync from './sync.js?v=18';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=18';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=18';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -48,6 +48,8 @@ function savePrefs() {
 const ui = {
   search: '', type: '', owner: prefs.owner ?? '', status: '', sort: prefs.sort ?? 'serie', vue: prefs.vue ?? 'etageres',
   seriesFilter: 'toutes', task: null, check: null,
+  // Une recherche par onglet : le filtre d'À acheter ne suit pas dans la Bibliothèque, et inversement.
+  libSearch: '', buySearch: '',
 };
 const SCAN_ICON = '<svg class="ic" viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M8 8v8M11 8v8M14 8v8M17 8v8"/></svg>';
 const SEARCH_ICON = '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
@@ -255,12 +257,30 @@ function entryTitle(entry, series = cat.series.get(entry?.series_id)) {
   return t;
 }
 
-/** Titre affichable d'un livre : une intégrale importée « Descender, tome 1 » devient « Descender · Intégrale 1 ». */
+/** Titre provisoire d'une fiche importée sans titre (« ISBN 978… (à compléter) »). */
+const PROVISIONAL = /^ISBN \d{13} \(à compléter\)$/;
+
+/**
+ * Titre affichable d'un livre : une intégrale importée « Série, tome 1 » devient « Série · Intégrale 1 » ;
+ * une fiche au titre provisoire rangée dans une série, « Série · Intégrale 9 à 13 » (sinon « ISBN 978… »).
+ */
 function displayTitle(ed) {
-  const en = ed ? cat.entriesOf(ed.id)[0] : null;
+  const en = ed ? cat.entriesOf(ed.id).find((e) => !e.out_of_numbering) ?? cat.entriesOf(ed.id)[0] : null;
   const s = en ? cat.series.get(en.series_id) : null;
+  if (ed && PROVISIONAL.test(ed.title ?? '')) {
+    const ns = s ? numbersIn(ed.id, s.id) : '';
+    if (s && (/[-,]/.test(ns) || cat.kindOf(en, ed) === 'integrale')) return `${s.name} · Intégrale${ns ? ` ${ns.replace('-', ' à ')}` : ''}`;
+    if (s && ns) return `${s.name} · T.${ns}`;
+    return ed.title.replace(/\s*\(à compléter\)$/, '');
+  }
+  const n = normalize(ed?.title);
+  // Titre générique (« Intégrale », « Intégrale 2 ») : le nom de la série et les tomes contenus.
+  if (s && /^integrale( (tome |vol |volume )?\d+)?$/.test(n)) {
+    const ns = numbersIn(ed.id, s.id);
+    const k = n.match(/(\d+)$/)?.[1];
+    return `${s.name} · Intégrale${ns && /[-,]/.test(ns) ? ` ${ns.replace('-', ' à ')}` : k ? ` ${k}` : ''}`;
+  }
   if (!s || cat.kindOf(en, ed) !== 'integrale') return ed?.title ?? '';
-  const n = normalize(ed.title);
   if (!new RegExp(`^${normalize(s.name)}( tome)? \\d+$`).test(n) && n !== normalize(s.name)) return ed.title;
   const k = n.match(/(\d+)$/)?.[1];
   return `${s.name} · Intégrale${k ? ` ${k}` : ''}`;
@@ -279,7 +299,7 @@ function shelfTitle(title, series) {
 }
 
 /** Sous-titre utile : sans les mentions de catalogage de la BnF (« une histoire du journal Tintin »). */
-const usefulSubtitle = (st) => (st && !/histoire (parue )?(dans|du) (le )?journal|collection/i.test(normalize(st)) ? st : '');
+const usefulSubtitle = (st, title = '') => (st && normalize(st) !== normalize(title) && !/histoire (parue )?(dans|du) (le )?journal|collection/i.test(normalize(st)) ? st : '');
 
 /** Tomes d'une série que contient une édition : « 3 », ou « 1-3 » pour une intégrale. */
 function numbersIn(edId, seriesId) {
@@ -352,6 +372,7 @@ function render() {
   if (tab === 'buy') renderBuy();
   if (tab === 'collection') renderCollection();
   renderTop(); // après la page : elle fournit le fil d'Ariane
+  updateBasketBadge();
 }
 
 
@@ -386,9 +407,7 @@ function setMode(m) {
   $('#scan-hint').textContent = {
     verifier: 'Visez le code-barre : est-ce qu’on l’a déjà ?',
     ajouter: 'Visez le code-barre du livre acheté',
-    inventaire: imported
-      ? 'Les livres importés sont confirmés au passage ; ceux que l’app ne connaît pas encore le seront à la réception de leur fiche.'
-      : 'Chaque bip enregistre le livre : passez au suivant',
+    inventaire: imported ? 'Chaque bip enregistre · les livres importés sont confirmés' : 'Chaque bip enregistre le livre : passez au suivant',
   }[m];
   // Bandeau permanent : en Ajouter et en Rafale, chaque lecture enregistre quelque chose.
   const banner = $('#mode-banner');
@@ -478,7 +497,7 @@ function renderAssocBar() {
   // Ordinateur : une douchette USB (ou la saisie de l'ISBN) plutôt que la webcam, qui ne lit pas les codes-barres.
   const typed = finePointer() ? `<form class="assoc-type"><input name="code" inputmode="numeric" autocomplete="off" placeholder="Code-barre : douchette ou saisie, puis Entrée" aria-label="Code-barre de ce livre"></form>` : '';
   bar.innerHTML = `<button class="assoc-pick" data-a="pick" aria-label="Choisir le livre à scanner">${cover(ed, 'small')}</button><div class="grow" data-a="pick"><span class="hint">${assoc.single ? 'Scanner le code-barre de' : `Livre ${assoc.i + 1} sur ${assoc.ids.length}${assoc.done.length ? ` · ${left} restant${left > 1 ? 's' : ''}` : ''}`}</span>
-      <b>${h(ed.title)}</b><span class="sub">${h(entry ? seriesLabel(entry, ed) : authorsLine(ed.id))}${assoc.single ? '' : ' · <u>changer</u>'}</span></div>
+      <b>${entry && !entry.out_of_numbering && /^\d/.test(entry.number ?? '') ? `T.${h(entry.number)} · ` : ''}${h(ed.title)}</b><span class="sub">${h(entry ? (!entry.out_of_numbering && /^\d/.test(entry.number ?? '') ? cat.series.get(entry.series_id)?.name ?? '' : seriesLabel(entry, ed)) : authorsLine(ed.id))}${assoc.single ? '' : ' · <u>changer</u>'}</span></div>
     <div class="assoc-act">${assoc.single ? '' : '<button class="btn" data-a="skip">Passer</button>'}<button class="btn" data-a="stop">${assoc.single ? 'Annuler' : 'Terminer'}</button></div>${typed}`;
   const form = $('.assoc-type', bar);
   if (form) {
@@ -535,7 +554,7 @@ function nextAssoc() {
 }
 
 async function assocScan(code, force = false) {
-  const c = assocCurrent();
+  let c = assocCurrent();
   const isbn = isbn13(code);
   if (!c) return;
   if (!isbn) {
@@ -543,9 +562,59 @@ async function assocScan(code, force = false) {
     return toast(`Ce code n'est pas un ISBN (${h(code)})`);
   }
   if (assoc.done.some((d) => d.isbn === isbn)) return feedback('beep');
+  const v = cat.verdict(isbn);
+  let tomeTxt = '';
+  if (v.edition && !force) {
+    // Les livres se prennent dans n'importe quel ordre : le code va au livre de la file qui a ce tome.
+    const scanned = new Set(cat.entriesOf(v.edition.id).map((e) => e.id));
+    const k = assoc.ids.findIndex((id) => {
+      const x = cat.copies.find((y) => y.id === id);
+      return x && !x.edition_verified && !assoc.done.some((d) => d.copyId === id) && cat.entriesOf(x.edition_id).some((e) => scanned.has(e.id));
+    });
+    if (k >= 0 && assoc.ids[k] !== c.id) {
+      assoc.i = k;
+      c = assocCurrent();
+      const en = cat.entriesOf(c.edition_id)[0];
+      tomeTxt = en && /^\d/.test(en.number ?? '') ? `T.${en.number}` : `« ${cat.editions.get(c.edition_id).title} »`;
+    } else if (k < 0) {
+      // Un autre tome de la même série, absent de la file : on demande avant de l'associer au livre affiché.
+      const cur = cat.editions.get(c.edition_id);
+      const mine = cat.entriesOf(cur.id);
+      const sameSeries = cat.entriesOf(v.edition.id).find((e) => mine.some((m) => m.series_id === e.series_id) && !mine.some((m) => m.id === e.id));
+      if (sameSeries) {
+        scanner?.pause();
+        feedback('unknown');
+        const curEn = mine[0];
+        const lab = (en, e) => (en && /^\d/.test(en.number ?? '') ? `T.${en.number}` : `« ${e.title} »`);
+        // Tome marqué manquant mais présent sur l'étagère : le vrai sens de la situation, c'est « je l'ai ».
+        const absent = !cat.copiesOfEntry(sameSeries.id).length;
+        openSheet(absent
+          ? `<h2>Le ${h(lab(sameSeries, v.edition))} n’est pas dans la bibliothèque</h2>
+          <p>Ce code est celui du <b>${h(lab(sameSeries, v.edition))}</b>${entryTitle(sameSeries) ? ` (${h(entryTitle(sameSeries))})` : ''}, marqué manquant. Vous l’avez sur l’étagère ?</p>
+          <div class="actions"><button class="btn primary" data-a="add">Je l’ai : l’ajouter</button><button class="btn" data-a="no">Non, rescanner</button></div>
+          <p class="hint"><button class="link" data-a="yes">C’est en fait le ${h(lab(curEn, cur))} : lui associer ce code</button></p>`
+          : `<h2>Ce n'est pas le même livre ?</h2>
+          <p>Ce code est celui du <b>${h(lab(sameSeries, v.edition))}</b>, qui n’est pas dans la liste à confirmer. L’associer quand même au <b>${h(lab(curEn, cur))}</b> ?</p>
+          <div class="actions"><button class="btn primary" data-a="no">Non, rescanner</button><button class="btn" data-a="yes">Associer quand même</button></div>`);
+        $('#sheet').onclick = async (e) => {
+          const a = e.target.closest('[data-a]')?.dataset.a;
+          if (!a) return;
+          closeSheet();
+          if (a === 'add') {
+            // Fiche connue : ajout direct (édition vérifiée, puisque scannée), la file reste sur le livre affiché.
+            await buy(v);
+            if (assoc) renderAssocBar();
+            return scanner?.pause(false);
+          }
+          scanner?.pause(false);
+          if (a === 'yes') assocScan(code, true);
+        };
+        return;
+      }
+    }
+  }
   const ed = cat.editions.get(c.edition_id);
   // Garde-fou : le code est connu et désigne un autre livre (autre série) → on demande avant d'associer.
-  const v = cat.verdict(isbn);
   const mySeries = cat.entriesOf(ed.id).map((e) => e.series_id);
   const itsSeries = v.edition ? cat.entriesOf(v.edition.id).map((e) => e.series_id) : [];
   if (!force && v.edition && mySeries.length && itsSeries.length && !itsSeries.some((x) => mySeries.includes(x))) {
@@ -568,11 +637,12 @@ async function assocScan(code, force = false) {
   await sync.queue({ kind: 'confirm_copy', copy_id: c.id, isbn });
   assoc.done.push({ copyId: c.id, isbn });
   feedback('owned');
-  toast(`Code-barre associé à « ${h(ed.title)} »`, {
+  toast(tomeTxt ? `${h(tomeTxt)} reconnu : code associé` : `Code-barre associé à « ${h(ed.title)} »`, {
     label: 'Annuler',
     run: async () => {
       if (await sync.unqueue((o) => o.kind === 'confirm_copy' && o.copy_id === c.id)) {
-        await store.dropPending();
+        // L'exemplaire tel qu'il était (dropPending l'effacerait de la copie locale jusqu'à la prochaine synchro complète).
+        await store.restoreRow('copy', c);
         await reload();
         toast('Association annulée');
       } else toast('Déjà envoyé : corrigez depuis la fiche du livre');
@@ -613,9 +683,11 @@ function unverifiedCopies() {
       const ed = cat.editions.get(c.edition_id);
       const entry = cat.entriesOf(ed.id)[0];
       const s = entry ? cat.series.get(entry.series_id) : null;
-      return { c, k: [normalize(s?.name ?? ed.title), entry?.sort_key ?? 0] };
+      // Tomes numérotés d'abord, puis intégrales, puis hors-séries.
+      const rank = !entry || (!entry.out_of_numbering && /^\d/.test(entry.number ?? '')) ? 0 : cat.kindOf(entry, ed) === 'integrale' ? 1 : 2;
+      return { c, k: [normalize(s?.name ?? ed.title), rank, entry?.sort_key ?? 0] };
     })
-    .sort((a, b) => (a.k[0] < b.k[0] ? -1 : a.k[0] > b.k[0] ? 1 : a.k[1] - b.k[1]))
+    .sort((a, b) => (a.k[0] < b.k[0] ? -1 : a.k[0] > b.k[0] ? 1 : a.k[1] - b.k[1] || a.k[2] - b.k[2]))
     .map((x) => x.c);
 }
 
@@ -660,17 +732,23 @@ function showVerdict(v) {
   if (v.kind === 'missing' && v.entry && missingKind(v.series.id, v.entry.id) === 'suite') meta.word = 'C’est le prochain tome';
   if (v.kind === 'missing' && v.doubt) Object.assign(meta, { cls: 'unknown', icon: '?', word: v.doubt.probable ? 'Sans doute déjà dans votre intégrale' : 'Peut-être déjà dans un livre sans numéro' });
   const ed = v.edition;
+  const mineUnv = v.kind === 'owned_other' && !v.verified ? v.copies.find((c) => !c.edition_verified && c.owner === me) ?? null : null;
+  // Exemplaire importé, édition jamais vérifiée : on ne sait pas si c'est une autre édition, le titre ne l'affirme pas.
+  if (v.kind === 'owned_other' && !v.verified) meta.word = 'Vous l’avez (édition à vérifier)';
   el.className = `verdict ${meta.cls}`;
   el.dataset.isbn = v.isbn;
   let detail = '';
   if (v.kind === 'owned') {
     detail = `<p>${v.copies.map((c) => `${ownerBadge(c.owner)} Chez ${h(ownerName(c.owner))}${c.status !== 'possede' ? ` · ${h(STATUS[c.status])}` : ''}`).join('<br>')}</p>`;
   } else if (v.kind === 'owned_other') {
-    const c = v.copies[0];
+    const c = mineUnv ?? v.copies[0];
     const otherEd = cat.editions.get(c.edition_id);
+    // Seul le propriétaire d'un exemplaire importé peut dire que c'est cette édition-là.
     detail = v.verified
       ? `<p>${ownerBadge(c.owner)} Chez ${h(ownerName(c.owner))} · ${h([otherEd?.publisher, otherEd?.published].filter(Boolean).join(' · '))}</p>`
-      : `<p>${ownerBadge(c.owner)} Chez ${h(ownerName(c.owner))} · édition à confirmer : c’est sans doute celle-ci.</p>`;
+      : mineUnv
+        ? `<p>${ownerBadge(c.owner)} Chez vous · édition pas encore vérifiée : c’est peut-être celle-ci.</p>`
+        : `<p>${ownerBadge(c.owner)} Chez ${h(ownerName(c.owner))} (édition pas encore vérifiée)</p>`;
   } else if (v.kind === 'missing' && v.doubt) {
     detail = `<p>« ${h(v.doubt.ed?.title ?? '')} » (${h(v.series.name)}) contient ${v.doubt.probable ? 'sans doute' : 'peut-être'} ce tome : indiquez ses tomes avant d’acheter.</p>`;
   } else if (v.kind === 'missing') {
@@ -689,11 +767,12 @@ function showVerdict(v) {
   const mini = v.series ? miniGrid(v.series.id, v.entry?.id) : '';
   const actions = [];
   const have = v.kind === 'owned' || v.kind === 'owned_other';
-  if (v.kind === 'owned_other' && !v.verified) actions.push(`<button class="btn primary" data-act="confirm">C'est bien le mien</button>`);
   if (have) {
-    // Déjà là : « OK » d'abord ; un 2e exemplaire reste possible (pour un autre membre du foyer), discrètement.
-    actions.push(`<button class="btn ${v.kind === 'owned_other' && !v.verified ? '' : 'primary'}" data-act="back">OK</button>`);
-    if (v.series) actions.push(`<button class="btn" data-act="series">Voir la série</button>`);
+    // Déjà là : « OK » d'abord, toujours ; confirmer l'édition (son propre exemplaire) et un 2e exemplaire restent discrets.
+    actions.push(`<button class="btn primary" data-act="back">OK</button>`);
+    // Un seul « Voir la série » : le lien sous la grille quand elle est tronquée, sinon le bouton.
+    if (v.series && !mini.includes('mini-more')) actions.push(`<button class="btn" data-act="series">Voir la série</button>`);
+    if (mineUnv) actions.push(`<button class="link" data-act="confirm">C’est cette édition-là</button>`);
     actions.push(`<button class="link" data-act="buy">Ajouter un 2e exemplaire…</button>`);
   } else if (v.doubt?.ed) {
     actions.push(`<button class="btn primary" data-act="place">Préciser les tomes de l’intégrale</button>`);
@@ -711,15 +790,20 @@ function showVerdict(v) {
         <h2>${h(ed?.title ?? `ISBN ${v.isbn}`)}</h2>
         ${v.entry ? `<div class="sub">${h(seriesLabel(v.entry))}</div>` : ''}
         ${ed ? `<div class="sub">${h(authorsLine(ed.id))}</div>` : ''}
-        ${ed?.price_cents != null ? `<div class="sub">Prix éditeur ${priceHtml(ed)}</div>` : ''}
+        ${v.kind === 'missing' ? (() => {
+          // En rayon : le prix d'aujourd'hui (le même que la recherche et À acheter), pas le prix éditeur d'origine.
+          const b = tomeBudget(ed, v.series?.id);
+          return b ? `<div class="sub">Prix ${b.est ? '≈ ' : ''}<b>${euros(b.cents)}</b>${b.est ? ' (estimé)' : ''}</div>` : '';
+        })() : ed?.price_cents != null ? `<div class="sub">Prix éditeur ${priceHtml(ed)}</div>` : ''}
         ${detail}
-        ${v.series && ownedRanges(v.series.id) ? `<p class="have">Vous avez : <b>${h(ownedRanges(v.series.id))}</b></p>` : ''}
+        ${!mini && v.series && ownedRanges(v.series.id) ? `<p class="have">Vous avez : <b>${h(ownedRanges(v.series.id))}</b></p>` : ''}
       </div>
     </div>
     ${next}
     ${mini}${mini ? legend(new Set(['possede', 'manque', 'a_paraitre'])) : ''}
     <div class="v-actions">${actions.join('')}</div></div>`;
   el.hidden = false;
+  verdictHash = location.hash;
   el.onclick = (e) => {
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (act === 'back') closeVerdict();
@@ -751,13 +835,15 @@ function closeVerdict(resume = true) {
 function miniGrid(seriesId, currentEntryId) {
   const tiles = cat.grid(seriesId).filter((t) => t.regular);
   if (!tiles.length) return '';
-  const max = 40;
+  // Au plus 20 tuiles, centrées sur ce tome : le bouton « OK » reste visible sans défiler.
+  const max = 20;
   const idx = Math.max(0, tiles.findIndex((t) => t.entry.id === currentEntryId));
   const start = Math.max(0, Math.min(idx - max / 2, tiles.length - max));
   const shown = tiles.slice(start, start + max);
+  const more = tiles.length > max ? `<button class="link mini-more" data-act="series">Voir la série (${tiles.length} tomes)</button>` : '';
   return `<div class="mini" data-series="${h(seriesId)}">${shown
     .map((t) => `<span class="t ${t.state}${t.entry.id === currentEntryId ? ' cur' : ''}">${h(t.entry.number)}</span>`)
-    .join('')}</div>`;
+    .join('')}</div>${more}`;
 }
 
 // --- Actions ---
@@ -797,7 +883,9 @@ async function undoAdd(copyId) {
 }
 
 async function confirmImported(v) {
-  const c = v.copies.find((x) => !x.edition_verified);
+  // Jamais l'exemplaire de quelqu'un d'autre.
+  const c = v.copies.find((x) => !x.edition_verified && x.owner === me);
+  if (!c) return;
   await store.putPending('copy', { ...c, edition_id: v.edition.id, edition_verified: 1, updated_at: Date.now() });
   await sync.queue({ kind: 'confirm_copy', copy_id: c.id, isbn: v.isbn });
   await reload();
@@ -929,7 +1017,7 @@ function updateInventoryBar() {
       <label class="burst-owner">Pour <select id="burst-owner">${ownerOptions(burstOwner ?? me)}</select></label>
       <span class="burst-count"><b>${n('ajoute')}</b> ajouté${n('ajoute') > 1 ? 's' : ''}${n('confirme') ? ` · <b>${n('confirme')}</b> confirmé${n('confirme') > 1 ? 's' : ''}` : ''}${n('deja') ? ` · ${n('deja')} déjà là` : ''}${n('attente') ? ` · ${n('attente')} en attente` : ''}</span>
     </div>
-    ${last ? `<div class="burst-last"><span class="tag ${last.what}">${label[last.what]}</span><span class="t">${h(last.title)}</span>${last.what !== 'deja' ? '<button class="link" id="burst-undo">Annuler</button>' : ''}</div>` : '<div class="burst-last sub">Scannez les livres à la suite : chaque bip les enregistre.</div>'}`;
+    ${last ? `<div class="burst-last"><span class="tag ${last.what}">${label[last.what]}</span><span class="t">${h(last.title)}</span>${last.what !== 'deja' ? '<button class="link" id="burst-undo">Annuler</button>' : ''}</div>` : `<div class="burst-last sub">Scannez les livres à la suite : chaque bip les enregistre.${cat.copies.some((c) => !c.edition_verified && c.owner === (burstOwner ?? me)) ? ' Un livre importé est confirmé au passage.' : ''}</div>`}`;
   $('#burst-owner').onchange = (e) => (burstOwner = e.target.value);
   $('#burst-undo')?.addEventListener('click', undoBurst);
 }
@@ -954,10 +1042,14 @@ async function undoBurst() {
 // --- Feuille (bottom sheet ; fenêtre centrée sur ordinateur) ---
 
 let sheetReturn = null;
+// Adresse à l'ouverture d'une feuille ou d'un verdict : un changement d'adresse (geste retour) les referme.
+let sheetHash = null;
+let verdictHash = null;
 
 function openSheet(html) {
   const s = $('#sheet');
   if (s.hidden) sheetReturn = document.activeElement;
+  sheetHash = location.hash;
   s.innerHTML = `<div class="sheet-top"><div class="grab"></div><button class="sheet-close" aria-label="Fermer">✕</button></div>${html}`;
   s.hidden = false;
   $('#sheet-backdrop').hidden = false;
@@ -1082,6 +1174,10 @@ function rememberScroll() {
 /** Appelé à chaque changement d'adresse (seul écouteur : hashchange). */
 function onRoute({ replaced = false } = {}) {
   const hash = location.hash || '#/';
+  // Geste retour (ou lien) pendant qu'une feuille, un verdict ou un menu est ouvert : on le referme.
+  if (!$('#sheet').hidden && location.hash !== sheetHash) closeSheet();
+  if (!$('#verdict').hidden && location.hash !== verdictHash) closeVerdict(false);
+  for (const d of $$('details.manage[open]')) d.open = false;
   let back = false;
   if (!replaced) {
     if (visited.length > 1 && visited[visited.length - 2] === hash) {
@@ -1100,14 +1196,20 @@ function onRoute({ replaced = false } = {}) {
   // Recherche et filtres viennent de l'adresse sur l'accueil et l'onglet Séries.
   if (route.kind === 'home' || route.kind === 'serieslist') {
     ui.search = route.query.q ?? '';
+    ui.libSearch = ui.search;
     if (!replaced) $('#q').value = ui.search; // adresse ouverte (lien, retour) : le champ suit
     if (route.kind === 'home') {
       for (const k of ['owner', 'type', 'status']) ui[k] = route.query[k] ?? (k === 'owner' ? prefs.owner ?? '' : '');
       ui.sort = route.query.sort ?? prefs.sort ?? 'serie';
       ui.vue = route.query.vue ?? prefs.vue ?? 'etageres';
     }
-  } else if (route.kind === 'buy' || route.kind === 'collection') {
-    // Ces onglets ne filtrent pas par la recherche : ne pas y laisser une requête périmée dans le champ.
+  } else if (route.kind === 'buy') {
+    // À acheter : la recherche y filtre la liste (#/acheter?q=<texte>).
+    ui.search = route.query.q ?? '';
+    ui.buySearch = ui.search;
+    if (!replaced || document.activeElement?.id !== 'q') $('#q').value = ui.search;
+  } else if (route.kind === 'collection') {
+    // Collection ne filtre pas par la recherche : ne pas y laisser une requête périmée dans le champ.
     ui.search = '';
     $('#q').value = '';
   }
@@ -1141,13 +1243,19 @@ function onRoute({ replaced = false } = {}) {
   }
 }
 
+/** À acheter avec son propre filtre. */
+function buyHash() {
+  const v = ui.buySearch.trim();
+  return `#/acheter${v ? `?q=${encodeURIComponent(v)}` : ''}`;
+}
+
 /** Onglet touché : la racine de sa section ; déjà sur la racine : en haut, puis la recherche. */
 function onTab(name) {
   // Ordinateur : « Scanner » donne la main à la recherche (douchette ou saisie) ; la caméra est proposée dessous.
   if (name === 'scan' && wide() && finePointer()) return $('#q').focus();
   const lit = isDetail() ? section : tabOf(route);
   if (name === lit) {
-    if (isDetail()) return goto(name === 'library' ? listHash('home') : name === 'series' ? listHash('serieslist') : ROOTS[name]);
+    if (isDetail()) return goto(name === 'library' ? listHash('home') : name === 'series' ? listHash('serieslist') : name === 'buy' ? buyHash() : ROOTS[name]);
     const v = $('.view:not([hidden])');
     if (v && v.scrollTop > 0) return v.scrollTo({ top: 0, behavior: smooth() });
     if (name === 'library' || name === 'series') {
@@ -1158,7 +1266,12 @@ function onTab(name) {
     }
     return;
   }
-  goto(name === 'library' ? listHash('home') : ROOTS[name]);
+  // En quittant À acheter, la Bibliothèque et Séries retrouvent leur propre recherche.
+  if (lit === 'buy' && (name === 'library' || name === 'series')) {
+    ui.search = ui.libSearch;
+    $('#q').value = ui.search;
+  }
+  goto(name === 'library' ? listHash('home') : name === 'buy' ? buyHash() : ROOTS[name]);
 }
 
 function show(name) {
@@ -1244,14 +1357,14 @@ function renderTop() {
     tc.innerHTML = root + topCrumbs.map((x) => ` <span class="sep" aria-hidden="true">›</span> ${x}`).join('');
   }
   const chip = $('#results-chip');
-  chip.hidden = !(detail && ui.search.trim().length >= 2 && !p.search);
+  chip.hidden = !(detail && section !== 'buy' && ui.search.trim().length >= 2 && !p.search);
   if (!chip.hidden) chip.innerHTML = `<button class="link" data-a="results">Résultats « ${h(ui.search.trim())} »</button><button class="chip-x" data-a="clear" aria-label="Effacer la recherche">✕</button>`;
   $('#top-find').hidden = !detail;
   $('#top-more').hidden = !(detail && $('.view:not([hidden]) details.manage'));
   const q = $('#q');
   if (q && document.activeElement !== q && q.value !== ui.search) q.value = ui.search;
   syncClear();
-  $('#q').placeholder = route.kind === 'serieslist' ? 'Nom de série, ou série + n°' : wide() ? 'Titre, série, ISBN…' : 'Titre, série + n°, auteur ou ISBN';
+  $('#q').placeholder = route.kind === 'serieslist' ? 'Nom de série, ou série + n°' : route.kind === 'buy' ? 'Filtrer la liste (série, éditeur, titre)' : wide() ? 'Titre, série, ISBN…' : 'Titre, série + n°, auteur ou ISBN';
 }
 
 function syncClear() {
@@ -1277,6 +1390,13 @@ function onSearchInput() {
   syncClear();
   if (route.kind === 'serieslist') return goto(listHash('serieslist'), { replace: true });
   if (route.kind === 'home') return goto(listHash('home'), { replace: true });
+  // À acheter : la recherche filtre la liste sur place (on reste dans l'onglet, en boutique).
+  if (route.kind === 'buy') {
+    ui.buySearch = ui.search;
+    history.replaceState(null, '', buyHash());
+    if (visited.length) visited[visited.length - 1] = location.hash;
+    return renderBuy();
+  }
   // Ailleurs : les résultats s'ouvrent dans la Bibliothèque (une entrée d'historique, puis on remplace).
   goto(listHash('home'));
 }
@@ -1286,6 +1406,7 @@ function clearSearch(focus = true) {
   $('#q').value = '';
   syncClear();
   if (route.kind === 'home' || route.kind === 'serieslist') goto(listHash(route.kind), { replace: true });
+  else if (route.kind === 'buy') onSearchInput();
   else renderTop();
   if (focus) $('#q').focus();
 }
@@ -1385,7 +1506,12 @@ function verdictCard(v, a = null) {
     cls = 'st-manque';
     icon = '!';
     title = e && s && !e.out_of_numbering ? `Il vous manque le T.${e.number} ${de(s.name)}` : 'Pas dans la bibliothèque';
-    sub = onlyOldEdition(v.edition) ? h(oldEditionNote(v.edition)) : priceLine(v.edition);
+    // Le titre du tome, puis ce qu'il coûte aujourd'hui (pas le prix éditeur d'une édition de 2004).
+    const b = s ? tomeBudget(v.edition, s.id) : null;
+    const tt = e && s ? entryTitle(e, s) : '';
+    sub = onlyOldEdition(v.edition)
+      ? [tt && h(tt), h(oldEditionNote(v.edition))].filter(Boolean).join(' · ')
+      : [tt && h(tt), b ? `${b.est ? '≈ ' : ''}${euros(b.cents)}${b.est ? ' (estimé)' : ''}` : priceLine(v.edition, { ean: false })].filter(Boolean).join(' · ');
   } else if (v.kind === 'upcoming') {
     cls = 'st-a-paraitre';
     icon = '◌';
@@ -1520,11 +1646,13 @@ function onLibraryClick(e) {
   }
   const todo = e.target.closest('[data-todo]')?.dataset.todo;
   if (todo === 'hide') {
-    prefs.todoHiddenUntil = new Date(new Date().setHours(24, 0, 0, 0)).getTime();
+    const t = todoCounts();
+    prefs.todoHiddenAt = t.unverified + t.unplaced;
+    delete prefs.todoHiddenUntil; // ancienne règle (« jusqu'à demain »)
     savePrefs();
     return renderLibraryResults();
   }
-  if (todo === 'go') return openConfirmSheet();
+  if (todo === 'go') return todoCounts().unverified ? openConfirmSheet() : openUnplacedSheet(unplacedBooks().filter(({ ed }) => !me || cat.copiesOf(ed.id).some((c) => c.owner === me)));
   const la = e.target.closest('[data-a]')?.dataset.a;
   if (la === 'in-series') return goto(listHash('serieslist'));
   if (la === 'scan') return onTab('scan');
@@ -1608,11 +1736,18 @@ function renderLibraryResults() {
     .filter((k) => ui[k])
     .map((k) => `<button class="fchip" data-unfilter="${k}" aria-label="Retirer le filtre ${h(filterLabel(k))}">${h(filterLabel(k))} <span aria-hidden="true">✕</span></button>`)
     .join('');
-  // Bandeau « À faire » : seulement pour qui a des livres à confirmer ou à ranger, masquable jusqu'à demain.
+  // Bandeau « À faire » : seulement pour qui a des livres à confirmer ou à ranger.
   const todo = todoCounts();
-  const showTodo = !searching && (todo.unverified || todo.unplaced) && !((prefs.todoHiddenUntil ?? 0) > Date.now());
+  // Masqué : il ne revient que si le nombre de tâches augmente (nouveaux imports), pas chaque matin.
+  const nTodo = todo.unverified + todo.unplaced;
+  // Le seuil suit les tâches faites : après 60 confirmations puis 30 imports, le bandeau revient.
+  if (loaded && cat.copies.length && prefs.todoHiddenAt != null && nTodo < prefs.todoHiddenAt) {
+    prefs.todoHiddenAt = nTodo;
+    savePrefs();
+  }
+  const showTodo = !searching && nTodo && !(prefs.todoHiddenAt != null && nTodo <= prefs.todoHiddenAt);
   $('#lib-todo').innerHTML = showTodo
-    ? `<div class="todo-band"><span>${[todo.unverified && `<b>${todo.unverified}</b> livre${todo.unverified > 1 ? 's' : ''} à confirmer`, todo.unplaced && `<b>${todo.unplaced}</b> sans numéro de tome`].filter(Boolean).join(' · ')}</span><button class="btn small" data-todo="go">Continuer</button><button class="icon-x" data-todo="hide" aria-label="Masquer jusqu’à demain" title="Masquer jusqu’à demain">✕</button></div>`
+    ? `<div class="todo-band"><span>${[todo.unverified && `<b>${todo.unverified}</b> livre${todo.unverified > 1 ? 's' : ''} à confirmer`, todo.unplaced && `<b>${todo.unplaced}</b> sans numéro de tome`].filter(Boolean).join(' · ')}</span><button class="btn small" data-todo="go">${todo.unverified ? 'Confirmer par étagère' : 'Préciser'}</button><button class="icon-x" data-todo="hide" aria-label="Masquer (revient s’il y a du nouveau)" title="Masquer (revient s’il y a du nouveau)">✕</button></div>`
     : '';
 
   if (searching) return renderSearchResults(out, count);
@@ -1695,6 +1830,13 @@ function afterShelves() {
  * Carte d'un livre. En étagère de série : le titre sans le nom de la série et « T.3 » ; ailleurs : « Astérix · T.3 » ;
  * tri par auteur : l'auteur. Le titre est celui du tome (entryTitle) quand le livre n'en contient qu'un.
  */
+/** Le foyer a-t-il des livres chez au moins deux personnes ? Sinon la pastille du propriétaire n'apprend rien. */
+const ownersMemo = new WeakMap();
+function multiOwners() {
+  if (!ownersMemo.has(cat)) ownersMemo.set(cat, new Set(cat.copies.map((c) => c.owner)).size > 1);
+  return ownersMemo.get(cat);
+}
+
 function bookCard({ ed, copies, entry }, ctx = '') {
   const s = entry ? cat.series.get(entry.series_id) : null;
   const nums = s ? numbersIn(ed.id, s.id) : '';
@@ -1702,15 +1844,18 @@ function bookCard({ ed, copies, entry }, ctx = '') {
   const tome = nums ? (multi ? `Intégrale ${nums}` : `T.${nums}`) : entry && s ? ({ integrale: 'Intégrale', hs: 'Hors-série' }[cat.kindOf(entry, ed)] ?? '') : '';
   let title = s && !multi && entry && nums ? entryTitle(entry, s) || ed.title : displayTitle(ed);
   if (ctx === 'shelf' && s) title = shelfTitle(title, s);
+  // « Intégrale » tout court : on dit lesquels (« Intégrale 1 à 4 »), le sous-titre n'a plus à le répéter.
+  if (s && normalize(title) === 'integrale' && /^Intégrale \d/.test(tome)) title = tome.replace('-', ' à ');
   let sub;
   if (ui.sort === 'auteur' && ctx !== 'shelf') sub = h(authorsLine(ed.id));
   else if (!s) sub = h(authorsLine(ed.id));
-  else if (ctx === 'shelf') sub = h(tome || s.name);
+  else if (ctx === 'shelf') sub = h(/^integrale \d/.test(normalize(title)) ? authorsLine(ed.id) : tome || s.name); // « Intégrale 1 à 4 » : pas deux fois
+  else if (title.startsWith(`${s.name} · Intégrale`)) sub = h(authorsLine(ed.id)); // le titre dit déjà série et tomes
   else sub = h([s.name, tome].filter(Boolean).join(' · '));
   const pills = [
     copies.length > 1 ? `<span class="pill">×${copies.length}</span>` : '',
     copies.some((c) => copyTags(c.notes).eo) ? '<span class="pill eo" title="Édition originale">EO</span>' : '',
-    me && !copies.some((c) => c.owner === me) && copies[0] ? `<span class="pill own">${ownerBadge(copies[0].owner)}</span>` : '',
+    me && (multiOwners() || ui.owner) && !copies.some((c) => c.owner === me) && copies[0] ? `<span class="pill own">${ownerBadge(copies[0].owner)}</span>` : '',
   ].join('');
   return card({ attrs: `data-edition="${h(ed.id)}"`, cov: cover(ed), pills, title, sub });
 }
@@ -1724,12 +1869,12 @@ function renderSearchResults(out, count) {
     const others = [...new Set(a.hidden.flatMap((d) => cat.copiesOf(d.edition.id).map((c) => c.owner)))].map(ownerName);
     v = { kind: 'hidden', who: filterLabel('owner'), n: a.hidden.length, others: others.join(', ') };
   }
-  const vc = verdictCard(v, a);
+  const vc = a.kind === 'tome-ambigu' ? ambiguousCard(a) : verdictCard(v, a);
   // La carte répond déjà pour ce tome : on ne le répète pas dans les listes.
   const same = (d) => v && v.kind !== 'hidden' && ((v.entry && d.entry?.id === v.entry.id) || d.edition.id === v.edition?.id);
   const mine = a.mine.filter((d) => !same(d));
   const missing = a.missing.filter((d) => !same(d));
-  const seriesHtml = a.series.length && a.kind !== 'tome'
+  const seriesHtml = a.series.length && a.kind !== 'tome' && a.kind !== 'tome-ambigu'
     ? `<div class="series-hits">${a.series.map((s) => `<button class="series-hit" data-series="${h(s.id)}">${cover(firstCover(cat.grid(s.id)), 'small', s.name)}<span><b>${h(s.name)}</b><span class="sub">${seriesSummary(s.id, true)}</span></span></button>`).join('')}</div>`
     : '';
   const bySeries = new Map();
@@ -1767,6 +1912,19 @@ function renderSearchResults(out, count) {
     (nothing ? `<div class="empty"><p>Aucun livre ni tome connu pour « ${h(ui.search.trim())} ».<br>Essayez le nom de la série et le numéro (Largo 23), ou l’ISBN.</p>
       <div class="actions" style="justify-content:center"><button class="btn" data-a="in-series">Chercher dans les séries</button><button class="btn" data-a="scan">${SCAN_ICON} Scanner le code-barre</button></div></div>` : '');
   afterShelves();
+}
+
+/** « T.3 dans 4 séries du même nom » : une ligne par série, sans trancher au hasard. */
+function ambiguousCard(a) {
+  const rows = a.choices.map(({ series: s, tile: t }) => {
+    const st = t.state === 'possede' ? ['st-possede', '✓ Vous l’avez'] : t.state === 'a_paraitre' ? ['st-a-paraitre', 'À paraître'] : cat.doubt(s.id, t.entry) ? ['st-doute', 'À vérifier'] : ['st-manque', 'Manque'];
+    const ed = t.state === 'possede' ? cat.editions.get(t.copies[0].edition_id) : t.edition;
+    const tt = entryTitle(t.entry, s);
+    return `<li ${ed ? `data-edition="${h(ed.id)}"` : `data-series="${h(s.id)}" data-entry="${h(t.entry.id)}"`} tabindex="-1">${cover(ed, 'small')}<div><b>${h(s.name)} · T.${h(t.entry.number)}</b>${tt ? `<div class="sub">${h(tt)}</div>` : ''}</div><span class="state-tag ${st[0]}">${st[1]}</span></li>`;
+  });
+  const words = a.choices.map((c) => c.series.name.split(/\s+/)[0]);
+  const common = words.every((w) => normalize(w) === normalize(words[0])) ? ` ${words[0]}` : '';
+  return `<div class="vcard ambig"><span class="vc-t"><b>T.${h(a.number)} dans ${a.choices.length} séries${h(common)}</b><span class="sub">Laquelle ?</span></span></div><ul class="list ambig-list">${rows.join('')}</ul>`;
 }
 
 /** Étiquette d'état d'un résultat : « ✓ Chez Alice », « Manque », « À vérifier ». */
@@ -1881,13 +2039,7 @@ function mapTiles(seriesId, st) {
 /** « Manquent : 6, 7, 9–24, 26 · 5 inconnus » : ce qu'il faut dicter en librairie (la carte dit le reste). */
 function mapSummary(items, st) {
   const miss = items.filter((it) => it.cls === 'st-manque' && Number.isInteger(it.n)).map((it) => it.n);
-  const runs = [];
-  for (const n of miss) {
-    const last = runs[runs.length - 1];
-    if (last && n === last[1] + 1) last[1] = n;
-    else runs.push([n, n]);
-  }
-  const txt = runs.map(([a, b]) => (a === b ? `${a}` : b === a + 1 ? `${a}, ${b}` : `${a}–${b}`));
+  const txt = numRanges(miss);
   const parts = [];
   if (txt.length) parts.push(`${miss.length > 1 ? 'Manquent' : 'Manque'} : ${txt.length > 14 ? `${txt.slice(0, 14).join(', ')}…` : txt.join(', ')}`);
   if (st.unknownPub.length) parts.push(`${st.unknownPub.length} inconnu${st.unknownPub.length > 1 ? 's' : ''} du catalogue`);
@@ -1925,6 +2077,8 @@ function renderSeriesPage(seriesId) {
   const missing = st.missingTiles;
   const upcoming = regular.filter((t) => t.state === 'a_paraitre');
   const refreshed = s.refreshed_at ? new Date(s.refreshed_at).toLocaleDateString('fr-FR') : 'jamais';
+  // La BnF bloque toute l'adresse IP après quelques dizaines d'appels : pas deux mises à jour dans la journée.
+  const recent = !!s.refreshed_at && Date.now() - s.refreshed_at < 24 * 3600e3;
   const siblings = s.universe ? cat.ownedSeries().filter((o) => o.id !== s.id && o.universe === s.universe).sort((a, b) => seriesStart(a.id) - seriesStart(b.id)) : [];
   const authors = seriesCredits(regular);
   const hero = firstCover(tiles);
@@ -1952,9 +2106,9 @@ function renderSeriesPage(seriesId) {
     const own = t.copies.length > 1 ? `<span class="pill">×${t.copies.length}</span>` : '';
     const eo = t.copies.some((c) => copyTags(c.notes).eo) ? '<span class="pill eo">EO</span>' : '';
     const title = multi ? `Intégrale ${nums.replace('-', ' à ')}` : entryTitle(t.entry, s) || ed?.title || `Tome ${t.entry.number}`;
-    return card({ attrs: `data-tile="${h(t.entry.id)}"`, cls: `tile possede${t.entry.id === focusEntry ? ' focus' : ''}`, cov: cover(ed), pills: num + own + eo, title, sub: multi ? h(ed?.title ?? '') : '' });
+    return card({ attrs: `data-tile="${h(t.entry.id)}"`, cls: `tile possede${t.entry.id === focusEntry ? ' focus' : ''}`, cov: cover(ed), pills: num + own + eo, title, sub: multi && !PROVISIONAL.test(ed?.title ?? '') ? h(ed?.title ?? '') : '' });
   };
-  const unplacedCard = (u) => card({ attrs: `data-open="${h(u.ed.id)}"`, cls: 'tile possede', cov: cover(u.ed), pills: u.kind === 'hs' ? '<span class="pill">HS</span>' : '', title: u.ed.title, sub: u.kind === 'hs' ? 'Hors-série' : u.kind === 'integrale' ? '<span class="tone-muted">tomes à préciser</span>' : '<span class="tone-muted">sans numéro</span>' });
+  const unplacedCard = (u) => card({ attrs: `data-open="${h(u.ed.id)}"`, cls: 'tile possede', cov: cover(u.ed), pills: u.kind === 'hs' ? '<span class="pill">HS</span>' : '', title: displayTitle(u.ed), sub: u.kind === 'hs' ? 'Hors-série' : u.kind === 'integrale' ? '<span class="tone-muted">tomes à préciser</span>' : '<span class="tone-muted">sans numéro</span>' });
   const items = mapTiles(seriesId, st);
   const checking = ui.check?.series === seriesId;
   const mapBtn = (it) => {
@@ -1972,33 +2126,57 @@ function renderSeriesPage(seriesId) {
   const states = new Set(items.map((i) => ST_KEY[i.cls]));
   if (checking) states.add('coche');
   if (items.some((it) => it.t && it.cls === 'st-manque' && cat.doubt(seriesId, it.t.entry))) states.add('doute');
-  const unverified = unverifiedCopies().filter((c) => cat.entriesOf(c.edition_id).some((e) => e.series_id === seriesId));
-  const sum = mapSummary(items, st);
+  // Seuls ses propres livres se confirment (un code-barre ne se scanne pas chez quelqu'un d'autre).
+  const unverified = unverifiedCopies().filter((c) => (!me || c.owner === me) && cat.entriesOf(c.edition_id).some((e) => e.series_id === seriesId));
+  // Les manquants remontés juste sous la carte, ouverts quand la liste est courte : on voit d'un coup ce qui manque.
+  const missOpen = missing.length && (!items.length || (missing.length <= 15 && s.followed));
+  // Résumé « Manquent : 6, 7, 9–24 » : inutile quand la phrase d'état le dit déjà ou que la liste est ouverte dessous.
+  const sum = missing.length <= 1 || missOpen ? '' : mapSummary(items, st);
+  // Légende : seulement pour les états rares (le plein et le vide se lisent sans).
+  const rare = new Set([...states].filter((k) => ['integrale', 'a_paraitre', 'doute', 'inconnu', 'coche'].includes(k)));
   const map = items.length
     ? `<section class="map-wrap${items.length > 30 ? ' foldable' : ''}${checking ? ' checking' : ''}">
         ${sum ? `<p class="map-sum">${h(sum)}</p>` : ''}
         <div class="map" id="series-map" aria-label="Tomes de la série">${items.map(mapBtn).join('')}</div>
         ${items.length > 30 ? `<button class="link map-more" data-a="unfold">Voir les ${items.length} tomes</button>` : ''}
-        ${legend(states)}
+        ${rare.size ? legend(new Set([...rare, ...['possede', 'manque'].filter((k) => states.has(k))])) : ''}
       </section>`
     : '';
+  // Même prix qu'À acheter (prix actuel ou estimé) : l'addition des lignes retombe sur le budget de l'en-tête.
   const missingRow = (t) => {
     const tt = entryTitle(t.entry, s);
     const ed = t.edition;
-    const sub = t.state === 'a_paraitre' ? `Annoncé${t.entry.published ? ` · dépôt légal ${h(t.entry.published)}` : ''}` : cat.doubt(seriesId, t.entry) ? 'à vérifier : sans doute dans l’intégrale' : priceLine(ed, { ean: false });
-    return `<li data-tile="${h(t.entry.id)}">${cover(ed, 'small')}<div><b>Tome ${h(t.entry.number)}</b>${tt ? ` · ${h(tt)}` : ''}${sub ? `<div class="sub">${sub}</div>` : ''}</div></li>`;
+    const doubt = cat.doubt(seriesId, t.entry);
+    const b = t.state === 'a_paraitre' || doubt ? null : tomeBudget(ed, seriesId);
+    const price = b ? `${b.est ? '≈ ' : ''}${euros(b.cents)}${b.est ? ' (estimé)' : ''}` : '';
+    const sub = t.state === 'a_paraitre' ? `Annoncé${t.entry.published ? ` · dépôt légal ${h(t.entry.published)}` : ''}` : doubt ? 'à vérifier : sans doute dans l’intégrale' : price || priceLine(ed, { ean: false });
+    const canBasket = t.state === 'manquant' && !doubt && cat.isPublished(t.entry);
+    const inB = canBasket && basket.has(t.entry.id);
+    return `<li data-tile="${h(t.entry.id)}"${inB ? ' class="in-basket"' : ''}>${cover(ed, 'small')}<div><b>Tome ${h(t.entry.number)}</b>${tt ? ` · ${h(tt)}` : ''}${inB ? ' <span class="basket-tag">Dans le panier</span>' : ''}${sub ? `<div class="sub">${sub}</div>` : ''}</div>${canBasket ? `<label class="basket-chk" title="${inB ? 'Retirer du panier' : 'Mettre au panier'}">${BASKET_ICON}<input type="checkbox" data-basket="${h(t.entry.id)}" ${inB ? 'checked' : ''} aria-label="Au panier : ${h(s.name)} tome ${h(t.entry.number)}"></label>` : ''}</li>`;
   };
+  const group = buyGroups().groups.find((g) => g.s.id === seriesId);
+  const sure = missing.filter((t) => !cat.doubt(seriesId, t.entry));
+  const budgetC = sure.reduce((a, t) => a + (tomeBudget(t.edition, seriesId)?.cents ?? 0), 0);
+  const nCopy = group ? group.holes.length + group.after.length : 0;
+  const basketable = missing.filter((t) => t.state === 'manquant' && !cat.doubt(seriesId, t.entry) && cat.isPublished(t.entry)).map((t) => t.entry.id);
+  const allIn = basketable.length && basketable.every((id) => basket.has(id));
+  const missingHtml = missing.length
+    ? `<details class="sec-fold miss-fold"${missOpen ? ' open' : ''}><summary><h2 class="sec">Manquants <span class="sub">${missing.length}${s.followed ? '' : ' · série non complétée'}${budgetC ? ` · budget ≈ ${euros(budgetC)}` : ''}</span></h2></summary>
+        ${nCopy || basketable.length ? `<p class="miss-tools">${basketable.length > 1 ? `<button class="btn small${allIn ? '' : ' primary'}" data-a="basket-all" aria-pressed="${!!allIn}">${allIn ? 'Tout est au panier ✓' : `Tout au panier (${basketable.length})`}</button>` : ''}${nCopy ? `<button class="btn small" data-a="copy-missing">Copier ces ${nCopy} tome${nCopy > 1 ? 's' : ''}</button>` : ''}</p>` : ''}
+        <ul class="list cols">${missing.map(missingRow).join('')}</ul></details>`
+    : '';
   const holder = st.holders[0];
   // Une seule mention de l'intégrale non rangée : la phrase d'état, avec son bouton.
   const stateLine = `<p class="state-big tone-${st.tone}">${h(st.label)}${holder ? ` <button class="btn small" data-place-first>Préciser</button>` : ''}</p>`;
   const nInt = integrales.length + unplacedInt.length;
   const chips = [
-    `<span class="chip"><b>${st.owned}</b> tome${st.owned > 1 ? 's' : ''}${st.published ? ` sur ${st.published} parus` : ''}</span>`,
+    // « 22 tomes sur 25 parus » : la phrase d'état le dit déjà (« 22/25 · … »).
+    !st.published && `<span class="chip"><b>${st.owned}</b> tome${st.owned > 1 ? 's' : ''}</span>`,
     nInt ? `<span class="chip"><b>${nInt}</b> intégrale${nInt > 1 ? 's' : ''}</span>` : '',
     hsList.length ? `<span class="chip"><b>${hsList.length}</b> hors-série${hsList.length > 1 ? 's' : ''}</span>` : '',
     st.upcoming ? `<span class="chip"><b>${st.upcoming}</b> à paraître</span>` : '',
     publisher ? `<span class="chip">${h(publisher)}</span>` : '',
-  ].join('');
+  ].filter(Boolean).join('');
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
       ${unverified.length ? `<button role="menuitem" data-a="assoc">Confirmer les codes-barres (${unverified.length})</button>` : ''}
       ${missing.length ? `<button role="menuitem" data-a="check">Cocher des tomes que j’ai</button>` : ''}
@@ -2022,16 +2200,17 @@ function renderSeriesPage(seriesId) {
     </section>
     ${map}
     ${unverified.length ? `<p class="todo-line">${unverified.length} édition${unverified.length > 1 ? 's' : ''} à confirmer <button class="link" data-a="assoc">Scanner</button></p>` : ''}
-    ${numbered.length ? `<h2 class="sec">Dans la bibliothèque <span class="sub">${numbered.length} livre${numbered.length > 1 ? 's' : ''}</span></h2><div class="grid">${numbered.map(tileCard).join('')}</div>` : ''}
-    ${nInt ? `<h2 class="sec">Intégrales <span class="sub">${nInt}</span></h2><div class="grid">${integrales.map(tileCard).join('')}${unplacedInt.map(unplacedCard).join('')}</div>` : ''}
+    ${missingHtml}
+    ${numbered.length + nInt ? `<h2 class="sec">Dans la bibliothèque <span class="sub">${numbered.length + nInt} livre${numbered.length + nInt > 1 ? 's' : ''}${nInt ? ` (dont ${nInt} intégrale${nInt > 1 ? 's' : ''})` : ''}</span></h2><div class="grid">${numbered.map(tileCard).join('')}${integrales.map(tileCard).join('')}${unplacedInt.map(unplacedCard).join('')}</div>` : ''}
     ${noNumber.length ? `<h2 class="sec">Sans numéro <span class="sub">${noNumber.length}</span></h2><div class="grid">${noNumber.map(unplacedCard).join('')}</div>` : ''}
     ${hsList.length ? `<h2 class="sec">Hors-séries <span class="sub">${hsList.length}</span></h2><div class="grid">${hsList.map(unplacedCard).join('')}</div>` : ''}
-    ${missing.length ? `<details class="sec-fold"${items.length ? '' : ' open'}><summary><h2 class="sec">Manquants <span class="sub">${missing.length}${s.followed ? '' : ' · série non complétée'}</span></h2></summary><ul class="list cols">${missing.map(missingRow).join('')}</ul></details>` : ''}
     ${upcoming.length ? `<h2 class="sec">À paraître <span class="sub">${upcoming.length}</span></h2><ul class="list cols">${upcoming.map(missingRow).join('')}</ul>` : ''}
     ${siblings.length ? `<h2 class="sec">Dans le même univers</h2><div class="grid">${siblings.map(seriesCard).join('')}</div>` : ''}
     <details class="settings" id="series-settings"><summary>Réglages de la série</summary>
-      <p class="hint">Tomes connus de la BnF, mis à jour le ${h(refreshed)}.</p>
-      <div class="actions"><button class="btn" data-act="follow">${s.followed ? 'Ne plus compléter (retirer d’« À acheter »)' : 'Compléter cette série'}</button><button class="btn" data-act="refresh">Mettre à jour depuis la BnF</button></div>
+      <label class="switch-row"><input type="checkbox" role="switch" data-act="follow" ${s.followed ? 'checked' : ''}><span><b>Compléter cette série</b><span class="hint">Ses tomes manquants apparaissent dans « À acheter » et au scanner.</span></span></label>
+      <p class="hint">Tomes connus de la BnF, mis à jour le ${h(refreshed)}.
+        <button class="link bnf-link" data-act="refresh" ${recent ? 'disabled' : ''}>Mettre à jour depuis la BnF</button><br>
+        À utiliser avec parcimonie : la BnF bloque après quelques dizaines d’appels.${recent ? ' Déjà mise à jour il y a moins de 24 h.' : ''}</p>
       <form id="uni-form" class="form uni-form">
         <label>Univers <span class="hint">pour ranger ensemble les séries d'un même monde (Descender et Ascender)</span>
           <input name="u" list="uni-names" value="${h(s.universe ?? '')}" placeholder="Aucun : série seule" autocomplete="off"></label>
@@ -2043,6 +2222,20 @@ function renderSeriesPage(seriesId) {
   </div>`;
   page.classList.toggle('with-bar', checking);
   if (keepY != null) view.scrollTop = keepY;
+  page.onchange = (e) => {
+    const id = e.target.dataset?.basket;
+    if (!id || route.kind !== 'series') return;
+    if (e.target.checked) basket.add(id);
+    else basket.delete(id);
+    saveBasket();
+    updateBasketBadge();
+    const y = view.scrollTop;
+    const mapOpen = $('.map-wrap', page)?.classList.contains('open');
+    renderSeriesPage(seriesId);
+    $('.miss-fold', page)?.setAttribute('open', '');
+    if (mapOpen) $('.map-wrap', page)?.classList.add('open');
+    view.scrollTop = y;
+  };
   $('#uni-form').onsubmit = async (e) => {
     e.preventDefault();
     const u = e.target.u.value.trim();
@@ -2053,6 +2246,8 @@ function renderSeriesPage(seriesId) {
   };
   page.onclick = async (e) => {
     if (route.kind !== 'series') return;
+    // La case panier d'un manquant : elle coche, elle n'ouvre pas le tome.
+    if (e.target.closest('.basket-chk')) return e.stopPropagation();
     if (manageAsSheet(e, page)) return;
     if (e.target.closest('.manage-menu button')) $('details.manage', page).open = false;
     const a = e.target.closest('[data-a]')?.dataset.a;
@@ -2098,6 +2293,26 @@ function renderSeriesPage(seriesId) {
       return again();
     }
     if (e.target.closest('[data-place-first]')) return openPlaceSheet(holder?.ed ?? st.unplaced[0].ed, seriesId);
+    if (a === 'basket-all') {
+      for (const id of basketable) allIn ? basket.delete(id) : basket.add(id);
+      saveBasket();
+      updateBasketBadge();
+      toast(allIn ? 'Retirés du panier' : `${basketable.length} tomes au panier`);
+      const y = view.scrollTop;
+      again();
+      $('.miss-fold', page)?.setAttribute('open', '');
+      view.scrollTop = y;
+      return;
+    }
+    if (a === 'copy-missing' && group) {
+      try {
+        await navigator.clipboard.writeText(buyText([group]));
+        toast('Liste copiée');
+      } catch {
+        toast('Copie impossible ici');
+      }
+      return;
+    }
     if (e.target.closest('[data-act=follow]')) {
       const followed = s.followed ? 0 : 1;
       await store.putPending('series', { ...s, followed, updated_at: Date.now() });
@@ -2106,7 +2321,7 @@ function renderSeriesPage(seriesId) {
       return toast(followed ? `${h(s.name)} revient dans « À acheter »` : `${h(s.name)} ne sera plus proposée à l’achat`);
     }
     const rb = e.target.closest('[data-act=refresh]');
-    if (rb) {
+    if (rb && !rb.disabled) {
       rb.disabled = true;
       rb.textContent = 'Interrogation de la BnF…';
       try {
@@ -2276,29 +2491,45 @@ function renderBookPage(editionId) {
   const multi = /[-,]/.test(nums);
   const kind = entry ? cat.kindOf(entry, ed) : 'autre';
   // Intégrale importée « Descender, tome 1 » : on dit ce que c'est (« Descender · Intégrale 1 ») et ce qu'elle contient.
-  let h1 = ed.title;
+  let h1 = displayTitle(ed);
   let contains = '';
   if (s && (multi || kind === 'integrale')) {
     const imported = new RegExp(`^${normalize(s.name)}( tome)? \\d+$`).test(normalize(ed.title));
     const n = normalize(ed.title).match(/(\d+)$/)?.[1] ?? normalize(entry.number).match(/integrale (\d+)/)?.[1];
-    if (imported || normalize(ed.title) === normalize(s.name)) h1 = `${s.name} · Intégrale${n ? ` ${n}` : ''}`;
+    // Titre provisoire : displayTitle() l'a déjà nommée.
+    if (!PROVISIONAL.test(ed.title ?? '') && (imported || normalize(ed.title) === normalize(s.name))) h1 = `${s.name} · Intégrale${n ? ` ${n}` : ''}`;
     if (multi) {
       const inside = cat.grid(s.id).filter((t) => t.regular && cat.numbersOf(ed.id, s.id).includes(Number(t.entry.number)));
       contains = `<p class="contains"><span class="role">Contient</span> ${inside.map((t) => `T.${h(t.entry.number)}${entryTitle(t.entry, s) ? ` ${h(entryTitle(t.entry, s))}` : ''}`).join(' · ')}</p>`;
     }
   }
+  // L'exemplaire à confirmer : le sien d'abord (seul son propriétaire peut le confirmer).
+  const unverified = copies.find((c) => !c.edition_verified && c.owner === me) ?? copies.find((c) => !c.edition_verified);
+  const mineUnverified = unverified && unverified.owner === me ? unverified : null;
+  // Éditeur et année sont déjà dits par la ligne d'édition (à confirmer) ou la ligne de prix (tome manquant).
+  const pubShown = !mine || !!unverified;
+  // Collection : rien de ce qui répète l'éditeur ou la série, ni un code de catalogage tronqué (« LOMBARD BD »).
+  const col = normalize(ed.collection);
+  const pubN = normalize(publisher ?? ed.publisher);
+  const usefulCol = ed.collection && !(pubN && (col.includes(pubN) || pubN.includes(col))) && col !== normalize(s?.name) && col !== 'albums'
+    && !(col.split(' ').some((w) => pubN.split(' ').includes(w) && w.length > 3) && /\bbd\b/.test(col))
+    && !(ed.collection === ed.collection.toUpperCase() && /[A-Z]/.test(ed.collection) && !/\s$/.test(ed.collection) && ed.collection.length >= 16);
+  const type = kind === 'integrale' && (!ed.book_type || ed.book_type === 'autre') ? 'bd' : ed.book_type;
+  const tech = [ed.format, ed.pages > 4 && `${ed.pages} p.`, ed.dimensions && ed.dimensions.replace(/\s*x\s*/g, '×').replace(/×[\d,.]+\s*cm$/, ' cm')].filter(Boolean);
   const chips = [
     special && '<span class="chip warnchip">Édition spéciale</span>',
-    `<span class="chip">${h(TYPES[ed.book_type] ?? ed.book_type)}</span>`,
-    year && `<span class="chip">${h(year)}</span>`,
-    publisher && `<span class="chip">${h(publisher)}</span>`,
-    ed.collection && `<span class="chip">${h(ed.collection)}</span>`,
-    ed.format && `<span class="chip">${h(ed.format)}</span>`,
-    ed.pages > 4 && `<span class="chip"><b>${h(ed.pages)}</b> pages</span>`,
-    ed.dimensions && `<span class="chip">${h(ed.dimensions)}</span>`,
+    `<span class="chip tech">${h(TYPES[type] ?? type)}</span>`,
+    !pubShown && year && `<span class="chip">${h(year)}</span>`,
+    !pubShown && publisher && `<span class="chip">${h(publisher)}</span>`,
+    usefulCol && `<span class="chip">${h(ed.collection)}</span>`,
+    ed.format && `<span class="chip tech">${h(ed.format)}</span>`,
+    ed.pages > 4 && `<span class="chip tech"><b>${h(ed.pages)}</b> pages</span>`,
+    ed.dimensions && `<span class="chip tech">${h(ed.dimensions)}</span>`,
     mine && ed.price_cents != null && `<span class="chip">${priceHtml(ed)}</span>`,
-    mine && ed.isbn13 && `<span class="chip">EAN <b>${h(ed.isbn13)}</b></span>`,
+    mine && ed.isbn13 && `<button class="chip chip-ean" data-act="copy-ean" title="Copier l’EAN">EAN <b>${h(ed.isbn13)}</b></button>`,
   ].filter(Boolean).join('');
+  // Téléphone : type et technique sur une seule ligne grise (« BD · 48 p. »), pas une puce isolée.
+  const techline = `<p class="techline">${[TYPES[type] ?? type, ...tech].filter(Boolean).map(h).join(' · ')}</p>`;
   const inSeries = [...new Set(entries.map((e) => e.series_id))].map((sid) => {
     const se = cat.series.get(sid);
     if (!se) return '';
@@ -2315,7 +2546,6 @@ function renderBookPage(editionId) {
       : `${link} · <span class="tone-muted">sans numéro</span>`;
     return `<div class="in">${label}</div>`;
   }).join('');
-  const unverified = copies.find((c) => !c.edition_verified);
   // Ligne d'état : chez qui (une ligne par personne), ou ce qui manque.
   let stateLine = '';
   const doubt = !mine && s && entry && !entry.out_of_numbering && cat.isPublished(entry) ? cat.doubt(s.id, entry) : null;
@@ -2335,7 +2565,7 @@ function renderBookPage(editionId) {
   } else stateLine = '<span class="dot st-inconnu"></span>Pas dans la bibliothèque';
   const verifyTask = ui.task === 'verify';
   const editionLine = unverified
-    ? `<p class="edition-line">${h([publisher, year].filter(Boolean).join(' · '))}${publisher || year ? ' · ' : ''}édition à confirmer <button class="btn small ${verifyTask ? 'primary' : ''}" data-assoc="${h(unverified.id)}">${SCAN_ICON} Scanner</button></p>`
+    ? `<p class="edition-line">${h([publisher, year].filter(Boolean).join(' · '))}${publisher || year ? ' · ' : ''}édition à confirmer${mineUnverified ? ` <button class="btn small ${verifyTask ? 'primary' : ''}" data-assoc="${h(mineUnverified.id)}">${SCAN_ICON} Confirmer l’édition</button>` : ''}</p>`
     : '';
   // Une ligne par exemplaire seulement quand elles disent quelque chose de plus (autre propriétaire, marques).
   const marks = copies.map(copyMarks);
@@ -2348,15 +2578,16 @@ function renderBookPage(editionId) {
   const needsPlace = mine && entries.length && !numbersIn(ed.id, entries[0].series_id) && cat.kindOf(entries[0], ed) !== 'hs';
   const ean = ed.isbn13;
   const oldOnly = !mine && onlyOldEdition(ed);
-  // Tome manquant : d'abord ce qui sert au comptoir (EAN, libraire) ; « Je l'ai acheté » reste secondaire.
+  // Tome manquant : le panier d'abord (le geste du rayon), « Je l'ai acheté » ensuite ; l'EAN se copie d'un tap sur sa ligne.
+  const inBasket = entry && basket.has(entry.id);
   const buyActions = !mine
-    ? `${ean && !oldOnly ? `<button class="btn" data-act="copy-ean">Copier l’EAN</button>` : ''}<a class="btn" href="${h(bookshopUrl(ed, entry, s))}" target="_blank" rel="noopener">Voir chez un libraire ↗</a>${entry && s ? `<button class="btn" data-act="bought">Je l’ai acheté…</button>` : ''}`
+    ? `${entry && s && cat.isPublished(entry) ? `<button class="btn ${inBasket ? '' : 'primary'}" data-act="basket" aria-pressed="${!!inBasket}">${inBasket ? 'Dans le panier ✓' : 'Au panier'}</button>` : ''}${entry && s ? `<button class="btn" data-act="bought">Je l’ai acheté…</button>` : ''}`
     : needsPlace ? `<button class="btn primary" data-act="place">${cat.kindOf(entries[0], ed) === 'integrale' ? 'Indiquer les tomes contenus' : 'Indiquer son numéro de tome'}</button>` : '';
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
       ${copies.map((c, i) => `<button role="menuitem" data-edit-copy="${h(c.id)}">${h(copyLabel(c, i, copies))}</button>`).join('')}
       <button role="menuitem" data-act="edit">Corriger la fiche</button>
       ${entry ? `<button role="menuitem" data-act="editions">Autres éditions de ce tome (${others})</button>` : ''}
-      ${unverified ? `<button role="menuitem" data-assoc="${h(unverified.id)}">Scanner le code-barre</button>` : ''}
+      ${mineUnverified && ed.isbn13 ? `<button role="menuitem" data-act="confirm-ed" title="À comparer au dos du livre">C’est bien celle-ci : ${h([publisher, year].filter(Boolean).join(' '))}${publisher || year ? ', ' : ''}EAN …${h(ed.isbn13.slice(-4))}</button>` : ''}
       ${mine && entries.length ? `<button role="menuitem" data-act="place">Changer le numéro de tome</button>` : ''}
     </div></details>`;
   // La série en bandeau : tous les tomes, celui-ci entouré ; un tome couvert par une intégrale montre sa propre couverture.
@@ -2375,11 +2606,36 @@ function renderBookPage(editionId) {
       .join('')}</div><button class="strip-nav next" aria-label="Suivants" tabindex="-1">›</button></div></section>`;
   }
   const hasCover = !!coverSrc;
-  const subtitle = usefulSubtitle(ed.subtitle);
+  const subtitle = usefulSubtitle(ed.subtitle, h1);
+  // Tomes voisins (←/→ et boutons ‹ ›) : on remplace l'adresse, l'historique reste celui d'où l'on vient.
+  const tilesOf = s ? cat.grid(s.id).filter((t) => t.regular) : [];
+  let prev = null;
+  let next = null;
+  if (s && entry && !entry.out_of_numbering) {
+    // Une intégrale couvre plusieurs tomes : on part du plus petit (‹) et du plus grand (›) qu'elle contient,
+    // et on saute toute cible qui ramènerait sur cette même fiche.
+    const own = new Set(entries.map((e) => e.id));
+    const idx = tilesOf.map((t, i) => (own.has(t.entry.id) ? i : -1)).filter((i) => i >= 0);
+    const target = (t) => ({ id: (t.state === 'possede' ? t.copies[0].edition_id : t.edition?.id) ?? '', n: t.entry.number });
+    const walk = (from, step) => {
+      for (let i = from; i >= 0 && i < tilesOf.length; i += step) {
+        const x = target(tilesOf[i]);
+        if (x.id && x.id !== ed.id) return x;
+      }
+      return null;
+    };
+    if (idx.length) {
+      prev = walk(Math.min(...idx) - 1, -1);
+      next = walk(Math.max(...idx) + 1, 1);
+    }
+  }
+  const neighbours = prev?.id || next?.id
+    ? `<p class="neighbours">${prev?.id ? `<button class="link" data-nb="${h(prev.id)}" aria-label="Tome précédent : T.${h(prev.n)}">‹ T.${h(prev.n)}</button>` : ''}${prev?.id && next?.id ? '<span aria-hidden="true">·</span>' : ''}${next?.id ? `<button class="link" data-nb="${h(next.id)}" aria-label="Tome suivant : T.${h(next.n)}">T.${h(next.n)} ›</button>` : ''}</p>`
+    : '';
   const by = authorsByRole(ed.id);
   page.innerHTML = `<div class="page book-page${mine ? '' : ' missing'}">
     ${backdrop(ed)}
-    ${crumbs(s ? [`<button class="link" data-series="${h(s.id)}">${h(s.name)}</button>`, h(h1)] : [h(h1)])}
+    ${crumbs(s ? [`<button class="link" data-series="${h(s.id)}">${h(s.name)}</button>`, h(h1.startsWith(`${s.name} · `) ? h1.slice(s.name.length + 3) : h1)] : [h(h1)])}
     <section class="hero${hasCover ? '' : ' no-cover'}">
       <div class="hero-cv">${cover(ed, 'hero')}${coverNote}</div>
       <div class="info">
@@ -2388,19 +2644,19 @@ function renderBookPage(editionId) {
         ${by ? `<div class="by">${by}</div>` : ''}
         ${inSeries}
         ${contains}
-        <p class="state-line">${stateLine}</p>
+        <div class="state-row"><p class="state-line">${stateLine}</p>${neighbours}</div>
         ${editionLine}
         ${copiesHtml}
-        ${!mine ? `<p class="price-line${oldOnly ? ' wrap' : ''}">${oldOnly ? h(oldEditionNote(ed)) : priceLine(ed, { ean: false })}</p>${ean && !oldOnly ? `<p class="ean-line">EAN <button class="ean" data-act="copy-ean" title="Copier l’EAN">${h(ean)}</button></p>` : ''}` : ''}
+        ${!mine ? `<p class="price-line${oldOnly ? ' wrap' : ''}">${oldOnly ? h(oldEditionNote(ed)) : priceLine(ed, { ean: false })}</p>${ean && !oldOnly ? `<p class="ean-line">EAN <button class="ean" data-act="copy-ean" title="Copier l’EAN">${h(ean)}</button></p>` : ''}<p class="shop-line"><a class="link" href="${h(bookshopUrl(ed, entry, s))}" target="_blank" rel="noopener">Voir chez un libraire ↗</a></p>` : ''}
         <div class="actions book-actions">${buyActions}${manage}</div>
         ${!mine && others ? `<p class="others-line"><button class="link" data-act="editions">Autres éditions de ce tome (${others})</button></p>` : ''}
         <div class="meta">${chips}</div>
-        ${ed.description ? `<p class="desc">${h(ed.description)}</p>` : ''}
+        ${techline}
+        ${ed.description ? `<p class="desc clamp">${h(ed.description)}</p><button class="link desc-more" data-act="desc-more" hidden>Lire la suite</button>` : ''}
       </div>
     </section>
     ${strip}
   </div>`;
-  const tilesOf = s ? cat.grid(s.id).filter((t) => t.regular) : [];
   page.onchange = null;
   page.onclick = async (e) => {
     if (route.kind !== 'book') return;
@@ -2413,6 +2669,21 @@ function renderBookPage(editionId) {
     if (e.target.closest('[data-act=place]')) return openPlaceSheet(ed, entries[0].series_id);
     if (e.target.closest('[data-act=editions]')) return openEditionsSheet(entry, copies);
     if (e.target.closest('[data-act=copy-ean]')) return copyEan(ean);
+    if (e.target.closest('[data-act=basket]')) {
+      if (basket.has(entry.id)) basket.delete(entry.id);
+      else basket.add(entry.id);
+      saveBasket();
+      renderBookPage(editionId);
+      updateBasketBadge();
+      return toast(basket.has(entry.id) ? 'Ajouté au panier (À acheter)' : 'Retiré du panier');
+    }
+    if (e.target.closest('[data-act=confirm-ed]')) return confirmEdition(mineUnverified, ed);
+    if (e.target.closest('[data-act=desc-more]')) {
+      $('.desc', page).classList.remove('clamp');
+      return e.target.remove();
+    }
+    const nb = e.target.closest('[data-nb]')?.dataset.nb;
+    if (nb) return goto(`#livre/${encodeURIComponent(nb)}`, { replace: true });
     const as = e.target.closest('[data-assoc]')?.dataset.assoc;
     if (as) return startAssoc([as], `copie:${as}`);
     const ec = e.target.closest('[data-edit-copy]')?.dataset.editCopy;
@@ -2426,7 +2697,8 @@ function renderBookPage(editionId) {
     if (t) {
       const tile = tilesOf.find((x) => x.entry.id === t);
       const target = tile?.state === 'possede' && !(tile.inIntegrale && !tile.single) ? tile.copies[0].edition_id : tile?.edition?.id ?? tile?.copies[0]?.edition_id;
-      if (target && target !== ed.id) openBook(target);
+      // Un autre tome de la même série : on remplace l'adresse (le retour ramène d'où l'on venait).
+      if (target && target !== ed.id) goto(`#livre/${encodeURIComponent(target)}`, { replace: true });
       else if (!target) openSeries(s.id, t);
     }
   };
@@ -2438,17 +2710,51 @@ function renderBookPage(editionId) {
     updateStripNav(st);
   });
   // ←/→ : tome précédent ou suivant.
-  page.dataset.prev = '';
-  page.dataset.next = '';
-  if (s && entry && !entry.out_of_numbering) {
-    const i = tilesOf.findIndex((t) => t.entry.id === entry.id);
-    const target = (t) => (t ? (t.state === 'possede' ? t.copies[0].edition_id : t.edition?.id) ?? '' : '');
-    page.dataset.prev = target(tilesOf[i - 1]);
-    page.dataset.next = target(tilesOf[i + 1]);
+  page.dataset.prev = prev?.id ?? '';
+  page.dataset.next = next?.id ?? '';
+  // Description repliée à 4 lignes : « Lire la suite » seulement si elle dépasse.
+  const desc = $('.desc.clamp', page);
+  if (desc) requestAnimationFrame(() => {
+    if (desc.scrollHeight > desc.clientHeight + 4) $('.desc-more', page).hidden = false;
+    else desc.classList.remove('clamp');
+  });
+}
+
+/** « Je confirme cette édition » (menu Gérer) : l'exemplaire importé est cette édition-là, sans scanner. */
+async function confirmEdition(c, ed) {
+  if (!c || c.owner !== me || !ed.isbn13) return;
+  await store.putPending('copy', { ...c, edition_id: ed.id, edition_verified: 1, updated_at: Date.now() });
+  await sync.queue({ kind: 'confirm_copy', copy_id: c.id, isbn: ed.isbn13 });
+  await reload();
+  toast('Édition confirmée', {
+    label: 'Annuler',
+    run: async () => {
+      if (await sync.unqueue((o) => o.kind === 'confirm_copy' && o.copy_id === c.id)) {
+        await store.restoreRow('copy', c);
+        await reload();
+        toast('Confirmation annulée');
+      } else toast('Déjà envoyé : corrigez depuis « Autres éditions de ce tome »');
+    },
+  }, 8000);
+}
+
+/** Pastille de l'onglet À acheter : le nombre de tomes dans le panier. */
+function updateBasketBadge() {
+  const n = [...basket].filter((id) => cat.entries.get(id) && !cat.copiesOfEntry(id).length).length;
+  for (const b of $$('.tabbar [data-tab=buy]')) {
+    let badge = $('.badge', b);
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'badge';
+      $('.i', b)?.append(badge);
+    }
+    badge.hidden = !n;
+    badge.textContent = n;
+    b.setAttribute('aria-label', n ? `À acheter, ${n} dans le panier` : 'À acheter');
   }
 }
 
-/** Téléphone : un menu « ⋯ Gérer » s'ouvre en feuille (la page ne peut pas recouvrir la barre d'onglets). */
+/** Un menu « ⋯ Gérer » s'ouvre en feuille (téléphone : la page ne peut pas recouvrir la barre d'onglets). */
 function manageAsSheet(e, page) {
   const sum = e.target.closest('details.manage > summary');
   if (!sum || !narrow()) return false;
@@ -2730,40 +3036,100 @@ function buyGroups() {
   return { groups, ignored };
 }
 
-/** Prix d'un tome pour la liste copiée : « 16,50 € », « 9,20 € (2004) ». */
-const priceText = (ed) => (ed?.current_price_cents > 0 ? euros(ed.current_price_cents) : ed?.price_cents == null ? '' : `${euros(ed.price_cents)}${isOldPrice(ed) ? ` (${yearOf(ed)})` : ''}`);
+/** « 25, 31, 34–36 » : des numéros en plages (aussi pour la carte d'une série). */
+function numRanges(nums) {
+  const runs = [];
+  for (const n of [...nums].sort((a, b) => a - b)) {
+    const last = runs[runs.length - 1];
+    if (last && n === last[1] + 1) last[1] = n;
+    else runs.push([n, n]);
+  }
+  return runs.map(([a, b]) => (a === b ? `${a}` : b === a + 1 ? `${a}, ${b}` : `${a}–${b}`));
+}
 
-/** La liste à montrer au libraire : une ligne par tome sûr ; les tomes douteux et inconnus signalés à part. */
-function buyText(groups) {
-  const lines = [];
+/**
+ * La liste à montrer au libraire, par éditeur : « EAN · Série T3 Titre · ≈ 16,50 € », au prix affiché à l'écran
+ * (tomeBudget) ; `only` : les tomes du panier seulement. Tomes douteux et inconnus signalés à part (liste entière).
+ */
+function buyText(groups, { only = null } = {}) {
+  // Au comptoir on cherche par série : une série reste d'un bloc, sous son éditeur principal ;
+  // un tome paru ailleurs garde son éditeur sur sa ligne. « ≈ » seulement pour un prix estimé.
+  const byPub = new Map();
+  let n = 0;
+  let total = 0;
+  let anyEst = false;
+  const extra = [];
   for (const g of groups) {
-    for (const t of [...g.holes, ...g.after]) {
-      const ed = t.edition;
-      lines.push([g.s.name, `T${t.entry.number}`, entryTitle(t.entry, g.s), onlyOldEdition(ed) ? 'réédition à demander' : ed?.isbn13, priceText(ed)].filter(Boolean).join(' – '));
+    const tomes = [...g.holes, ...g.after].filter((t) => !only || only.has(t.entry.id));
+    if (tomes.length) {
+      const pubs = tomes.map((t) => cat.publisherOf(t.edition) ?? g.publisher ?? 'Éditeur inconnu');
+      const tally = new Map();
+      for (const p of pubs) tally.set(p, (tally.get(p) ?? 0) + 1);
+      const head = g.publisher ?? [...tally].sort((a, b) => b[1] - a[1])[0][0];
+      const lines = tomes.map((t, i) => {
+        const ed = t.edition;
+        const b = tomeBudget(ed, g.s.id);
+        if (b?.est) anyEst = true;
+        const ean = onlyOldEdition(ed) ? 'réédition à demander' : ed?.isbn13 ?? 'EAN inconnu';
+        n++;
+        total += b?.cents ?? 0;
+        return [ean, [g.s.name, `T${t.entry.number}`, entryTitle(t.entry, g.s)].filter(Boolean).join(' '), pubs[i] !== head && pubs[i], b && `${b.est ? '≈ ' : ''}${euros(b.cents)}`].filter(Boolean).join(' · ');
+      });
+      (byPub.get(head) ?? byPub.set(head, []).get(head)).push(...lines);
     }
-    for (const n of g.unknown) lines.push(`${g.s.name} – T${n} – (titre à vérifier)`);
+    if (only) continue;
+    if (g.unknown.length) extra.push(`${g.s.name} : T${numRanges(g.unknown).join(', ')} (titres à identifier)`);
     if (g.verify.length) {
       const ns = g.verify.map((t) => Number(t.entry.number));
-      const span = ns.length > 1 && ns[ns.length - 1] - ns[0] === ns.length - 1 ? `T${ns[0]}–T${ns[ns.length - 1]}` : ns.map((n) => `T${n}`).join(', ');
       const ed = cat.doubt(g.s.id, g.verify[0].entry)?.ed;
-      lines.push(`${g.s.name} : ${span} à vérifier (intégrale${ed ? ` « ${ed.title} »` : ''})`);
+      extra.push(`${g.s.name} : T${numRanges(ns).join(', ')} à vérifier (intégrale${ed ? ` « ${ed.title} »` : ''})`);
     }
   }
-  return lines.join('\n');
+  const out = [];
+  for (const [pub, lines] of [...byPub].sort((a, b) => a[0].localeCompare(b[0]))) out.push(pub, ...lines, '');
+  if (extra.length) out.push('À demander ou vérifier', ...extra, '');
+  out.push(`${n} album${n > 1 ? 's' : ''} · ${anyEst ? '≈ ' : ''}${euros(total)}`);
+  return out.join('\n');
 }
+
+const BUY_VIEWS = { prochains: 'Prochains', trous: 'Trous', tout: 'Tout' };
+
+/** Vue « Prochains » (le premier tome à acheter de chaque série) ou « Trous » (les albums manquants seulement). */
+function buyView(g, view) {
+  let v = g;
+  if (view === 'prochains') {
+    v = { ...g, holes: g.holes.slice(0, 1), after: g.holes.length ? [] : g.after.slice(0, 1), soon: [], verify: [], unknown: [] };
+  } else if (view === 'trous') {
+    v = { ...g, after: [], soon: [], unknown: [], verify: [] };
+  }
+  if (v === g) return g;
+  const budgets = [...v.holes, ...v.after].map((t) => tomeBudget(t.edition, g.s.id));
+  v.budget = { cents: budgets.reduce((a, b) => a + (b?.cents ?? 0), 0), n: budgets.length, est: budgets.filter((b) => b?.est).length, none: budgets.filter((b) => !b).length };
+  return v.holes.length || v.after.length ? v : null;
+}
+
+/** Filtre de la recherche sur « À acheter » : série, univers, éditeur, titres des tomes. */
+function buyMatches(g, q) {
+  const terms = normalize(q).split(' ').filter(Boolean);
+  if (!terms.length) return true;
+  const hay = normalize([g.s.name, g.s.universe, g.publisher, ...[...g.holes, ...g.after, ...g.soon].flatMap((t) => [entryTitle(t.entry, g.s), cat.publisherOf(t.edition)])].filter(Boolean).join(' '));
+  return terms.every((t) => hay.includes(t));
+}
+
+const BASKET_ICON = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h14l-1.2 11.1a1 1 0 0 1-1 .9H7.2a1 1 0 0 1-1-.9zM9 8V6a3 3 0 0 1 6 0v2"/></svg>';
 
 function renderBuy() {
   const el = $('#view-buy');
-  const { groups, ignored } = buyGroups();
+  const { groups: allGroups, ignored } = buyGroups();
+  const view = BUY_VIEWS[prefs.buyView] ? prefs.buyView : 'tout';
+  const q = ui.search.trim();
+  const groups = allGroups.filter((g) => buyMatches(g, q)).map((g) => buyView(g, view)).filter(Boolean);
   const toBuy = groups.flatMap((g) => [...g.holes, ...g.after]);
   const nVerify = groups.reduce((a, g) => a + g.verify.length, 0);
   const nUnknown = groups.reduce((a, g) => a + g.unknown.length, 0);
-  // Le total compte tous les prix éditeur connus (l'édition de référence écarte déjà les éditions spéciales),
-  // en disant qu'ils sont parfois anciens ; annoncé seulement s'il couvre la plupart des tomes.
   const total = groups.reduce((a, g) => a + g.budget.cents, 0);
   const unpriced = groups.reduce((a, g) => a + g.budget.none, 0);
   const nEst = groups.reduce((a, g) => a + g.budget.est, 0);
-  const priced = { length: toBuy.length - unpriced };
   const label = (s) => (cat.universeOf(s) !== s.name ? `${h(cat.universeOf(s))} · ${h(s.name)}` : h(s.name));
   const line = (t, g, soon = false) => {
     const tt = entryTitle(t.entry, g.s);
@@ -2772,9 +3138,9 @@ function renderBuy() {
     const b = soon ? null : tomeBudget(ed, g.s.id);
     const estTxt = b?.est ? `<span class="est-price" title="Estimation d’après le prix actuel des autres tomes de la série${ed?.price_cents ? ` (prix connu : ${euros(ed.price_cents)} en ${yearOf(ed) || '?'})` : ''}">≈ ${euros(b.cents)} (estimé)</span>` : '';
     const sub = soon ? `Annoncé${t.entry.published ? ` · dépôt légal ${h(t.entry.published)}` : ''}` : old ? `<span class="wrap">${h(oldEditionNote(ed))}</span>${estTxt ? ` · ${estTxt}` : ''}` : b?.est ? [!g.publisher && ed && cat.publisherOf(ed) && h(cat.publisherOf(ed)), estTxt].filter(Boolean).join(' · ') : priceLine(ed, { ean: false, publisher: !g.publisher });
-    const inBasket = basket.has(t.entry.id);
-    return `<li class="${soon ? 'soon' : ''}${inBasket ? ' in-basket' : ''}">${soon ? '' : `<label class="basket-chk" title="Dans le panier"><input type="checkbox" data-basket="${h(t.entry.id)}" ${inBasket ? 'checked' : ''} aria-label="Dans le panier : tome ${h(t.entry.number)}"></label>`}
-      <div class="buy-main"><button class="buy-item" ${ed ? `data-edition="${h(ed.id)}"` : `data-series="${h(t.entry.series_id)}" data-entry="${h(t.entry.id)}"`}>${cover(ed, 'small')}<span><b>T.${h(t.entry.number)}${tt ? ` · ${h(tt)}` : ''}</b>${sub ? `<span class="sub">${sub}</span>` : ''}${!soon && !old && ed?.isbn13 ? `<span class="ean" data-ean="${h(ed.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(ed.isbn13)}</span>` : ''}</span></button></div></li>`;
+    const inB = basket.has(t.entry.id);
+    return `<li class="${soon ? 'soon' : ''}${inB ? ' in-basket' : ''}">${soon ? '' : `<label class="basket-chk" title="${inB ? 'Retirer du panier' : 'Mettre au panier'}">${BASKET_ICON}<input type="checkbox" data-basket="${h(t.entry.id)}" ${inB ? 'checked' : ''} aria-label="Au panier : ${h(g.s.name)} tome ${h(t.entry.number)}"></label>`}
+      <div class="buy-main"><button class="buy-item" ${ed ? `data-edition="${h(ed.id)}"` : `data-series="${h(t.entry.series_id)}" data-entry="${h(t.entry.id)}"`}>${cover(ed, 'small')}<span><b>T.${h(t.entry.number)}${tt ? ` · ${h(tt)}` : ''}</b>${inB ? '<span class="basket-tag">Dans le panier</span>' : ''}${sub ? `<span class="sub">${sub}</span>` : ''}${!soon && !old && ed?.isbn13 ? `<span class="ean" data-ean="${h(ed.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(ed.isbn13)}</span>` : ''}</span></button></div></li>`;
   };
   const fold = (rows, max) => (rows.length > max
     ? `${rows.slice(0, max).join('')}<li class="more-li"><button class="link" data-unfold>et ${rows.length - max} autre${rows.length - max > 1 ? 's' : ''}</button></li>${rows.slice(max).map((x) => x.replace('<li class="', '<li hidden class="extra ')).join('')}`
@@ -2787,23 +3153,34 @@ function renderBuy() {
     const doubtEd = dv?.ed;
     const may = dv?.probable ? 'sans doute' : 'peut-être';
     return `<section class="buy-group${g.st.holdBuy ? ' hold' : ''}"><h3><button class="link" data-series="${h(g.s.id)}">${label(g.s)} ›</button><span class="sub">${h(g.st.label)}${g.publisher ? ` · ${h(g.publisher)}` : ''}</span>${g.budget.n ? `<span class="buy-budget">Budget ${g.budget.est || g.budget.none ? '≈ ' : ''}<b>${euros(g.budget.cents)}</b> pour ${g.budget.n} album${g.budget.n > 1 ? 's' : ''}${g.budget.none ? ` <span class="sub">(${g.budget.none} sans prix)</span>` : ''}</span>` : ''}</h3>
-      ${g.holes.length ? `<h4>Albums manquants (${g.holes.length})</h4><ul class="list">${fold(g.holes.map((t) => line(t, g)), 6)}</ul>` : ''}
+      ${g.holes.length ? `<h4>${view === 'prochains' ? 'Premier album manquant' : `Albums manquants (${g.holes.length})`}</h4><ul class="list">${fold(g.holes.map((t) => line(t, g)), 6)}</ul>` : ''}
       ${first ? `<h4>Pour continuer : T.${h(first.entry.number)}${nextTitle ? ` ${h(nextTitle)}` : ''}${rest.length ? `, puis T.${h(rest[0].entry.number)}${rest.length > 1 ? ` à T.${h(rest[rest.length - 1].entry.number)}` : ''} (${rest.length})` : ''}</h4><ul class="list">${line(first, g)}${rest.length ? `<li class="more-li"><button class="link" data-unfold>${rest.length > 1 ? `voir les ${rest.length} suivants` : 'voir le suivant'}</button></li>${rest.map((t) => line(t, g).replace('<li class="', '<li hidden class="extra ')).join('')}` : ''}</ul>` : ''}
-      ${g.unknown.length ? `<h4>Hors catalogue (${g.unknown.length})</h4><ul class="list unknown-list">${g.unknown.map((n) => `<li class="soon"><span class="unk-n">T.${n}</span><span class="sub">titre inconnu du catalogue · à demander au libraire</span></li>`).join('')}</ul>` : ''}
+      ${g.unknown.length ? `<h4>Titres à identifier (${g.unknown.length})</h4><p class="sub unknown-line">T.${h(numRanges(g.unknown).join(', '))} : titres non référencés ici · à demander au libraire</p>` : ''}
       ${g.verify.length ? `<h4 class="tone-doute">À vérifier : ${may} dans ${dv?.probable ? 'l’intégrale' : 'un livre sans numéro'} (${g.verify.length})</h4><p class="sub verify-line">${doubtEd ? `« ${h(doubtEd.title)} » contient ${may} ${g.verify.length > 1 ? `les T.${g.verify.length > 8 ? `${h(g.verify[0].entry.number)} à ${h(g.verify[g.verify.length - 1].entry.number)}` : g.verify.map((t) => h(t.entry.number)).join(', ')}` : `le T.${h(g.verify[0].entry.number)}`} : hors du total. ` : 'Hors du total. '}<button class="btn small" data-place="${h(g.s.id)}">Préciser ses tomes</button></p>` : ''}
       ${g.soon.length ? `<h4>À paraître</h4><ul class="list">${g.soon.slice(0, 2).map((t) => line(t, g, true)).join('')}</ul>` : ''}</section>`;
   };
+  // Le panier : tomes encore manquants, avec leur prix (le même qu'à l'écran).
+  const basketTiles = allGroups.flatMap((g) => [...g.holes, ...g.after].map((t) => ({ t, g }))).filter(({ t }) => basket.has(t.entry.id));
   const inBasket = [...basket].filter((id) => cat.entries.get(id) && !cat.copiesOfEntry(id).length);
+  const basketCents = basketTiles.reduce((a, { t, g }) => a + (tomeBudget(t.edition, g.s.id)?.cents ?? 0), 0);
   const n = toBuy.length;
-  const sumLine = n
-    ? `<p class="buy-sum"><b>${n}</b> album${n > 1 ? 's' : ''} à acheter${priced.length * 2 >= n ? ` · ≈ <b>${euros(total)}</b> <span class="sub">(prix neufs actuels${nEst ? ` ; ${nEst} estimé${nEst > 1 ? 's' : ''} d’après la série` : ''}${unpriced ? ` ; ${unpriced} sans prix` : ''})</span>` : ' · <span class="sub">prix à vérifier en librairie</span>'}${nUnknown ? ` · ${nUnknown} hors catalogue` : ''}${nVerify ? ` · <span class="tone-doute">${nVerify} à vérifier</span>` : ''}</p>`
+  const sumLine = n || nUnknown
+    ? `<p class="buy-sum"><b>${n}</b> album${n > 1 ? 's' : ''} à acheter${q ? ` pour « ${h(q)} »` : ''}${nUnknown ? ` · ${nUnknown} à identifier` : ''}${nVerify ? ` · <span class="tone-doute">${nVerify} à vérifier</span>` : ''}</p>`
     : '';
+  const totalLine = n && (n - unpriced) * 2 >= n
+    ? `<details class="buy-total"><summary>${n} album${n > 1 ? 's' : ''} · environ ${euros(Math.round(total / 1000) * 1000)}</summary><p class="sub">${euros(total)} aux prix neufs actuels${nEst ? ` ; ${nEst} prix estimé${nEst > 1 ? 's' : ''} d’après les autres tomes de la série` : ''}${unpriced ? ` ; ${unpriced} sans prix` : ''}. Hors titres à identifier et tomes à vérifier.</p></details>`
+    : n ? '<p class="sub buy-total">Prix à vérifier en librairie.</p>' : '';
+  const seg = Object.entries(BUY_VIEWS).map(([k, l]) => `<button data-buyview="${k}" class="${view === k ? 'on' : ''}" aria-pressed="${view === k}">${l}</button>`).join('');
+  const copyBtns = inBasket.length
+    ? `<button class="btn primary" data-a="copy-basket">Copier le panier (${inBasket.length})</button><button class="link" data-a="copy">Copier toute la liste</button>`
+    : `<button class="btn" data-a="copy">Copier la liste</button>${navigator.share ? '<button class="btn" data-a="share">Partager</button>' : ''}`;
   el.innerHTML = `<div class="buy">
-    ${sumLine}
-    ${n || nUnknown ? `<div class="actions"><button class="btn" data-a="copy">Copier la liste</button>${navigator.share ? '<button class="btn" data-a="share">Partager</button>' : ''}</div>` : ''}
-    ${groups.length ? `<div class="buy-cols">${groups.map(group).join('')}</div>` : '<p class="empty">Rien à acheter : toutes les séries suivies sont à jour.</p>'}
+    <div class="buy-head">${sumLine}<div class="seg buy-seg" role="group" aria-label="Affichage">${seg}</div></div>
+    ${allGroups.length ? `<div class="actions buy-actions">${copyBtns}</div>` : ''}
+    ${groups.length ? `<div class="buy-cols">${groups.map(group).join('')}</div>` : allGroups.length ? `<p class="empty">Rien à acheter${q ? ` pour « ${h(q)} »` : ''} dans cette vue.${q ? ' <button class="link" data-a="unfilter">Voir toute la liste</button>' : ''}</p>` : '<p class="empty">Rien à acheter : toutes les séries suivies sont à jour.</p>'}
+    ${totalLine}
     ${ignored ? `<p class="sub" style="margin-top:1.5rem">${ignored} série${ignored > 1 ? 's' : ''} que vous ne complétez pas ${ignored > 1 ? 'sont ignorées' : 'est ignorée'} (réglage dans la page de la série).</p>` : ''}
-    ${inBasket.length ? `<div class="basket-bar"><span><b>${inBasket.length}</b> dans le panier</span><button class="btn primary" data-a="bought">J’ai acheté ${inBasket.length > 1 ? `ces ${inBasket.length} tomes` : 'ce tome'}</button></div>` : ''}
+    ${inBasket.length ? `<div class="basket-bar"><span><span><b>${inBasket.length}</b> album${inBasket.length > 1 ? 's' : ''}${basketCents ? ` · ≈ ${euros(basketCents)}` : ''}</span><span class="sub basket-note">Panier de cet appareil</span></span><button class="btn primary" data-a="bought">J’ai acheté ${inBasket.length > 1 ? `ces ${inBasket.length} tomes` : 'ce tome'}</button></div>` : ''}
   </div>`;
   el.classList.toggle('with-bar', inBasket.length > 0);
   el.onchange = (e) => {
@@ -2812,6 +3189,7 @@ function renderBuy() {
     if (e.target.checked) basket.add(id);
     else basket.delete(id);
     saveBasket();
+    updateBasketBadge();
     const y = el.scrollTop;
     const open = $$('ul', el).map((u) => !$('li.extra[hidden]', u));
     renderBuy();
@@ -2828,6 +3206,12 @@ function renderBuy() {
       for (const li of $$('li.extra', un.closest('ul'))) li.hidden = false;
       return un.closest('li').remove();
     }
+    const vw = e.target.closest('[data-buyview]')?.dataset.buyview;
+    if (vw) {
+      prefs.buyView = vw;
+      savePrefs();
+      return renderBuy();
+    }
     const ean = e.target.closest('[data-ean]')?.dataset.ean;
     if (ean) return copyEan(ean);
     const pl = e.target.closest('[data-place]')?.dataset.place;
@@ -2836,13 +3220,15 @@ function renderBuy() {
       return u && openPlaceSheet(u.ed, pl);
     }
     const a = e.target.closest('[data-a]')?.dataset.a;
-    if (a === 'copy' || a === 'share') {
-      const text = buyText(groups);
+    if (a === 'unfilter') return clearSearch(false);
+    if (a === 'copy' || a === 'share' || a === 'copy-basket') {
+      // Toujours toute la liste (sans le filtre de recherche ni la vue), ou le panier seul.
+      const text = buyText(allGroups, a === 'copy-basket' ? { only: new Set(inBasket) } : {});
       try {
         if (a === 'share') await navigator.share({ title: 'Tranche · à acheter', text });
         else {
           await navigator.clipboard.writeText(text);
-          toast('Liste copiée');
+          toast(a === 'copy-basket' ? 'Panier copié' : 'Liste copiée');
         }
       } catch {
         /* partage annulé */
@@ -2861,6 +3247,7 @@ function renderBuy() {
     if (g) openSeries(g.dataset.series, g.dataset.entry);
   };
 }
+
 
 // --- Collection (résumé, à faire, valeurs, export, synchro) ---
 
@@ -2881,8 +3268,11 @@ function renderCollection() {
   const value = cat.copies.reduce((a, c) => a + (cat.editions.get(c.edition_id)?.price_cents ?? 0), 0);
   const spent = cat.copies.reduce((a, c) => a + (c.purchase_price_cents ?? 0), 0);
   const estimated = cat.copies.reduce((a, c) => a + (c.estimated_value_cents ?? 0), 0);
-  const todo = todoCounts(null);
-  const unplaced = unplacedBooks();
+  // Les tâches de la personne connectée ; celles des autres membres du foyer tiennent en une ligne grise.
+  const todo = todoCounts();
+  const unplaced = unplacedBooks().filter(({ ed }) => !me || cat.copiesOf(ed.id).some((c) => c.owner === me));
+  const others = users.map((u) => u.name).filter((o) => o !== me).map((o) => ({ o, t: todoCounts(o) })).filter(({ t }) => t.unverified || t.unplaced);
+  const drafts = new Set(cat.copies.filter((c) => !me || c.owner === me).map((c) => c.edition_id).filter((id) => PROVISIONAL.test(cat.editions.get(id)?.title ?? ''))).size;
   const noCover = new Set(cat.copies.map((c) => c.edition_id).filter((id) => !cat.coverOf(cat.editions.get(id)))).size;
   const ago = st.lastSync ? Math.round((Date.now() - st.lastSync) / 60000) : null;
   el.innerHTML = `<div class="panels">
@@ -2893,12 +3283,11 @@ function renderCollection() {
     </section>
     <section class="panel">
       <h3>À faire</h3>
-      ${todo.unverified ? `<div class="todo-row"><span><b>${todo.unverified}</b> livre${todo.unverified > 1 ? 's' : ''} à confirmer <span class="sub">(édition exacte : scanner le code-barre)</span></span><button class="btn small primary" id="go-assoc">Continuer</button></div>` : ''}
+      ${todo.unverified ? `<div class="todo-row"><span><b>${todo.unverified}</b> livre${todo.unverified > 1 ? 's' : ''} à confirmer <span class="sub">(édition exacte : scanner le code-barre)</span></span><button class="btn small primary" id="go-assoc">Confirmer par étagère</button></div>` : ''}
       ${unplaced.length ? `<div class="todo-row"><span><b>${unplaced.length}</b> livre${unplaced.length > 1 ? 's' : ''} sans numéro de tome <span class="sub">(intégrales : tomes à préciser)</span></span><button class="btn small" id="go-unplaced">Préciser</button></div>` : ''}
-      ${todo.unverified ? `<p><button class="link" id="go-unverified">Voir les livres à confirmer</button></p>` : ''}
-      ${noCover ? `<p class="sub">${noCover} livre${noCover > 1 ? 's' : ''} sans couverture pour l’instant : le serveur les cherche en continu.</p>` : ''}
-      ${'caches' in window ? `<p><button class="link" id="keep-covers">Garder les couvertures hors ligne</button> <span class="sub" id="keep-covers-state"></span></p>` : ''}
-      ${!todo.unverified && !unplaced.length ? '<p class="sub">Rien à faire.</p>' : ''}
+      ${drafts ? `<div class="todo-row"><span><b>${drafts}</b> fiche${drafts > 1 ? 's' : ''} à compléter <span class="sub">(titre provisoire)</span></span><button class="btn small" id="go-drafts">Compléter</button></div>` : ''}
+      ${!todo.unverified && !unplaced.length && !drafts ? '<p class="sub">Rien à faire.</p>' : ''}
+      ${others.length ? `<p class="sub">${others.map(({ o, t }) => `${h(ownerName(o))} : ${[t.unverified && `${t.unverified} à confirmer`, t.unplaced && `${t.unplaced} sans numéro`].filter(Boolean).join(', ')}`).join(' · ')}</p>` : ''}
     </section>
     <section class="panel">
       <h3>Valeurs</h3>
@@ -2907,26 +3296,26 @@ function renderCollection() {
       ${estimated ? `<p>Valeur estimée <b>${euros(estimated)}</b></p>` : ''}
     </section>
     <section class="panel">
-      <h3>Export</h3>
-      <p class="sub">${filtered() ? 'La vue filtrée de la bibliothèque' : 'Toute la bibliothèque'} (${libraryItems().length} livres), fabriquée sur cet appareil.</p>
-      <div class="actions"><button class="btn" data-export="csv">Tableur (CSV)</button><button class="btn" data-export="json" title="Toute la copie locale, pour une sauvegarde">Sauvegarde (JSON)</button></div>
-    </section>
-    <section class="panel">
-      <h3>Synchronisation</h3>
+      <h3>Cet appareil</h3>
+      ${'caches' in window ? `<p><button class="link" id="keep-covers">Garder les couvertures hors ligne</button> <span class="sub" id="keep-covers-state">${coversKept != null ? `${coversKept} couvertures gardées` : ''}</span></p>` : ''}
+      ${noCover ? `<p class="sub">${noCover} livre${noCover > 1 ? 's' : ''} sans couverture pour l’instant : le serveur les cherche en continu.</p>` : ''}
+      <h4 class="cap">Synchronisation</h4>
       <p>${me ? `Connecté : <b>${h(ownerName(me))}</b>` : 'Pas encore connecté'}</p>
       <p class="sub">${st.online ? 'Serveur joignable' : 'Serveur injoignable (hors ligne ou VPN coupé) : tout reste utilisable'}${ago != null ? ` · dernière synchro ${ago < 1 ? 'à l’instant' : `il y a ${ago} min`}` : ''}</p>
       ${st.pending ? `<p class="sub">${st.pending} modification${st.pending > 1 ? 's' : ''} en attente d’envoi</p>` : ''}
       ${st.error ? `<p class="warn">${h(st.error)}</p>` : ''}
       ${st.needLogin ? `<p class="warn">Session expirée : les changements attendent sur cet appareil.</p>` : ''}
       <div class="actions">${st.needLogin ? `<button class="btn primary" id="do-login">Se reconnecter</button>` : ''}<button class="btn" id="do-sync">Synchroniser</button></div>
+      <h4 class="cap">Export</h4>
+      <p class="sub">${filtered() ? 'La vue filtrée de la bibliothèque' : 'Toute la bibliothèque'} (${libraryItems().length} livres), fabriquée sur cet appareil.</p>
+      <div class="actions"><button class="btn" data-export="csv">Tableur (CSV)</button><button class="btn" data-export="json" title="Toute la copie locale, pour une sauvegarde">Sauvegarde (JSON)</button></div>
     </section>
     </div>`;
   $('#go-assoc')?.addEventListener('click', openConfirmSheet);
   $('#keep-covers')?.addEventListener('click', keepCoversOffline);
-  $('#go-unverified')?.addEventListener('click', () => {
-    ui.status = 'non_verifie';
-    ui.search = '';
-    goto(listHash('home'));
+  $('#go-drafts')?.addEventListener('click', () => {
+    const id = [...new Set(cat.copies.filter((c) => !me || c.owner === me).map((c) => c.edition_id))].find((x) => PROVISIONAL.test(cat.editions.get(x)?.title ?? ''));
+    if (id) openEditBook(id);
   });
   $('#go-unplaced')?.addEventListener('click', () => openUnplacedSheet(unplaced));
   $('#do-sync').onclick = async () => {
@@ -3027,7 +3416,9 @@ async function keepCoversOffline(silent = false) {
   const out = silent === true ? { textContent: '' } : $('#keep-covers-state');
   if (navigator.connection?.saveData) return (out.textContent = 'Économie de données activée : rien téléchargé.');
   if (!('caches' in window)) return;
-  const urls = [...new Set(cat.copies.map((c) => cat.coverOf(cat.editions.get(c.edition_id))?.cover_path).filter(Boolean))].map((p) => `/vignettes/${encodeURIComponent(p)}`);
+  // Livres possédés, et tomes manquants des séries suivies (À acheter s'affiche aussi en boutique sans réseau).
+  const eds = [...cat.copies.map((c) => cat.editions.get(c.edition_id)), ...buyGroups().groups.flatMap((g) => [...g.holes, ...g.after].map((t) => t.edition))];
+  const urls = [...new Set(eds.map((ed) => cat.coverOf(ed)?.cover_path).filter(Boolean))].map((p) => `/vignettes/${encodeURIComponent(p)}`);
   const cache = await caches.open('covers');
   let done = 0;
   for (let i = 0; i < urls.length; i += 4) {
@@ -3037,8 +3428,10 @@ async function keepCoversOffline(silent = false) {
     }));
     out.textContent = `${done}/${urls.length}`;
   }
+  coversKept = urls.length;
   out.textContent = `${urls.length} couvertures gardées sur cet appareil`;
 }
+let coversKept = null;
 
 /** « Confirmer par série » : la file de confirmation, série par série, la dernière reprise en tête. */
 function openConfirmSheet() {
@@ -3187,7 +3580,17 @@ async function boot() {
   // Recherche unique.
   const q = $('#q');
   q.oninput = onSearchInput;
-  q.onfocus = () => setTimeout(syncClear, 0);
+  // Ordinateur : la ligne « Douchette acceptée » sous le champ ne disparaît qu'après le relâchement du clic,
+  // sinon la navigation remonte sous le pointeur entre mousedown et mouseup et le clic est perdu.
+  let pointerDown = false;
+  document.addEventListener('pointerdown', () => { pointerDown = true; }, true);
+  document.addEventListener('pointerup', () => { pointerDown = false; }, true);
+  const hideCamLine = () => { if (document.activeElement !== q) $('#search-box').classList.remove('q-on'); };
+  q.onfocus = () => { $('#search-box').classList.add('q-on'); setTimeout(syncClear, 0); };
+  q.addEventListener('blur', () => {
+    if (!pointerDown) return hideCamLine();
+    document.addEventListener('pointerup', () => setTimeout(hideCamLine, 0), { once: true });
+  });
   q.onblur = () => setTimeout(() => {
     syncClear();
     if (!q.value && document.activeElement !== q) $('#apptop').classList.remove('finding');
@@ -3232,7 +3635,7 @@ async function boot() {
     const un = e.target.closest('[data-universe]');
     if (un) return openUniverse(un.dataset.universe);
   };
-  // Téléphone : « ⋯ » en haut à droite ouvre le menu Gérer de la page (le bouton de la page est masqué).
+  // « ⋯ Gérer » dans la barre du haut (tous formats) ouvre le menu Gérer de la page (le menu de la page est masqué).
   $('#top-more').onclick = () => {
     const sum = $('.view:not([hidden]) details.manage > summary');
     if (!sum) return;
@@ -3267,10 +3670,15 @@ async function boot() {
   };
   $('#sheet-backdrop').onclick = dismiss;
   $('#sheet').addEventListener('click', (e) => e.target.closest('.sheet-close') && dismiss());
-  // Une image de couverture qui ne charge pas (hors ligne, fichier absent) : la vignette dessinée à la place.
+  // Une image de couverture qui ne charge pas : d'abord la miniature (gardée hors ligne), puis la vignette dessinée.
   document.addEventListener('error', (e) => {
     const img = e.target;
     if (!(img instanceof HTMLImageElement) || !img.classList.contains('cover') || img.dataset.broken) return;
+    if (img.src.includes('/covers/') && !img.dataset.tried) {
+      img.dataset.tried = '1';
+      img.src = img.src.replace('/covers/', '/vignettes/');
+      return;
+    }
     img.dataset.broken = '1';
     const ed = cat.editions.get(img.dataset.ed);
     img.outerHTML = edPlaceholder(ed, img.dataset.cls ?? '', img.dataset.label || null);
@@ -3321,7 +3729,7 @@ async function boot() {
     }
     if (route.kind === 'book' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       const id = $('#lib-page').dataset[e.key === 'ArrowLeft' ? 'prev' : 'next'];
-      if (id) openBook(id);
+      if (id) goto(`#livre/${encodeURIComponent(id)}`, { replace: true });
     }
   });
   // Clic hors du menu « Gérer » : il se ferme.
@@ -3330,7 +3738,7 @@ async function boot() {
   });
 
   // Captures d'écran en local seulement : afficher un verdict sans caméra (aucune opération envoyée).
-  if (location.hostname === '127.0.0.1') window.__tranche = { showVerdict: (isbn) => showVerdict(cat.verdict(isbn)) };
+  if (location.hostname === '127.0.0.1') window.__tranche = { showVerdict: (isbn) => showVerdict(cat.verdict(isbn)), onCode: (c) => onCode(c) };
   setMode('verifier');
   visited.push(location.hash);
   onRoute({ replaced: true });

@@ -1079,13 +1079,23 @@ details.manage > summary::-webkit-details-marker { display: none; }
   #apptop.detail.finding .top-find { display: none; }
   .top-more { margin-left: 0; color: var(--fg); }
   #apptop.detail .top-find:not(.top-more) + .top-more { margin-left: -.4rem; }
-  /* Le menu Gérer passe en haut à droite ; une rangée d'actions qui ne contenait que lui disparaît. */
-  .page details.manage { display: none; }
-  .hero .actions:not(:has(> :not(details.manage))) { display: none; }
   #apptop.detail .results-chip { flex: 1 1 auto; }
 }
 @media (min-width: 700px) {
-  #back, .top-find { display: none !important; }
+  #back, #top-find { display: none !important; }
+  /* « ⋯ Gérer » au bout du fil d'Ariane */
+  #apptop.detail .top-more { margin-left: auto; color: var(--fg); }
+}
+/* Le menu Gérer est dans la barre du haut sur tous les formats ; une rangée d'actions qui ne contenait que lui disparaît. */
+.page details.manage { display: none; }
+.hero .actions:not(:has(> :not(details.manage))) { display: none; }
+.top-more .lbl { display: none; }
+@media (min-width: 1024px) {
+  .top-more:not([hidden]) { width: auto; border-radius: 22px; padding: 0 .9rem 0 .6rem; gap: .35rem; display: inline-flex; align-items: center; font-weight: 600; font-size: .9rem; border: 1px solid var(--line); height: 38px; }
+  .top-more:hover { background: var(--hover); }
+  .top-more .lbl { display: inline; }
+  /* La recherche est dans la barre latérale : la case vide de la barre du haut ne doit pas pousser « Gérer » au milieu. */
+  #top-search:not(:has(*)) { display: none; }
 }
 .page { padding-top: var(--s4); }
 .cam-line { display: none; flex-basis: 100%; margin: .45rem .3rem 0; font-size: .75rem; color: var(--muted); }
@@ -1093,7 +1103,9 @@ details.manage > summary::-webkit-details-marker { display: none; }
 .tabbar .cam-line .link:hover { background: none; text-decoration: underline; }
 .side-search .search-row { flex-wrap: wrap; }
 @media (min-width: 1024px) and (hover: hover) and (pointer: fine) {
-  .side-search .search-row:focus-within .cam-line { display: block; }
+  .side-search .search-row.q-on .cam-line { display: block; }
+  /* À acheter : le champ filtre la liste, un code-barre n'y a pas de sens. */
+  body[data-view=buy] .side-search .search-row.q-on .cam-line { display: none; }
 }
 
 /* Étagères : l'état d'une série sur sa ligne (téléphone), titres sur deux lignes (tablette, ordinateur) */
@@ -1185,3 +1197,95 @@ details.manage > summary::-webkit-details-marker { display: none; }
 .manage-menu button.danger { color: var(--danger); }
 .buy-group h3 .buy-budget { display: block; font-size: .92rem; font-weight: 500; color: var(--fg); margin-top: .2rem; }
 .est-price { color: var(--muted); }
+
+/* ===== Passe front n° 2 ===== */
+/* Scanner : « OK » toujours au pouce sur téléphone ; l'aide de la Rafale au-dessus de la pilule « Chercher » */
+.mini-more { color: #fff; text-decoration: underline; align-self: flex-start; padding: .2rem 0; font-size: .9rem; }
+@media (max-width: 699px) {
+  .verdict .v-actions { position: sticky; bottom: calc(-1 * (var(--safe-b) + 1.2rem)); padding: .6rem 0 calc(var(--safe-b) + .6rem); background: inherit; margin-bottom: calc(-1 * (var(--safe-b) + 1.2rem)); }
+  .verdict.ok .v-actions { background: #1c7a45; }
+  .verdict.ok-other .v-actions { background: #1f6f64; }
+  .verdict.missing .v-actions { background: #b8621f; }
+  .verdict.unknown .v-actions { background: #4a4e56; }
+}
+#view-scan:has(#inventory-bar:not([hidden])) .pill-btn { bottom: calc(var(--tab-h) + var(--safe-b) + 10rem); }
+#view-scan:has(#inventory-bar:not([hidden])) .scan-hint { top: auto; bottom: calc(var(--tab-h) + var(--safe-b) + 13.1rem); padding: 0 1rem; }
+@media (min-width: 700px) and (max-width: 1023px) and (min-height: 501px) {
+  #view-scan:has(#inventory-bar:not([hidden])) .pill-btn { bottom: calc(var(--safe-b) + 8.4rem); }
+  #view-scan:has(#inventory-bar:not([hidden])) .scan-hint { bottom: calc(var(--safe-b) + 11.6rem); }
+}
+
+/* Fiche livre : moins de bruit */
+.techline { display: none; margin: .5rem 0 0; color: var(--muted); font-size: .85rem; }
+@media (max-width: 699px) {
+  .book-page .chip.tech { display: none; }
+  .book-page .techline { display: block; grid-column: 1 / -1; }
+}
+button.chip-ean { cursor: pointer; font: inherit; font-size: .8rem; font-variant-numeric: tabular-nums; }
+button.chip-ean:hover { border-color: var(--faint); color: var(--fg); }
+.hero .desc.clamp { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.desc-more { margin: -.6rem 0 1rem; font-size: .9rem; }
+@media (max-width: 699px) { .desc-more { grid-column: 1 / -1; justify-self: start; } }
+/* Tomes voisins au bout de la ligne d'état, pas sur une ligne à eux. */
+.state-row { display: flex; align-items: center; gap: .4rem 1.4rem; flex-wrap: wrap; }
+.state-row .state-line { margin-bottom: 0; }
+.neighbours { display: flex; align-items: center; gap: .6rem; margin: .8rem 0 0; font-size: .9rem; color: var(--faint); flex: none; }
+.neighbours .link { font-weight: 600; min-height: 36px; padding: 0 .2rem; }
+.shop-line { margin: 0 0 .3rem; font-size: .875rem; }
+.shop-line .link { color: var(--accent); }
+.tabbar [data-tab=buy] .i { position: relative; }
+.tabbar .badge { position: absolute; top: -4px; right: -9px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: var(--accent-fg); font-size: .7rem; font-weight: 800; line-height: 18px; text-align: center; }
+
+/* À acheter : filtre, vues, panier chiffré ; lecture de gauche à droite (plus de colonnes de journal) */
+.buy-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem 1rem; margin-top: 1rem; }
+.buy-head .buy-sum { margin: 0; }
+.buy-seg { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; }
+.buy-seg button { min-height: 36px; }
+@media (pointer: coarse) { .buy-seg button { min-height: 40px; } }
+.buy-actions { align-items: center; }
+.buy-cols { display: grid; grid-auto-flow: row; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 1rem; columns: auto; align-items: start; }
+.buy-cols .buy-group { margin-bottom: 0; }
+@media (max-width: 1023px) { .buy-cols { grid-template-columns: minmax(0, 760px); } }
+.unknown-line { margin: .1rem 0 .5rem; }
+.buy-total { margin: 1.4rem 0 0; color: var(--muted); font-size: .9rem; }
+.buy-total summary { cursor: pointer; min-height: 36px; display: list-item; }
+.basket-chk { position: relative; color: var(--faint); }
+.basket-chk .ic { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.basket-chk input { position: absolute; inset: 0; width: 100% !important; height: 100% !important; margin: 0; opacity: 0; cursor: pointer; }
+.basket-chk:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 8px; }
+li.in-basket .basket-chk { color: var(--accent); }
+li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, transparent); }
+.buy-group .list li.in-basket { background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: 8px; }
+.buy-group .list li.in-basket .buy-item b { text-decoration: none; color: var(--fg); }
+.basket-tag { display: inline-block; align-self: flex-start; margin: .15rem 0; padding: 0 .45rem; border-radius: 8px; background: var(--accent); color: var(--accent-fg); font-size: .7rem; font-weight: 700; }
+.basket-bar > span { display: flex; flex-direction: column; }
+.basket-note { font-size: .75rem; }
+
+/* Page série : manquants sous la carte, grille plus dense, réglages en interrupteur */
+@media (min-width: 700px) { .series-page .grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); } }
+.series-page h2.sec + .grid { margin-top: .4rem; }
+.miss-tools { margin: .2rem 0 .6rem; }
+.switch-row { display: flex; align-items: flex-start; gap: .7rem; margin: .6rem 0; cursor: pointer; }
+.switch-row input { appearance: none; -webkit-appearance: none; flex: none; width: 42px; height: 24px; border-radius: 12px; background: var(--line); position: relative; cursor: pointer; margin: .1rem 0 0; transition: background .15s; }
+.switch-row input::after { content: ''; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--fg); transition: transform .15s; }
+.switch-row input:checked { background: var(--accent); }
+.switch-row input:checked::after { transform: translateX(18px); background: var(--accent-fg); }
+.switch-row input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch-row > span { display: flex; flex-direction: column; gap: .15rem; }
+.bnf-link { font-size: inherit; color: var(--accent); }
+.bnf-link:disabled { color: var(--faint); cursor: not-allowed; text-decoration: none; }
+/* Recherche : un numéro dans plusieurs séries */
+.vcard.ambig { cursor: default; }
+.ambig-list { margin-top: .4rem; }
+.todo-row .btn { white-space: nowrap; }
+
+/* Page série : les manquants se mettent au panier sans quitter la page */
+.miss-tools { display: flex; flex-wrap: wrap; gap: .5rem; }
+.miss-fold .list li .basket-chk { margin: -.4rem -.4rem -.4rem 0; }
+.miss-fold .list li.in-basket { background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: 8px; }
+.miss-fold .list li .basket-tag { display: table; margin: .2rem 0 .1rem; }
+
+/* Safari sur iPhone agrandit la page quand un champ fait moins de 16 px, et la laisse agrandie. */
+@media (pointer: coarse) {
+  input, select, textarea { font-size: 16px !important; }
+}

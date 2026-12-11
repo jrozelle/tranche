@@ -388,7 +388,7 @@ export class Catalog {
     const missing = missingTiles.length;
     const followed = !!s?.followed;
     const pl = (n, one, many) => `${n} ${n > 1 ? many : one}`;
-    const unk = unknownPub.length ? ` · ${pl(unknownPub.length, 'inconnu', 'inconnus')}` : '';
+    const unk = unknownPub.length ? ` · ${pl(unknownPub.length, 'à identifier', 'à identifier')}` : '';
     let label;
     let short;
     let tone = 'muted';
@@ -510,7 +510,7 @@ export class Catalog {
       for (const en of this.linksByEdition.get(ed.id) ?? []) for (const id of this.linksByEntry.get(en) ?? []) for (const a of this.authors(id)) names.add(a.name);
       docs.push({
         edition: ed, entry: entries.find((e) => !e.out_of_numbering) ?? entries[0] ?? null, numbers, isbn: isbns.join(' '),
-        words: [...words(ed.title, ed.subtitle, ...series.map((x) => x.name), ...names, ed.publisher, multi ? 'integrale' : ''), ...numbers],
+        words: [...words(ed.title, ed.subtitle, ed.collection, ...series.map((x) => x.name), ...names, ed.publisher, multi ? 'integrale' : '', entries.some((e) => this.kindOf(e, ed) === 'hs') ? 'hors serie hs' : ''), ...elided(ed.title, ed.subtitle ?? ''), ...numbers],
         seriesName: normalize(series[0]?.name ?? ed.title),
       });
     }
@@ -526,7 +526,7 @@ export class Catalog {
         docs.push({
           edition: ed, entry, missing: true, numbers,
           isbn: (this.linksByEntry.get(entry.id) ?? []).map((id) => this.editions.get(id)?.isbn13 ?? '').join(' '),
-          words: [...words(entry.title, ed.title, s?.name, ...this.authors(ed.id).map((a) => a.name)), ...numbers],
+          words: [...words(entry.title, ed.title, s?.name, ...this.authors(ed.id).map((a) => a.name), this.kindOf(entry, ed) === 'hs' ? 'hors serie hs' : ''), ...elided(entry.title ?? '', ed.title), ...numbers],
           seriesName: normalize(s?.name ?? ''),
         });
       }
@@ -540,6 +540,7 @@ export class Catalog {
    * valent au moins les 2/3 : il est alors marqué « partial » (résultats proches).
    */
   search(query, limit = 30) {
+    query = bookshopForms(query);
     const q = normalize(query);
     if (q.length < 2) return [];
     this.searchIndex ??= (this.buildIndex(), this.searchIndex);
@@ -593,6 +594,7 @@ export class Catalog {
    *  mine / missing / near : livres possédés, tomes connus non possédés, résultats proches (partiels)
    */
   answer(query, { keep = null } = {}) {
+    query = bookshopForms(query);
     const out = { kind: 'texte', verdict: null, exact: null, series: [], mine: [], missing: [], near: [], number: null, seriesHit: null };
     const compact = String(query ?? '').replace(/[\s-]/g, '');
     const isbn = /^\d{9}[\dxX]$|^\d{13}$/.test(compact) ? isbn13(compact) : null;
@@ -605,8 +607,20 @@ export class Catalog {
       const text = toks.filter((t) => !/^\d+$/.test(t)).join(' ');
       if (nums.length === 1 && text) {
         const hits = this.searchSeries(text);
+        const n = Number(nums[0]);
+        const tileOf = (x) => this.grid(x.id).find((t) => t.regular && Number(t.entry.number) === n) ?? null;
         // « descender 4 » : la série au nom exact l'emporte sur celle qui ne correspond que par son univers.
-        const s = hits.find((x) => normalize(x.name) === text) ?? hits.find((x) => normalize(x.name).startsWith(text)) ?? (hits.length === 1 ? hits[0] : null);
+        // Sinon on ne tranche que si une seule série a ce numéro (plusieurs séries au nom proche : on les liste).
+        let s = hits.find((x) => normalize(x.name) === text) ?? null;
+        if (!s) {
+          const withN = hits.filter((x) => tileOf(x));
+          if (withN.length > 1) {
+            const owned = (x) => this.grid(x.id).filter((t) => t.state === 'possede').length;
+            out.kind = 'tome-ambigu';
+            out.number = n;
+            out.choices = withN.map((x) => ({ series: x, tile: tileOf(x) })).sort((a, b) => owned(b.series) - owned(a.series) || a.series.name.localeCompare(b.series.name));
+          } else s = withN[0] ?? hits.find((x) => normalize(x.name).startsWith(text)) ?? (hits.length === 1 ? hits[0] : null);
+        }
         if (s) {
           out.kind = 'tome';
           out.number = Number(nums[0]);
@@ -674,8 +688,15 @@ export const surname = (name) => normalize(String(name ?? '').split(',')[0]).spl
 
 const STOP = new Set(['tome', 't', 'tomes', 'le', 'la', 'les', 'l', 'de', 'du', 'des', 'd', 'n', 'no', 'vol']);
 
+/** Formes de libraire et de dos de livre : « T12 », « T.12 », « n°12 », « vol. 3 », « tome12 » → « 12 ». */
+export const bookshopForms = (q) => String(q ?? '').replace(/\b(?:t|n|no|vol|tome)\.?\s*[°º]?\s*(\d+)\b/gi, ' $1');
+
+/** Mots élidés collés (« d'or » → « dor », « l'île » → « lile ») : on les tape souvent ainsi. */
+const elided = (...parts) => [...parts.join(' ').matchAll(/(?:^|[^\p{L}])(\p{L})['’](\p{L}+)/gu)].map((m) => normalize(m[1] + m[2])).filter(Boolean);
+
 /** Séries dont le nom (ou l'univers) contient tous les mots cherchés (à une faute de frappe près). */
 Catalog.prototype.searchSeries = function (query) {
+  query = bookshopForms(query);
   const terms = normalize(query).split(' ').filter((t) => t && !STOP.has(t) && !/^\d+$/.test(t));
   if (!terms.length || normalize(query).length < 2) return [];
   const match = (w, t) => w.startsWith(t) || (t.length >= 4 && (within1(w, t) || (w.length > t.length && within1(w.slice(0, t.length), t))));

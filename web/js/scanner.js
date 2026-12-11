@@ -67,8 +67,9 @@ export class Scanner {
           const input = full || native ? src : ctx.getImageData(0, 0, canvas.width, canvas.height);
           const codes = await det.detect(input, full ? undefined : { tryRotate: false, tryInvert: false });
           const code = codes.find((c) => /^\d{8,13}$/.test(c.rawValue))?.rawValue;
-          // Le même code reste devant la caméra : on ne le relit pas avant 3 secondes.
-          if (code && (code !== this.last.code || Date.now() - this.last.at > 3000)) {
+          // Le même code reste devant la caméra : relu seulement après 1,5 s d'absence (chaque lecture repousse l'échéance).
+          if (code && code === this.last.code && Date.now() - this.last.at <= 1500) this.last.at = Date.now();
+          else if (code) {
             this.last = { code, at: Date.now() };
             this.onCode(code);
           }
@@ -123,7 +124,9 @@ export class Scanner {
 
   pause(p = true) {
     this.paused = p;
-    if (!p) this.last = { code: null, at: 0 };
+    // Reprise : le livre qu'on vient de lire est sans doute encore devant la caméra ; il ne revient qu'après
+    // 1,5 s sans le voir (ou après un autre code).
+    if (!p) this.last.at = Date.now();
   }
 
   canTorch() {

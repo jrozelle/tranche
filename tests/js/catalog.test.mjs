@@ -125,7 +125,7 @@ test('Astérix : le dénominateur est le plus grand numéro paru, les inconnus c
   const st = cat.seriesState(sid('Astérix'));
   assert.equal(st.published, 41);
   assert.deepEqual(st.unknownPub, [25, 31, 34, 35, 36]);
-  assert.match(st.label, /\/41 · .*5 inconnus/);
+  assert.match(st.label, /\/41 · .*5 à identifier/);
 });
 
 test('integrale : aucune fiche fantôme « manque »', () => {
@@ -156,4 +156,61 @@ test('auteurs : scénario avant dessin, rôle déduit de la série', () => {
   assert.ok(c.length >= 2, JSON.stringify(c));
   assert.equal(c[0].role, 'scenario', JSON.stringify(c));
   assert.ok(c.some((x) => x.role === 'dessin'));
+});
+
+test('formes de libraire : « thorgal T12 », « T.12 », « n°12 »', () => {
+  for (const q of ['thorgal T12', 'thorgal t12', 'Thorgal T.12', 'thorgal n°12']) {
+    const a = cat.answer(q);
+    assert.equal(a.kind, 'tome', q);
+    assert.equal(a.number, 12, q);
+    assert.equal(a.seriesHit.name, 'Thorgal', q);
+  }
+});
+
+test('mots élidés tapés collés : « serpe dor »', () => {
+  assert.ok(cat.search('serpe dor').some((d) => /serpe d.or/i.test(d.edition.title)));
+});
+
+// Petit catalogue construit : trois séries qui commencent par le même mot, des hors-séries.
+const mini = (() => {
+  const d = { edition: [], contributor: [], edition_contributor: [], series: [], series_entry: [], series_entry_edition: [], copy: [] };
+  const add = (sname, number, title, owned) => {
+    let s = d.series.find((x) => x.name === sname);
+    if (!s) d.series.push((s = { id: `s-${d.series.length}`, name: sname, followed: 1 }));
+    const id = `${s.id}-${number}`;
+    d.edition.push({ id: `e-${id}`, title, book_type: 'bd' });
+    d.series_entry.push({ id: `n-${id}`, series_id: s.id, number, title, sort_key: parseInt(number, 10) || 999, out_of_numbering: /^\d/.test(number) ? 0 : 1 });
+    d.series_entry_edition.push({ entry_id: `n-${id}`, edition_id: `e-${id}` });
+    if (owned) d.copy.push({ id: `c-${id}`, edition_id: `e-${id}`, owner: 'a', status: 'possede', edition_verified: 1 });
+  };
+  add('Lanfeust de Troy', '1', "L'ivoire du Magohamoth", true);
+  add('Lanfeust de Troy', '2', 'Thanos l’incongru', true);
+  add('Lanfeust des Étoiles', '1', 'Un, deux… Troy', true);
+  add('Lanfeust Odyssey', '1', "L'énigme Or-Azur", false);
+  add('Lanfeust Odyssey', '2', 'Le Banni', true);
+  add('Lanfeust de Troy', 'HS', 'Le Bestiaire', true);
+  return new Catalog(d, 2026);
+})();
+
+test('« lanfeust 1 » : plusieurs séries ont un T.1, on ne tranche pas', () => {
+  const a = mini.answer('lanfeust 1');
+  assert.equal(a.kind, 'tome-ambigu');
+  assert.equal(a.verdict, null);
+  assert.equal(a.choices.length, 3);
+  assert.equal(a.choices[0].series.name, 'Lanfeust de Troy', 'la série la plus possédée d’abord');
+});
+
+test('« lanfeust de troy 1 » : nom exact, verdict plein', () => {
+  const a = mini.answer('lanfeust de troy 1');
+  assert.equal(a.kind, 'tome');
+  assert.equal(a.verdict.kind, 'owned');
+});
+
+test('« hors serie » et « hs » trouvent les hors-séries', () => {
+  for (const q of ['hors serie', 'lanfeust hs']) assert.ok(mini.search(q).some((d) => d.edition.title === 'Le Bestiaire'), q);
+});
+
+test('« lile » trouve « L’île… » : élision collée', () => {
+  assert.ok(mini.search('ivoire').length, 'contrôle');
+  assert.ok(mini.search('livoire').some((d) => d.edition.title === "L'ivoire du Magohamoth"));
 });
