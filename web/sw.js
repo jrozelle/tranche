@@ -1,18 +1,18 @@
 // Service worker : l'application et le lecteur de codes-barres sont gardés en cache pour marcher sans réseau.
 // L'API n'est jamais mise en cache (la copie du catalogue vit dans IndexedDB) ; les couvertures le sont.
 
-const VERSION = 'tranche-v15';
+const VERSION = 'tranche-v16';
 const SHELL = [
   '/',
   '/index.html',
-  '/style.css?v=15',
+  '/style.css?v=16',
   '/manifest.webmanifest',
-  // Modules versionnés (app.js les importe avec ?v=15) : jamais un app.js neuf avec un catalog.js ancien.
-  '/js/app.js?v=15',
-  '/js/store.js?v=15',
-  '/js/sync.js?v=15',
-  '/js/catalog.js?v=15',
-  '/js/scanner.js?v=15',
+  // Modules versionnés (app.js les importe avec ?v=16) : jamais un app.js neuf avec un catalog.js ancien.
+  '/js/app.js?v=16',
+  '/js/store.js?v=16',
+  '/js/sync.js?v=16',
+  '/js/catalog.js?v=16',
+  '/js/scanner.js?v=16',
   '/vendor/barcode-detector-ponyfill.js',
   '/vendor/zxing_reader.wasm',
   '/icons/icon.svg',
@@ -56,7 +56,7 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/')) return;
 
-  if (url.pathname.startsWith('/covers/')) {
+  if (url.pathname.startsWith('/covers/') || url.pathname.startsWith('/vignettes/')) {
     e.respondWith(
       caches.open('covers').then(async (c) => {
         const hit = await c.match(e.request);

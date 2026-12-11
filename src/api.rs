@@ -89,7 +89,22 @@ pub fn router(state: AppState) -> Router {
         .route("/api/series/{id}/refresh", post(refresh_series))
         .route("/api/export.json", get(export_json))
         .route("/api/export.csv", get(export_csv))
+        .route("/vignettes/{name}", get(vignette))
         .with_state(state)
+}
+
+/// Miniature d'une couverture (cartes, listes) ; la couverture entière reste sous /covers/.
+async fn vignette(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    let dir = st.resolver.covers_dir.clone();
+    match tokio::task::spawn_blocking(move || resolve::thumbnail(&dir, &name)).await {
+        Ok(Ok(Some(bytes))) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "public, max-age=86400")], bytes).into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!("vignette impossible : {e:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// Pour le healthcheck Docker : sans authentification, vérifie que la base répond.

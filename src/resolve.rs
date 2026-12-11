@@ -414,6 +414,36 @@ pub enum CoverResult {
     Unreachable,
 }
 
+/// Largeur des miniatures servies sous /vignettes/ : de quoi remplir une carte (128 px CSS) sur un écran 2x.
+pub const THUMB_WIDTH: u32 = 280;
+
+/// Miniature d'une couverture, fabriquée à la première demande puis gardée dans covers/vignettes/.
+/// Refaite si la couverture a été remplacée depuis. `None` : pas de couverture de ce nom.
+pub fn thumbnail(covers_dir: &std::path::Path, name: &str) -> Result<Option<Vec<u8>>> {
+    // Un simple nom de fichier : jamais de chemin qui sortirait du dossier.
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+        return Ok(None);
+    }
+    let src = covers_dir.join(name);
+    let Ok(src_meta) = std::fs::metadata(&src) else { return Ok(None) };
+    let dir = covers_dir.join("vignettes");
+    let dst = dir.join(name);
+    if let (Ok(m), Ok(src_time)) = (std::fs::metadata(&dst), src_meta.modified()) {
+        if m.modified().map(|t| t >= src_time).unwrap_or(false) {
+            return Ok(Some(std::fs::read(&dst)?));
+        }
+    }
+    let img = image::open(&src)?;
+    let img = if img.width() > THUMB_WIDTH { img.resize(THUMB_WIDTH, 10_000, image::imageops::FilterType::Triangle) } else { img };
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 78).encode_image(&img.to_rgb8())?;
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, &out)?;
+    std::fs::rename(&tmp, &dst)?;
+    Ok(Some(out))
+}
+
 /// Réduit une image à 480 px de haut au plus et la réencode en JPEG.
 fn shrink(bytes: &[u8]) -> Result<Vec<u8>> {
     let img = image::load_from_memory(bytes)?;
@@ -423,4 +453,25 @@ fn shrink(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82).encode_image(&img.to_rgb8())?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn miniature_fabriquee_puis_reprise() {
+        let dir = std::env::temp_dir().join(format!("tranche-vignettes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::from_pixel(360, 480, image::Rgb([200, 40, 40])).save(dir.join("9782800117911.jpg")).unwrap();
+        let first = thumbnail(&dir, "9782800117911.jpg").unwrap().unwrap();
+        let img = image::load_from_memory(&first).unwrap();
+        assert_eq!((img.width(), img.height()), (THUMB_WIDTH, 373));
+        assert!(dir.join("vignettes/9782800117911.jpg").exists());
+        assert_eq!(thumbnail(&dir, "9782800117911.jpg").unwrap().unwrap(), first);
+        assert!(thumbnail(&dir, "absente.jpg").unwrap().is_none());
+        assert!(thumbnail(&dir, "../etc/passwd").unwrap().is_none());
+        assert!(thumbnail(&dir, "..").unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

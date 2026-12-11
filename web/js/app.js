@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=15';
-import * as sync from './sync.js?v=15';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=15';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=15';
+import * as store from './store.js?v=16';
+import * as sync from './sync.js?v=16';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=16';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=16';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -104,7 +104,9 @@ function edPlaceholder(ed, cls = '', label = null) {
 function cover(ed, cls = '', label = null) {
   const src = cat.coverOf(ed);
   if (src) {
-    return `<img class="cover ${cls}" loading="lazy" decoding="async" alt="" data-ed="${h(ed?.id ?? '')}" data-cls="${h(cls)}" data-label="${h(label ?? '')}" src="/covers/${encodeURIComponent(src.cover_path)}">`;
+    // Miniature pour les cartes et les listes ; la couverture entière seulement là où elle s'affiche en grand.
+    const dir = /\b(hero|big)\b/.test(cls) ? 'covers' : 'vignettes';
+    return `<img class="cover ${cls}" loading="lazy" decoding="async" alt="" data-ed="${h(ed?.id ?? '')}" data-cls="${h(cls)}" data-label="${h(label ?? '')}" src="/${dir}/${encodeURIComponent(src.cover_path)}">`;
   }
   return edPlaceholder(ed, cls, label);
 }
@@ -578,7 +580,7 @@ async function assocScan(code, force = false) {
   });
   if (assoc.single) return endAssoc(true);
   nextAssoc();
-  setTimeout(() => scanner?.pause(false), 1200);
+  setTimeout(() => scanner?.pause(false), 600);
 }
 
 async function endAssoc(navigate) {
@@ -1310,7 +1312,7 @@ function crumbs(parts) {
 /** Fond flouté de la couverture, signature de caliBlur. */
 function backdrop(ed) {
   const src = cat.coverOf(ed);
-  return src ? `<div class="backdrop" aria-hidden="true"><img alt="" src="/covers/${encodeURIComponent(src.cover_path)}"></div>` : '';
+  return src ? `<div class="backdrop" aria-hidden="true"><img alt="" src="/vignettes/${encodeURIComponent(src.cover_path)}"></div>` : '';
 }
 
 // --- Composants partagés ---
@@ -3012,11 +3014,15 @@ async function exportJson() {
   saveFile(`tranche-${today()}.json`, 'application/json', JSON.stringify({ format: 'tranche', version: 1, exported_at: new Date().toISOString(), money: 'centimes', ...all }, null, 1));
 }
 
-/** Couvertures des livres possédés gardées dans le cache, par lots de 4 (rien en mode économie de données). */
-async function keepCoversOffline() {
-  const out = $('#keep-covers-state');
+/**
+ * Miniatures des livres possédés gardées dans le cache, par lots de 4 (rien en mode économie de données).
+ * `silent` : préchargement au démarrage, sans affichage, pour que la bibliothèque s'affiche d'un coup ensuite.
+ */
+async function keepCoversOffline(silent = false) {
+  const out = silent === true ? { textContent: '' } : $('#keep-covers-state');
   if (navigator.connection?.saveData) return (out.textContent = 'Économie de données activée : rien téléchargé.');
-  const urls = [...new Set(cat.copies.map((c) => cat.coverOf(cat.editions.get(c.edition_id))?.cover_path).filter(Boolean))].map((p) => `/covers/${encodeURIComponent(p)}`);
+  if (!('caches' in window)) return;
+  const urls = [...new Set(cat.copies.map((c) => cat.coverOf(cat.editions.get(c.edition_id))?.cover_path).filter(Boolean))].map((p) => `/vignettes/${encodeURIComponent(p)}`);
   const cache = await caches.open('covers');
   let done = 0;
   for (let i = 0; i < urls.length; i += 4) {
@@ -3321,6 +3327,8 @@ async function boot() {
   await sync.sync();
   renderSyncPill(sync.state);
   if (tab === 'scan' && !cat.copies.length) startScanner();
+  // Une fois l'écran affiché, les miniatures manquantes arrivent en fond (quelques Ko chacune).
+  setTimeout(() => keepCoversOffline(true).catch(() => {}), 3000);
 }
 
 boot().catch((e) => {

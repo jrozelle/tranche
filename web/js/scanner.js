@@ -36,19 +36,36 @@ export class Scanner {
     if (this.running) return;
     this.running = true;
     const det = await getDetector();
+    const native = !(det instanceof (window.BarcodeDetectionAPI?.BarcodeDetector ?? class {}));
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      // 1080p : des barres plus larges en pixels, donc une lecture qui tolère mieux le flou.
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
     });
     this.video.srcObject = this.stream;
     this.video.setAttribute('playsinline', '');
     this.video.muted = true;
     await this.video.play();
+    await this.tuneCamera();
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    let n = 0;
+    const next = () => {
+      if (!this.running) return;
+      // Une lecture par nouvelle image de la caméra, sans attente fixe entre deux.
+      if (this.video.requestVideoFrameCallback) this.video.requestVideoFrameCallback(() => loop());
+      else setTimeout(loop, 40);
+    };
     const loop = async () => {
       if (!this.running) return;
-      if (!this.paused && this.video.readyState >= 2) {
+      if (!this.paused && this.video.readyState >= 2 && this.video.videoWidth) {
         try {
-          const codes = await det.detect(this.video);
+          // Le plus souvent : la bande autour du cadre de visée, lue vite (pas de rotation ni d'inversion).
+          // Une image sur quatre : l'image entière avec tous les essais, pour un code tenu de travers ou hors du cadre.
+          const full = ++n % 4 === 0;
+          const src = full ? this.video : this.band(canvas, ctx);
+          const input = full || native ? src : ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const codes = await det.detect(input, full ? undefined : { tryRotate: false, tryInvert: false });
           const code = codes.find((c) => /^\d{8,13}$/.test(c.rawValue))?.rawValue;
           // Le même code reste devant la caméra : on ne le relit pas avant 3 secondes.
           if (code && (code !== this.last.code || Date.now() - this.last.at > 3000)) {
@@ -59,9 +76,42 @@ export class Scanner {
           /* image illisible : on continue */
         }
       }
-      setTimeout(loop, 120);
+      next();
     };
-    loop();
+    next();
+  }
+
+  /** Copie dans `canvas` la bande de l'image vidéo qui entoure le cadre de visée (.scan-frame), en tenant compte du recadrage « cover ». */
+  band(canvas, ctx) {
+    const v = this.video;
+    const vw = v.videoWidth, vh = v.videoHeight;
+    const ew = v.clientWidth || vw, eh = v.clientHeight || vh;
+    const scale = Math.max(ew / vw, eh / vh);
+    const ox = (vw * scale - ew) / 2, oy = (vh * scale - eh) / 2;
+    // Cadre affiché de 34 % à 56 % de la hauteur : on lit de 22 % à 68 %, toute la largeur visible.
+    const sx = Math.max(0, ox / scale), sw = Math.min(vw - sx, ew / scale);
+    const sy = Math.max(0, (oy + 0.22 * eh) / scale), sh = Math.min(vh - sy, (0.46 * eh) / scale);
+    const k = Math.min(1, 1280 / sw);
+    const w = Math.round(sw * k), h = Math.round(sh * k);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    ctx.drawImage(v, sx, sy, sw, sh, 0, 0, w, h);
+    return canvas;
+  }
+
+  /** Mise au point continue et léger zoom quand l'appareil le permet : on tient le livre plus loin, là où l'objectif fait le point. */
+  async tuneCamera() {
+    const track = this.stream?.getVideoTracks()[0];
+    const caps = track?.getCapabilities?.() ?? {};
+    const advanced = [];
+    if (caps.focusMode?.includes('continuous')) advanced.push({ focusMode: 'continuous' });
+    if (caps.zoom && caps.zoom.max >= 1.5) advanced.push({ zoom: Math.min(2, caps.zoom.max) });
+    for (const c of advanced) {
+      try {
+        await track.applyConstraints({ advanced: [c] });
+      } catch {
+        /* réglage refusé : on garde celui par défaut */
+      }
+    }
   }
 
   stop() {
