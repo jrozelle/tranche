@@ -1242,7 +1242,9 @@ button.chip-ean:hover { border-color: var(--faint); color: var(--fg); }
 .buy-seg { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; }
 .buy-seg button { min-height: 36px; }
 @media (pointer: coarse) { .buy-seg button { min-height: 40px; } }
-.buy-actions { align-items: center; }
+.buy-tools { display: flex; align-items: center; gap: .6rem 1rem; flex-wrap: wrap; }
+.buy-actions { display: flex; align-items: center; gap: .6rem; }
+.buy-pending { margin: .8rem 0 0; }
 .buy-cols { display: grid; grid-auto-flow: row; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 1rem; columns: auto; align-items: start; }
 .buy-cols .buy-group { margin-bottom: 0; }
 @media (max-width: 1023px) { .buy-cols { grid-template-columns: minmax(0, 760px); } }

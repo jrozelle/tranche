@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=18';
-import * as sync from './sync.js?v=18';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=18';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=18';
+import * as store from './store.js?v=19';
+import * as sync from './sync.js?v=19';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=19';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=19';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1364,7 +1364,7 @@ function renderTop() {
   const q = $('#q');
   if (q && document.activeElement !== q && q.value !== ui.search) q.value = ui.search;
   syncClear();
-  $('#q').placeholder = route.kind === 'serieslist' ? 'Nom de série, ou série + n°' : route.kind === 'buy' ? 'Filtrer la liste (série, éditeur, titre)' : wide() ? 'Titre, série, ISBN…' : 'Titre, série + n°, auteur ou ISBN';
+  $('#q').placeholder = route.kind === 'serieslist' ? 'Nom de série, ou série + n°' : route.kind === 'buy' ? (wide() ? 'Filtrer la liste' : 'Filtrer la liste (série, éditeur, titre)') : wide() ? 'Titre, série, ISBN…' : 'Titre, série + n°, auteur ou ISBN';
 }
 
 function syncClear() {
@@ -3121,12 +3121,16 @@ const BASKET_ICON = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><pat
 function renderBuy() {
   const el = $('#view-buy');
   const { groups: allGroups, ignored } = buyGroups();
-  const view = BUY_VIEWS[prefs.buyView] ? prefs.buyView : 'tout';
+  const view = BUY_VIEWS[prefs.buyView] ? prefs.buyView : 'prochains';
   const q = ui.search.trim();
-  const groups = allGroups.filter((g) => buyMatches(g, q)).map((g) => buyView(g, view)).filter(Boolean);
+  const shown = allGroups.filter((g) => buyMatches(g, q)).map((g) => buyView(g, view)).filter(Boolean);
+  // Une série sans album à acheter (seulement des tomes à vérifier ou à identifier) n'a pas sa carte :
+  // une ligne au-dessus de la grille renvoie vers ce qu'il reste à préciser.
+  const groups = shown.filter((g) => g.holes.length || g.after.length || g.soon.length);
+  const pending = shown.filter((g) => !groups.includes(g));
   const toBuy = groups.flatMap((g) => [...g.holes, ...g.after]);
-  const nVerify = groups.reduce((a, g) => a + g.verify.length, 0);
-  const nUnknown = groups.reduce((a, g) => a + g.unknown.length, 0);
+  const nVerify = shown.reduce((a, g) => a + g.verify.length, 0);
+  const nUnknown = shown.reduce((a, g) => a + g.unknown.length, 0);
   const total = groups.reduce((a, g) => a + g.budget.cents, 0);
   const unpriced = groups.reduce((a, g) => a + g.budget.none, 0);
   const nEst = groups.reduce((a, g) => a + g.budget.est, 0);
@@ -3143,7 +3147,7 @@ function renderBuy() {
       <div class="buy-main"><button class="buy-item" ${ed ? `data-edition="${h(ed.id)}"` : `data-series="${h(t.entry.series_id)}" data-entry="${h(t.entry.id)}"`}>${cover(ed, 'small')}<span><b>T.${h(t.entry.number)}${tt ? ` · ${h(tt)}` : ''}</b>${inB ? '<span class="basket-tag">Dans le panier</span>' : ''}${sub ? `<span class="sub">${sub}</span>` : ''}${!soon && !old && ed?.isbn13 ? `<span class="ean" data-ean="${h(ed.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(ed.isbn13)}</span>` : ''}</span></button></div></li>`;
   };
   const fold = (rows, max) => (rows.length > max
-    ? `${rows.slice(0, max).join('')}<li class="more-li"><button class="link" data-unfold>et ${rows.length - max} autre${rows.length - max > 1 ? 's' : ''}</button></li>${rows.slice(max).map((x) => x.replace('<li class="', '<li hidden class="extra ')).join('')}`
+    ? `${rows.slice(0, max).join('')}<li class="more-li"><button class="link" data-unfold>${rows.length - max > 1 ? `voir les ${rows.length - max} autres` : 'voir l’autre'}</button></li>${rows.slice(max).map((x) => x.replace('<li class="', '<li hidden class="extra ')).join('')}`
     : rows.join(''));
   const group = (g) => {
     const first = g.after[0];
@@ -3153,7 +3157,7 @@ function renderBuy() {
     const doubtEd = dv?.ed;
     const may = dv?.probable ? 'sans doute' : 'peut-être';
     return `<section class="buy-group${g.st.holdBuy ? ' hold' : ''}"><h3><button class="link" data-series="${h(g.s.id)}">${label(g.s)} ›</button><span class="sub">${h(g.st.label)}${g.publisher ? ` · ${h(g.publisher)}` : ''}</span>${g.budget.n ? `<span class="buy-budget">Budget ${g.budget.est || g.budget.none ? '≈ ' : ''}<b>${euros(g.budget.cents)}</b> pour ${g.budget.n} album${g.budget.n > 1 ? 's' : ''}${g.budget.none ? ` <span class="sub">(${g.budget.none} sans prix)</span>` : ''}</span>` : ''}</h3>
-      ${g.holes.length ? `<h4>${view === 'prochains' ? 'Premier album manquant' : `Albums manquants (${g.holes.length})`}</h4><ul class="list">${fold(g.holes.map((t) => line(t, g)), 6)}</ul>` : ''}
+      ${g.holes.length ? `<h4>${view === 'prochains' ? 'Premier album manquant' : `Manquants : T.${h(numRanges(g.holes.map((t) => Number(t.entry.number)).filter(Number.isFinite)).join(', '))} (${g.holes.length})`}</h4><ul class="list">${fold(g.holes.map((t) => line(t, g)), 1)}</ul>` : ''}
       ${first ? `<h4>Pour continuer : T.${h(first.entry.number)}${nextTitle ? ` ${h(nextTitle)}` : ''}${rest.length ? `, puis T.${h(rest[0].entry.number)}${rest.length > 1 ? ` à T.${h(rest[rest.length - 1].entry.number)}` : ''} (${rest.length})` : ''}</h4><ul class="list">${line(first, g)}${rest.length ? `<li class="more-li"><button class="link" data-unfold>${rest.length > 1 ? `voir les ${rest.length} suivants` : 'voir le suivant'}</button></li>${rest.map((t) => line(t, g).replace('<li class="', '<li hidden class="extra ')).join('')}` : ''}</ul>` : ''}
       ${g.unknown.length ? `<h4>Titres à identifier (${g.unknown.length})</h4><p class="sub unknown-line">T.${h(numRanges(g.unknown).join(', '))} : titres non référencés ici · à demander au libraire</p>` : ''}
       ${g.verify.length ? `<h4 class="tone-doute">À vérifier : ${may} dans ${dv?.probable ? 'l’intégrale' : 'un livre sans numéro'} (${g.verify.length})</h4><p class="sub verify-line">${doubtEd ? `« ${h(doubtEd.title)} » contient ${may} ${g.verify.length > 1 ? `les T.${g.verify.length > 8 ? `${h(g.verify[0].entry.number)} à ${h(g.verify[g.verify.length - 1].entry.number)}` : g.verify.map((t) => h(t.entry.number)).join(', ')}` : `le T.${h(g.verify[0].entry.number)}`} : hors du total. ` : 'Hors du total. '}<button class="btn small" data-place="${h(g.s.id)}">Préciser ses tomes</button></p>` : ''}
@@ -3175,8 +3179,8 @@ function renderBuy() {
     ? `<button class="btn primary" data-a="copy-basket">Copier le panier (${inBasket.length})</button><button class="link" data-a="copy">Copier toute la liste</button>`
     : `<button class="btn" data-a="copy">Copier la liste</button>${navigator.share ? '<button class="btn" data-a="share">Partager</button>' : ''}`;
   el.innerHTML = `<div class="buy">
-    <div class="buy-head">${sumLine}<div class="seg buy-seg" role="group" aria-label="Affichage">${seg}</div></div>
-    ${allGroups.length ? `<div class="actions buy-actions">${copyBtns}</div>` : ''}
+    <div class="buy-head">${sumLine}<div class="buy-tools">${allGroups.length ? `<div class="buy-actions">${copyBtns}</div>` : ''}<div class="seg buy-seg" role="group" aria-label="Affichage">${seg}</div></div></div>
+    ${pending.length ? `<p class="buy-pending sub"><span class="tone-doute">À préciser avant d’acheter :</span> ${pending.map((g) => `<button class="link" data-series="${h(g.s.id)}">${label(g.s)}</button>${g.verify.length ? ` (${g.verify.length} à vérifier)` : g.unknown.length ? ` (${g.unknown.length} à identifier)` : ''}`).join(' · ')}</p>` : ''}
     ${groups.length ? `<div class="buy-cols">${groups.map(group).join('')}</div>` : allGroups.length ? `<p class="empty">Rien à acheter${q ? ` pour « ${h(q)} »` : ''} dans cette vue.${q ? ' <button class="link" data-a="unfilter">Voir toute la liste</button>' : ''}</p>` : '<p class="empty">Rien à acheter : toutes les séries suivies sont à jour.</p>'}
     ${totalLine}
     ${ignored ? `<p class="sub" style="margin-top:1.5rem">${ignored} série${ignored > 1 ? 's' : ''} que vous ne complétez pas ${ignored > 1 ? 'sont ignorées' : 'est ignorée'} (réglage dans la page de la série).</p>` : ''}
