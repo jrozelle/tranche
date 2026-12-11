@@ -110,6 +110,10 @@ pub async fn refresh(database: &db::Db, http: &reqwest::Client, series_id: &str)
         tracing::warn!("Wikidata, série {series_id} : {e:#}");
         0
     });
+    // Les titres des tomes viennent d'arriver : un livre seul qui porte l'un d'eux s'y range.
+    for t in resolve::with_db(database, |c| resolve::attach_lone(c)).await.unwrap_or_default() {
+        tracing::info!("« {t} » rangé par son titre");
+    }
     let series = resolve::with_db(database, {
         let sid = series_id.to_string();
         move |c| Ok(c.query_row("SELECT name FROM series WHERE id = ?1", [&sid], |r| r.get::<_, String>(0))?)

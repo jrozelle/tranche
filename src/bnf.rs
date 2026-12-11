@@ -195,7 +195,9 @@ fn parse_record(rec: roxmltree::Node) -> Notice {
     }
     if n.series.is_none() {
         if let (Some(t), Some(v)) = (sub(first("225"), 'a'), sub(first("225"), 'v')) {
-            n.series = Some(SeriesRef { title: clean_title(t), number: Some(v), bnf_id: None });
+            if !publisher_collection(&t, &v) {
+                n.series = Some(SeriesRef { title: clean_title(t), number: Some(v), bnf_id: None });
+            }
         }
     }
     // Un titre propre vaut mieux qu'un titre égal à la série (« Lanfeust de Troy », $e « l'ivoire… »).
@@ -266,8 +268,30 @@ fn parse_price(s: &str) -> Option<i64> {
     Some((v * 100.0).round() as i64)
 }
 
+/// Collection d'éditeur (« Le Livre de poche ; 37711 ») plutôt que série : un poche n'est pas le tome 37711
+/// d'une série. Reconnue à son nom, ou à un numéro qu'aucune série n'atteint.
+fn publisher_collection(title: &str, number: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "le livre de poche", "livre de poche", "le livre de poche jeunesse", "pocket", "pocket jeunesse", "presses pocket",
+        "folio", "folio sf", "folio policier", "folio junior", "folio cadet", "j ai lu", "points", "10 18", "babel",
+        "garnier flammarion", "gf", "que sais je", "bibliotheque rose", "bibliotheque verte", "le livre de poche sf",
+    ];
+    let key = crate::db::name_key(title);
+    let big = number.trim().split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n > 500);
+    big || NAMES.contains(&key.as_str())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn poche_is_not_a_series() {
+        assert!(super::publisher_collection("Le Livre de poche", "37711"));
+        assert!(super::publisher_collection("Folio", "12"));
+        assert!(super::publisher_collection("Collection quelconque", "1802"));
+        assert!(!super::publisher_collection("Lanfeust de Troy", "1"));
+        assert!(!super::publisher_collection("Thorgal", "38"));
+    }
+
     use super::*;
 
     const SAMPLE: &str = r#"<srw:searchRetrieveResponse xmlns:srw="http://www.loc.gov/zing/srw/">

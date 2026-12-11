@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=27';
-import * as sync from './sync.js?v=27';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=27';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=27';
+import * as store from './store.js?v=28';
+import * as sync from './sync.js?v=28';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=28';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=28';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1893,8 +1893,12 @@ function renderLibraryResults() {
       ${loose.length ? `<h2 class="sec pad">Livres seuls <span class="sub">${loose.length}</span></h2><div class="grid">${loose.map((x) => bookCard(x)).join('')}</div>` : ''}`;
     return afterShelves();
   }
-  const big = [...groups].filter(([, list]) => list.length >= 3);
-  const small = [...groups].filter(([, list]) => list.length < 3);
+  // Taille d'une série : ses livres dans toute la bibliothèque, pas ceux qui passent les filtres. Sinon un filtre
+  // envoie Astérix parmi les petites séries.
+  const size = new Map();
+  for (const sid of groups.keys()) size.set(sid, new Set(cat.copies.filter((c) => cat.entriesOf(c.edition_id).some((e) => e.series_id === sid)).map((c) => c.edition_id)).size);
+  const big = [...groups].filter(([sid]) => size.get(sid) >= 3);
+  const small = [...groups].filter(([sid]) => size.get(sid) < 3);
   const shelves = big.map(([sid, list]) => {
     const se = cat.series.get(sid);
     return shelfOf(
@@ -1905,7 +1909,7 @@ function renderLibraryResults() {
     );
   });
   const rest = [...small.map(([sid]) => ({ k: normalize(cat.series.get(sid).name), html: seriesCard(cat.series.get(sid)) })), ...loose.map((x) => ({ k: normalize(x.ed.title), html: bookCard(x) }))].sort((a, b) => a.k.localeCompare(b.k));
-  out.innerHTML = `${recentShelf}${shelves.join('')}${rest.length ? `<h2 class="sec pad">Séries courtes et livres seuls <span class="sub">${rest.length}</span></h2><div class="grid">${rest.map((r) => r.html).join('')}</div>` : ''}`;
+  out.innerHTML = `${recentShelf}${shelves.join('')}${rest.length ? `<h2 class="sec pad">Autres séries et livres seuls <span class="sub">${rest.length}</span></h2><div class="grid">${rest.map((r) => r.html).join('')}</div>` : ''}`;
   afterShelves();
 }
 

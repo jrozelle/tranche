@@ -206,6 +206,8 @@ a { color: var(--accent); }
 .card:focus-visible .cover { outline: 2px solid var(--accent); outline-offset: 3px; }
 .card .t {
   margin-top: .55rem; font-size: .86rem; font-weight: 600; line-height: 1.25;
+  /* Un mot plus large que la carte (« thanatonautes ») se césure au lieu de réduire le titre à « Les… ». */
+  hyphens: auto; -webkit-hyphens: auto; overflow-wrap: break-word;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 .card .a {
@@ -590,10 +592,12 @@ details.settings .actions .btn { flex: 0 1 auto; }
 
 
 /* ===== Couvertures à leurs vraies proportions, posées en bas comme sur une étagère ===== */
-.card .cv { aspect-ratio: 2 / 3; display: flex; align-items: flex-end; justify-content: center; }
-.card .cvi { position: relative; display: block; max-width: 100%; max-height: 100%; line-height: 0; }
-.card .cvi > img.cover { width: auto; height: auto; max-width: 100%; max-height: 100%; aspect-ratio: auto; object-fit: contain; }
-.card .cvi > .cover.ph { width: 100%; height: auto; max-height: 100%; aspect-ratio: auto; line-height: 1.15; }
+/* Safari ne résout pas une hauteur en % dans une boîte dont la hauteur vient d'aspect-ratio : une couverture plus
+   élancée que 2/3 (poche) débordait sur le titre. La boîte est un conteneur, la limite se donne en cqh. */
+.card .cv { aspect-ratio: 2 / 3; display: flex; align-items: flex-end; justify-content: center; container-type: size; }
+.card .cvi { position: relative; display: block; max-width: 100%; max-height: 100%; max-height: 100cqh; line-height: 0; }
+.card .cvi > img.cover { width: auto; height: auto; max-width: 100%; max-height: 100%; max-height: 100cqh; aspect-ratio: auto; object-fit: contain; }
+.card .cvi > .cover.ph { width: 100%; height: auto; max-height: 100%; max-height: 100cqh; aspect-ratio: auto; line-height: 1.15; }
 .card .cvi:has(> .cover.ph) { width: 100%; }
 .card .cv .prog { border-radius: 0 0 var(--radius) var(--radius); }
 .hero > img.cover { width: 100%; height: auto; aspect-ratio: auto; }
@@ -1034,7 +1038,8 @@ details.manage > summary::-webkit-details-marker { display: none; }
 /* Étagères plus serrées : l'accueil se feuillette */
 #lib-results .shelf { margin-bottom: .6rem; padding-top: 0; }
 #lib-results .shelf-h { margin: .3rem 0 .4rem; }
-#lib-results .shelf .card .t { -webkit-line-clamp: 1; }
+/* Une ligne : coupée en fin de ligne (« Les Thanatonau… »), pas au premier mot comme le ferait line-clamp. */
+#lib-results .shelf .card .t { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 #lib-results .strip { padding-bottom: .3rem; }
 @media (min-width: 1024px) { #lib-results .strip { grid-auto-columns: 112px; gap: .9rem; } }
 @media (min-width: 1024px) { #lib-results .grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 1.2rem .9rem; } }

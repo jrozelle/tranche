@@ -192,6 +192,25 @@ pub fn attach_by_title(conn: &Connection, edition_id: &str) -> Result<Option<Str
     Ok(Some(entry.clone()))
 }
 
+/// Livres possédés rangés dans aucune série : chacun tente sa chance par son titre. À relancer quand une série
+/// reçoit ses tomes, car un livre cherché avant l'arrivée des titres (Wikidata) n'avait rien trouvé.
+pub fn attach_lone(conn: &Connection) -> Result<Vec<String>> {
+    let lone: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT DISTINCT ed.id, ed.title FROM edition ed JOIN copy k ON k.edition_id = ed.id AND k.deleted_at IS NULL
+              WHERE ed.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM series_entry_edition l WHERE l.edition_id = ed.id)",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = Vec::new();
+    for (eid, title) in lone {
+        if attach_by_title(conn, &eid)?.is_some() {
+            done.push(title);
+        }
+    }
+    Ok(done)
+}
+
 pub fn attach_series(conn: &Connection, edition_id: &str, s: &bnf::SeriesRef) -> Result<()> {
     let book_type: String = conn.query_row("SELECT book_type FROM edition WHERE id = ?1", [edition_id], |r| r.get(0))?;
     let series_type = if book_type == "roman" || book_type == "autre" { "bd" } else { book_type.as_str() };
