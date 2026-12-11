@@ -75,6 +75,9 @@ export class Catalog {
       if (c) push(this.authorsByEdition, ec.edition_id, { name: c.name, role: ec.role });
     }
     for (const s of data.series.filter(live)) this.series.set(s.id, s);
+    // Livres lus : édition → (personne → marque).
+    this.reads = new Map();
+    for (const r of (data.read_mark ?? []).filter(live)) (this.reads.get(r.edition_id) ?? this.reads.set(r.edition_id, new Map()).get(r.edition_id)).set(r.user, r);
     for (const en of data.series_entry.filter(live)) {
       this.entries.set(en.id, en);
       push(this.entriesBySeries, en.series_id, en);
@@ -100,6 +103,27 @@ export class Catalog {
   }
 
   /** Exemplaires d'un tome, toutes éditions confondues. */
+  /** Marque « lu » de cette édition pour cette personne, ou null. */
+  readMark(editionId, user) {
+    return this.reads.get(editionId)?.get(user) ?? null;
+  }
+
+  /** Lu par cette personne : l'édition elle-même, ou chacun de ses tomes numérotés lu dans une autre édition
+   *  (un album lu dans l'intégrale). Renvoie la marque qui le dit, ou null. */
+  readOf(editionId, user) {
+    const own = this.readMark(editionId, user);
+    if (own) return own;
+    const tomes = this.entriesOf(editionId).filter((e) => e && !e.out_of_numbering);
+    if (!tomes.length) return null;
+    let mark = null;
+    for (const e of tomes) {
+      const m = (this.linksByEntry.get(e.id) ?? []).map((id) => this.readMark(id, user)).find(Boolean);
+      if (!m) return null;
+      mark = m;
+    }
+    return mark;
+  }
+
   copiesOfEntry(entryId) {
     return (this.linksByEntry.get(entryId) ?? []).flatMap((eid) => this.copiesOf(eid));
   }

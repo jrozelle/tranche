@@ -12,6 +12,7 @@ const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql"), includ
     include_str!("../migrations/006_fiches_libraires.sql"),
     include_str!("../migrations/007_fusion_series_prix.sql"),
     include_str!("../migrations/008_journal_scans.sql"),
+    include_str!("../migrations/009_lectures.sql"),
 ];
 
 /// Connexion partagée. SQLite n'accepte qu'un écrivain : un verrou suffit à l'échelle d'un foyer.

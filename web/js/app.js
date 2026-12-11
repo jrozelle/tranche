@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=31';
-import * as sync from './sync.js?v=31';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=31';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=31';
+import * as store from './store.js?v=32';
+import * as sync from './sync.js?v=32';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=32';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=32';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -46,7 +46,7 @@ function savePrefs() {
   }
 }
 const ui = {
-  search: '', type: '', owner: prefs.owner ?? '', status: '', sort: prefs.sort ?? 'serie', vue: prefs.vue ?? 'etageres',
+  search: '', type: '', owner: prefs.owner ?? '', status: '', lu: '', sort: prefs.sort ?? 'serie', vue: prefs.vue ?? 'etageres',
   seriesFilter: 'toutes', task: null, check: null,
   // Une recherche par onglet : le filtre d'À acheter ne suit pas dans la Bibliothèque, et inversement.
   libSearch: '', buySearch: '',
@@ -1226,7 +1226,7 @@ function parseRoute(hash = location.hash) {
   const r = hash.match(/^#\/([a-z]*)(?:\?(.*))?$/);
   const query = Object.fromEntries(new URLSearchParams(r?.[2] ?? ''));
   // Paramètres inconnus (#/?owner=bob) : ignorés en silence.
-  for (const k of ['owner', 'type', 'status']) if (query[k] && cat.copies.length && !FILTERS[k].opts().some(([v]) => v === query[k])) delete query[k];
+  for (const k of ['owner', 'type', 'status', 'lu']) if (query[k] && cat.copies.length && !FILTERS[k].opts().some(([v]) => v === query[k])) delete query[k];
   if (query.sort && !SORTS[query.sort]) delete query.sort;
   if (query.vue && !['etageres', 'grille'].includes(query.vue)) delete query.vue;
   const kind = { '': 'home', series: 'serieslist', acheter: 'buy', collection: 'collection', scan: 'scan' }[r?.[1] ?? ''] ?? 'home';
@@ -1241,7 +1241,7 @@ function listHash(kind = 'home') {
   const q = new URLSearchParams();
   if (ui.search.trim()) q.set('q', ui.search.trim());
   if (kind === 'home') {
-    for (const k of ['owner', 'type', 'status']) if (ui[k]) q.set(k, ui[k]);
+    for (const k of ['owner', 'type', 'status', 'lu']) if (ui[k]) q.set(k, ui[k]);
     if (ui.sort !== (prefs.sort ?? 'serie')) q.set('sort', ui.sort);
     if (ui.vue !== 'etageres') q.set('vue', ui.vue);
   }
@@ -1301,7 +1301,7 @@ function onRoute({ replaced = false } = {}) {
     ui.libSearch = ui.search;
     if (!replaced) $('#q').value = ui.search; // adresse ouverte (lien, retour) : le champ suit
     if (route.kind === 'home') {
-      for (const k of ['owner', 'type', 'status']) ui[k] = route.query[k] ?? (k === 'owner' ? prefs.owner ?? '' : '');
+      for (const k of ['owner', 'type', 'status', 'lu']) ui[k] = route.query[k] ?? (k === 'owner' ? prefs.owner ?? '' : '');
       ui.sort = route.query.sort ?? prefs.sort ?? 'serie';
       ui.vue = route.query.vue ?? prefs.vue ?? 'etageres';
     }
@@ -1635,9 +1635,10 @@ function keep(c, ed) {
   if (ui.owner && c.owner !== ui.owner) return false;
   if (ui.status === 'non_verifie' ? c.edition_verified : ui.status && c.status !== ui.status) return false;
   if (ui.type && ed.book_type !== ui.type) return false;
+  if (ui.lu && !!readOf(ed.id) !== (ui.lu === 'lu')) return false;
   return true;
 }
-const filtered = () => !!(ui.type || ui.owner || ui.status);
+const filtered = () => !!(ui.type || ui.owner || ui.status || ui.lu);
 
 // --- Bibliothèque ---
 
@@ -1676,6 +1677,7 @@ const FILTERS = {
   type: { label: 'Type', all: 'Tous les types', opts: () => Object.entries(TYPES).filter(([k]) => cat.copies.some((c) => cat.editions.get(c.edition_id)?.book_type === k)) },
   owner: { label: 'Propriétaire', all: 'Tous les propriétaires', opts: () => [...users.map((u) => [u.name, ownerName(u.name)]), ['commun', 'Commun']] },
   status: { label: 'Statut', all: 'Tous statuts', opts: () => [...Object.entries(STATUS), ['non_verifie', 'Sans code-barre']] },
+  lu: { label: 'Lecture', all: 'Lus ou pas', opts: () => [['lu', 'Lus'], ['non_lu', 'Pas lus']] },
 };
 const filterLabel = (k) => FILTERS[k].opts().find(([v]) => v === ui[k])?.[1] ?? ui[k];
 
@@ -1969,6 +1971,7 @@ function bookCard({ ed, copies, entry }, ctx = '') {
     copies.length > 1 ? `<span class="pill">×${copies.length}</span>` : '',
     copies.some((c) => copyTags(c.notes).eo) ? '<span class="pill eo" title="Édition originale">EO</span>' : '',
     me && (multiOwners() || ui.owner) && !copies.some((c) => c.owner === me) && copies[0] ? `<span class="pill own">${ownerBadge(copies[0].owner)}</span>` : '',
+    readOf(ed.id) ? '<span class="pill read" title="Lu">✓</span>' : '',
   ].join('');
   return card({ attrs: `data-edition="${h(ed.id)}"`, cov: cover(ed), pills, title, sub });
 }
@@ -2218,8 +2221,9 @@ function renderSeriesPage(seriesId) {
     const num = nums ? `<span class="pill num">${h(nums)}</span>` : '';
     const own = t.copies.length > 1 ? `<span class="pill">×${t.copies.length}</span>` : '';
     const eo = t.copies.some((c) => copyTags(c.notes).eo) ? '<span class="pill eo">EO</span>' : '';
+    const lu = me && (edId ? readOf(edId) : (cat.linksByEntry.get(t.entry.id) ?? []).some((id) => cat.readMark(id, me))) ? '<span class="pill read" title="Lu">✓</span>' : '';
     const title = multi ? `Intégrale ${nums.replace('-', ' à ')}` : entryTitle(t.entry, s) || ed?.title || `Tome ${t.entry.number}`;
-    return card({ attrs: `data-tile="${h(t.entry.id)}"`, cls: `tile possede${t.entry.id === focusEntry ? ' focus' : ''}`, cov: cover(ed), pills: num + own + eo, title, sub: multi && !PROVISIONAL.test(ed?.title ?? '') ? h(ed?.title ?? '') : '' });
+    return card({ attrs: `data-tile="${h(t.entry.id)}"`, cls: `tile possede${t.entry.id === focusEntry ? ' focus' : ''}`, cov: cover(ed), pills: num + own + eo + lu, title, sub: multi && !PROVISIONAL.test(ed?.title ?? '') ? h(ed?.title ?? '') : '' });
   };
   const unplacedCard = (u) => card({ attrs: `data-open="${h(u.ed.id)}"`, cls: 'tile possede', cov: cover(u.ed), pills: u.kind === 'hs' ? '<span class="pill">HS</span>' : '', title: displayTitle(u.ed), sub: u.kind === 'hs' ? 'Hors-série' : u.kind === 'integrale' ? '<span class="tone-muted">tomes à préciser</span>' : regular.length ? '<span class="tone-muted">sans numéro</span>' : '' });
   const items = mapTiles(seriesId, st);
@@ -2704,6 +2708,12 @@ function renderBookPage(editionId) {
   const buyActions = viaOther.length ? '' : !mine
     ? `${entry && s && cat.isPublished(entry) ? `<button class="btn ${inBasket ? '' : 'primary'}" data-act="basket" aria-pressed="${!!inBasket}">${inBasket ? 'Dans le panier ✓' : 'Au panier'}</button>` : ''}${entry && s ? `<button class="btn" data-act="bought">Je l’ai acheté…</button>` : ''}`
     : needsPlace ? `<button class="btn primary" data-act="place">${cat.kindOf(entries[0], ed) === 'integrale' ? 'Indiquer les tomes contenus' : 'Indiquer son numéro de tome'}</button>` : '';
+  // Lu : pour soi. Un album lu dans son intégrale l'est aussi (pas de bouton à cocher en double).
+  const rm = readOf(ed.id);
+  const ownRead = me && cat.readMark(ed.id, me);
+  const readBtn = !me ? '' : rm && !ownRead
+    ? `<span class="read-note">✓ Lu dans ${h(displayTitle(cat.editions.get(rm.edition_id)))}</span>`
+    : `<button class="btn${rm ? ' is-read' : ''}" data-act="read" aria-pressed="${!!rm}" title="${rm ? 'Lu le ' + readDate(rm) + ' : toucher pour marquer pas lu' : 'Marquer comme lu'}">${rm ? '✓ Lu' : 'Marquer lu'}</button>`;
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
       ${copies.map((c, i) => `<button role="menuitem" data-edit-copy="${h(c.id)}">${h(copyLabel(c, i, copies))}</button>`).join('')}
       <button role="menuitem" data-act="edit">Corriger la fiche</button>
@@ -2769,7 +2779,7 @@ function renderBookPage(editionId) {
         ${editionLine}
         ${copiesHtml}
         ${!mine ? `<p class="price-line${oldOnly ? ' wrap' : ''}">${oldOnly ? h(oldEditionNote(ed)) : priceLine(ed, { ean: false })}</p>${ean && !oldOnly ? `<p class="ean-line">EAN <button class="ean" data-act="copy-ean" title="Copier l’EAN">${h(ean)}</button></p>` : ''}<p class="shop-line"><a class="link" href="${h(bookshopUrl(ed, entry, s))}" target="_blank" rel="noopener">Voir chez un libraire ↗</a></p>` : ''}
-        <div class="actions book-actions">${buyActions}${manage}</div>
+        <div class="actions book-actions">${buyActions}${readBtn}${manage}</div>
         ${!mine && others ? `<p class="others-line"><button class="link" data-act="editions">Autres éditions de ce tome (${others})</button></p>` : ''}
         <div class="meta">${chips}</div>
         ${techline}
@@ -2790,6 +2800,7 @@ function renderBookPage(editionId) {
     if (e.target.closest('[data-act=place]')) return openPlaceSheet(ed, entries[0].series_id);
     if (e.target.closest('[data-act=editions]')) return openEditionsSheet(entry, copies);
     if (e.target.closest('[data-act=copy-ean]')) return copyEan(ean);
+    if (e.target.closest('[data-act=read]')) return setRead(ed, !cat.readMark(ed.id, me));
     if (e.target.closest('[data-act=basket]')) {
       if (basket.has(entry.id)) basket.delete(entry.id);
       else basket.add(entry.id);
@@ -3422,8 +3433,11 @@ function renderCollection() {
     </section>
     <section class="panel">
       <h3>Cet appareil</h3>
+      <div class="dev-secs"><div class="dev-sec">
+      <h4 class="cap">Couvertures</h4>
       ${'caches' in window ? `<p><button class="link" id="keep-covers">Garder les couvertures hors ligne</button> <span class="sub" id="keep-covers-state">${coversKept != null ? `${coversKept} couvertures gardées` : ''}</span></p>` : ''}
       ${noCover ? `<p class="sub">${noCover} livre${noCover > 1 ? 's' : ''} sans couverture pour l’instant : le serveur les cherche en continu.</p>` : ''}
+      </div><div class="dev-sec">
       <h4 class="cap">Synchronisation</h4>
       <p>${me ? `Connecté : <b>${h(ownerName(me))}</b>` : 'Pas encore connecté'}</p>
       <p class="sub">${st.online ? 'Serveur joignable' : 'Serveur injoignable (hors ligne ou VPN coupé) : tout reste utilisable'}${ago != null ? ` · dernière synchro ${ago < 1 ? 'à l’instant' : `il y a ${ago} min`}` : ''}</p>
@@ -3431,12 +3445,15 @@ function renderCollection() {
       ${st.error ? `<p class="warn">${h(st.error)}</p>` : ''}
       ${st.needLogin ? `<p class="warn">Session expirée : les changements attendent sur cet appareil.</p>` : ''}
       <div class="actions">${st.needLogin ? `<button class="btn primary" id="do-login">Se reconnecter</button>` : ''}<button class="btn" id="do-sync">Synchroniser</button></div>
+      </div><div class="dev-sec">
       <h4 class="cap">Export</h4>
       <p class="sub">${filtered() ? 'La vue filtrée de la bibliothèque' : 'Toute la bibliothèque'} (${libraryItems().length} livres), fabriquée sur cet appareil.</p>
       <div class="actions"><button class="btn" data-export="csv">Tableur (CSV)</button><button class="btn" data-export="json" title="Toute la copie locale, pour une sauvegarde">Sauvegarde (JSON)</button></div>
+      </div><div class="dev-sec">
       <h4 class="cap">Journal des scans</h4>
       <p class="sub">Chaque code lu : quand, par qui, ce que l’app en a fait et la fiche qu’il désigne.</p>
       <div class="actions"><button class="btn" id="go-journal">Ouvrir le journal</button></div>
+      </div></div>
     </section>
     </div>`;
   $('#go-assoc')?.addEventListener('click', openConfirmSheet);
@@ -3522,6 +3539,22 @@ function openUnplacedSheet(unplaced) {
       else closeSheet();
     }
   };
+}
+
+/** Lu par la personne connectée (l'édition, ou tous ses tomes lus ailleurs) : la marque, ou null. */
+const readOf = (edId) => (me ? cat.readOf(edId, me) : null);
+const readDate = (m) => new Date(m.read_at).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
+
+/** Lu / pas lu pour la personne connectée, tout de suite à l'écran (hors ligne compris), puis envoyé. */
+async function setRead(ed, read) {
+  const now = Date.now();
+  const cur = cat.readMark(ed.id, me);
+  await store.putPending('read_mark', read
+    ? { id: cur?.id ?? `local-${me}-${ed.id}`, user: me, edition_id: ed.id, read_at: now, created_at: now, updated_at: now }
+    : { ...cur, deleted_at: now, updated_at: now });
+  await sync.queue({ kind: 'set_read', edition_id: ed.id, read, read_at: now });
+  await reload();
+  toast(read ? `« ${h(displayTitle(ed))} » : lu` : `« ${h(displayTitle(ed))} » : pas lu`, { label: 'Annuler', run: () => setRead(ed, !read) });
 }
 
 /** Livres possédés rangés dans une série sans numéro (intégrales, hors-séries, import incomplet). */

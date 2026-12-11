@@ -361,7 +361,14 @@ a { color: var(--accent); }
 /* auto-fit : les panneaux occupent toute la largeur ; start : un panneau court ne s’étire pas en grand cadre vide. */
 .panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; padding: 1rem; align-items: start; }
 /* Grand écran : trois panneaux sur toute la largeur (auto-fit garde une colonne vide, le résumé les occupant toutes). */
-@media (min-width: 1100px) { .panels { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+/* Grand écran : « À faire » et « Valeurs » côte à côte, « Cet appareil » sur toute la largeur, ses rubriques en colonnes. */
+@media (min-width: 1100px) {
+  .panels { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .panels > .panel:last-child { grid-column: 1 / -1; }
+  .dev-secs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 2rem; }
+  .dev-sec { display: flex; flex-direction: column; }
+  .dev-sec .actions { margin-top: auto; }
+}
 /* Deux colonnes : un dernier panneau seul sur sa ligne la prend toute (pas de demi-ligne vide). */
 @media (max-width: 1099px) { .panels > .panel:last-child:nth-child(even) { grid-column: 1 / -1; } }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: .3rem 1.1rem 1.1rem; }
@@ -853,6 +860,10 @@ body[data-view=scan] main { height: 100%; }
 @keyframes sk { to { opacity: .55; } }
 .pill.eo { left: 6px; right: auto; top: 6px; background: var(--accent); color: var(--accent-fg); }
 .pill.own { top: auto; bottom: 6px; right: 6px; background: none; padding: 0; backdrop-filter: none; }
+/* Lu : coche verte en bas à gauche de la couverture ; sur la fiche, le bouton passe au vert. */
+.pill.read { top: auto; bottom: 6px; left: 6px; right: auto; background: var(--ok); color: #fff; font-weight: 700; min-width: 20px; text-align: center; }
+.btn.is-read { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
+.read-note { align-self: center; color: var(--ok); font-size: .87rem; }
 .pill.own .owner { box-shadow: 0 0 0 2px rgb(0 0 0 / .6); }
 
 /* Page série : carte des tomes en pleine largeur */

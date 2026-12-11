@@ -2,8 +2,8 @@
 // Le téléphone garde tout : le verdict en magasin ne dépend jamais du réseau.
 
 const DB_NAME = 'tranche';
-const DB_VERSION = 1;
-export const TABLES = ['edition', 'contributor', 'edition_contributor', 'series', 'series_entry', 'series_entry_edition', 'copy'];
+const DB_VERSION = 2; // 2 : read_mark (livres lus)
+export const TABLES = ['edition', 'contributor', 'edition_contributor', 'series', 'series_entry', 'series_entry_edition', 'copy', 'read_mark'];
 
 let dbp;
 
@@ -26,14 +26,17 @@ function open() {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
-        for (const t of TABLES) db.createObjectStore(t, { keyPath: 'id' });
-        db.createObjectStore('meta');
-        db.createObjectStore('outbox', { keyPath: 'op_id' });
+        // Montée de version : seules les tables qui manquent sont créées (la copie locale et la file restent).
+        for (const t of TABLES) if (!db.objectStoreNames.contains(t)) db.createObjectStore(t, { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
+        if (!db.objectStoreNames.contains('outbox')) db.createObjectStore('outbox', { keyPath: 'op_id' });
       };
       req.onsuccess = () => {
         clearTimeout(timer);
         if (settled) return req.result.close();
         settled = true;
+        // Une version plus récente de l'app s'ouvre (autre onglet) : on lui laisse la place pour sa mise à niveau.
+        req.result.onversionchange = () => req.result.close();
         resolve(req.result);
       };
       req.onerror = req.onblocked = () => {

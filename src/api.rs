@@ -131,7 +131,7 @@ fn users(c: &Connection) -> Result<Vec<Value>> {
 
 /// Tables copiées sur les appareils pour le fonctionnement hors ligne.
 const SYNCED: &[&str] =
-    &["edition", "contributor", "edition_contributor", "series", "series_entry", "series_entry_edition", "copy"];
+    &["edition", "contributor", "edition_contributor", "series", "series_entry", "series_entry_edition", "copy", "read_mark"];
 
 fn rows_as_json(c: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<Value>> {
     let mut st = c.prepare(sql)?;
@@ -245,6 +245,7 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
             "delete_series" => delete_series(&tx, &op)?,
             "place_edition" => place_edition(&tx, &op)?,
             "scan" => record_scan(&tx, &op, &device, &user)?,
+            "set_read" => set_read(&tx, &op, &user)?,
             other => bail!("opération inconnue « {other} »"),
         };
         tx.execute(
@@ -378,6 +379,13 @@ fn confirm_copy_to(c: &Connection, copy_id: &str, new_edition: &str, verified: b
             rusqlite::params![new_edition, old_edition, now],
         )?;
         inherit_blank(c, &old_edition, &new_edition, now)?;
+        // Lu sur l'ancienne édition : lu sur la nouvelle aussi (confirmer un livre ne le rend pas « pas lu »).
+        c.execute(
+            "INSERT INTO read_mark (id, user, edition_id, read_at, created_at, updated_at)
+             SELECT lower(hex(randomblob(16))), user, ?2, read_at, ?3, ?3 FROM read_mark WHERE edition_id = ?1 AND deleted_at IS NULL
+             ON CONFLICT (user, edition_id) DO NOTHING",
+            rusqlite::params![old_edition, new_edition, now],
+        )?;
         let mut links = c.prepare("SELECT entry_id FROM series_entry_edition WHERE edition_id = ?1 AND deleted_at IS NULL")?;
         let entries: Vec<String> = links.query_map([&old_edition], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         for e in &entries {
@@ -460,6 +468,27 @@ pub fn merge_imported(c: &Connection, copy_id: &str) -> Result<Option<String>> {
     c.execute("UPDATE copy SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", rusqlite::params![copy_id, now])?;
     confirm_copy_to(c, &old, &edition, true)?;
     Ok(Some(old))
+}
+
+/// Lu / pas lu, pour la personne connectée. Pas lu efface la marque (supprimée, pour que la synchro la propage).
+fn set_read(c: &Connection, op: &Value, user: &str) -> Result<Value> {
+    let edition_id = op["edition_id"].as_str().ok_or_else(|| anyhow!("edition_id manquant"))?;
+    let read = op["read"].as_bool().unwrap_or(true);
+    let now = db::now_ms();
+    if read {
+        let at = op["read_at"].as_i64().unwrap_or(now);
+        c.execute(
+            "INSERT INTO read_mark (id, user, edition_id, read_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT (user, edition_id) DO UPDATE SET read_at = excluded.read_at, deleted_at = NULL, updated_at = excluded.updated_at",
+            rusqlite::params![db::new_id(), user, edition_id, at, now],
+        )?;
+    } else {
+        c.execute(
+            "UPDATE read_mark SET deleted_at = ?3, updated_at = ?3 WHERE user = ?1 AND edition_id = ?2 AND deleted_at IS NULL",
+            rusqlite::params![user, edition_id, now],
+        )?;
+    }
+    Ok(json!({ "edition_id": edition_id, "read": read }))
 }
 
 fn update_copy(c: &Connection, op: &Value) -> Result<Value> {
@@ -1007,6 +1036,37 @@ mod tests {
             .query_row("SELECT EXISTS (SELECT 1 FROM series_entry_edition WHERE entry_id = ?1 AND edition_id = ?2 AND deleted_at IS NULL)", [&t1, &ed1], |r| r.get(0))
             .unwrap();
         assert!(!linked_t1);
+    }
+
+    /// Lu, pas lu, relu : une seule marque par personne et par édition ; celle des autres ne bouge pas.
+    #[test]
+    fn read_marks() {
+        let c = base();
+        db::declare_user(&c, "bob", "Bob").unwrap();
+        let ed = edition(&c, None, "OPA");
+        set_read(&c, &json!({ "edition_id": ed, "read_at": 5 }), "alice").unwrap();
+        set_read(&c, &json!({ "edition_id": ed }), "bob").unwrap();
+        set_read(&c, &json!({ "edition_id": ed, "read": false }), "alice").unwrap();
+        let live = |u: &str| -> i64 {
+            c.query_row("SELECT count(*) FROM read_mark WHERE user = ?1 AND deleted_at IS NULL", [u], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((live("alice"), live("bob")), (0, 1));
+        set_read(&c, &json!({ "edition_id": ed, "read_at": 9 }), "alice").unwrap();
+        let (n, at): (i64, i64) = c.query_row("SELECT count(*), max(read_at) FROM read_mark WHERE user = 'alice'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((n, at), (1, 9));
+    }
+
+    /// Un livre lu puis confirmé par son code-barre (autre édition) reste lu.
+    #[test]
+    fn read_mark_follows_confirmation() {
+        let c = base();
+        let old = edition(&c, None, "OPA");
+        c.execute("INSERT INTO copy (id, edition_id, owner, status, edition_verified, created_at, updated_at) VALUES ('k', ?1, 'alice', 'possede', 0, 0, 0)", [&old]).unwrap();
+        set_read(&c, &json!({ "edition_id": old }), "alice").unwrap();
+        let r = confirm_copy(&c, &json!({ "copy_id": "k" }), Some("9782803612345")).unwrap();
+        let new = r["edition_id"].as_str().unwrap();
+        let n: i64 = c.query_row("SELECT count(*) FROM read_mark WHERE edition_id = ?1 AND user = 'alice' AND deleted_at IS NULL", [new], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]
