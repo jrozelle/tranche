@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=24';
-import * as sync from './sync.js?v=24';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=24';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=24';
+import * as store from './store.js?v=25';
+import * as sync from './sync.js?v=25';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=25';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=25';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -420,11 +420,23 @@ function setMode(m) {
   updateInventoryBar();
 }
 
+/** Journal des scans (serveur) : le code lu, ce que l'app en a fait, l'exemplaire touché. */
+function logScan(code, verdict, { detail = null, copyId = null, scanMode = mode } = {}) {
+  sync.queue({ kind: 'scan', code, verdict, mode: scanMode, scanned_at: Date.now(), isbn: isbn13(code), detail, copy_id: copyId });
+}
+
+/** « T.32 · Astérix et la rentrée gauloise » : le livre d'un exemplaire, pour le journal. */
+function bookLabel(copy) {
+  const ed = cat.editions.get(copy?.edition_id);
+  const en = ed && cat.entriesOf(ed.id)[0];
+  return `${en && /^\d/.test(en.number ?? '') ? `T.${en.number} · ` : ''}${ed?.title ?? '?'}`;
+}
+
 function onCode(code) {
   if (assoc) return assocScan(code);
   const v = cat.verdict(code);
-  if (v.kind !== 'invalid') sync.queue({ kind: 'scan', code, verdict: v.kind, mode, scanned_at: Date.now(), isbn: v.isbn });
   if (mode === 'inventaire') return inventoryScan(code, v);
+  if (v.kind !== 'invalid') logScan(code, v.kind);
   feedback(v.kind);
   if (v.kind === 'invalid') {
     toast(`Ce code n'est pas un ISBN (${h(code)})`);
@@ -582,6 +594,7 @@ async function assocScan(code, force = false) {
       const ed = cat.editions.get(c.edition_id);
       const en = cat.entriesOf(ed.id)[0];
       feedback('unknown');
+      logScan(code, 'question', { scanMode: 'associer', copyId: c.id, detail: `introuvable : est-ce ${bookLabel(c)} ?` });
       openSheet(`<h2>Livre introuvable</h2>
         <p>Ce code-barre n’est dans aucun catalogue${sync.state.online ? '' : ' (hors ligne)'}. Est-ce bien <b>${en && /^\d/.test(en.number ?? '') ? `T.${h(en.number)} · ` : ''}${h(ed.title)}</b> ?</p>
         <div class="actions"><button class="btn primary" data-a="yes">Oui, lui associer ce code</button><button class="btn" data-a="no">Non, rescanner</button></div>`);
@@ -624,6 +637,7 @@ async function assocScan(code, force = false) {
         // Tome marqué manquant mais présent sur l'étagère : le vrai sens de la situation, c'est « je l'ai ».
         const absent = !cat.copiesOfEntry(sameSeries.id).length;
         // Ce tome a déjà reçu un code pendant cette file : l'un des deux scans s'est trompé de livre.
+        logScan(code, 'question', { scanMode: 'associer', copyId: c.id, detail: `code du ${lab(sameSeries, v.edition)}, livre affiché : ${bookLabel(c)}` });
         const twice = assoc.done.some((d) => cat.entriesOf(cat.copies.find((x) => x.id === d.copyId)?.edition_id).some((e) => e.id === sameSeries.id));
         openSheet(absent
           ? `<h2>Le ${h(lab(sameSeries, v.edition))} n’est pas dans la bibliothèque</h2>
@@ -657,6 +671,7 @@ async function assocScan(code, force = false) {
   if (!force && v.edition && mySeries.length && itsSeries.length && !itsSeries.some((x) => mySeries.includes(x))) {
     scanner?.pause();
     feedback('unknown');
+    logScan(code, 'question', { scanMode: 'associer', copyId: c.id, detail: `code de « ${v.edition.title} », autre série que ${bookLabel(c)}` });
     openSheet(`<h2>Ce n'est pas le même livre ?</h2>
       <p>Ce code-barre est celui de <b>${h(v.edition.title)}</b>${v.entry ? ` (${h(seriesLabel(v.entry))})` : ''}, pas de <b>${h(ed.title)}</b>.</p>
       <div class="actions"><button class="btn" data-a="no">Non, rescanner</button><button class="btn primary" data-a="yes">Associer quand même</button></div>`);
@@ -673,6 +688,7 @@ async function assocScan(code, force = false) {
   if (!force && !assoc.single && v.edition && !itsSeries.length && !sameBook(v.edition, c)) {
     scanner?.pause();
     feedback('unknown');
+    logScan(code, 'question', { scanMode: 'associer', copyId: c.id, detail: `code de « ${v.edition.title} », livre affiché : ${bookLabel(c)}` });
     openSheet(`<h2>Ce n'est pas le même livre ?</h2>
       <p>Ce code-barre est celui de <b>${h(v.edition.title)}</b>. L’associer quand même à <b>${h(ed.title)}</b> ?</p>
       <div class="actions"><button class="btn primary" data-a="no">Non, rescanner</button><button class="btn" data-a="yes">Associer quand même</button></div>`);
@@ -689,6 +705,7 @@ async function assocScan(code, force = false) {
   await store.putPending('copy', { ...c, edition_verified: 1, updated_at: Date.now() });
   await sync.queue({ kind: 'confirm_copy', copy_id: c.id, isbn });
   assoc.done.push({ copyId: c.id, isbn });
+  logScan(code, 'associe', { scanMode: 'associer', copyId: c.id, detail: `${force ? 'associé malgré l’avertissement à ' : 'associé à '}${bookLabel(c)}` });
   feedback('owned');
   toast(tomeTxt ? `${h(tomeTxt)} reconnu : code associé` : `Code-barre associé à « ${h(ed.title)} »`, {
     label: 'Annuler',
@@ -1060,6 +1077,10 @@ async function inventoryScan(code, v) {
     feedback('owned');
   }
   inventory.push(item);
+  logScan(code, v.kind, {
+    copyId: item.copyId ?? null,
+    detail: { confirme: 'livre importé confirmé', deja: 'déjà dans la bibliothèque', ajoute: 'ajouté', attente: 'ajouté, fiche cherchée en ligne' }[item.what],
+  });
   updateInventoryBar();
 }
 
@@ -3375,9 +3396,13 @@ function renderCollection() {
       <h4 class="cap">Export</h4>
       <p class="sub">${filtered() ? 'La vue filtrée de la bibliothèque' : 'Toute la bibliothèque'} (${libraryItems().length} livres), fabriquée sur cet appareil.</p>
       <div class="actions"><button class="btn" data-export="csv">Tableur (CSV)</button><button class="btn" data-export="json" title="Toute la copie locale, pour une sauvegarde">Sauvegarde (JSON)</button></div>
+      <h4 class="cap">Journal des scans</h4>
+      <p class="sub">Chaque code lu : quand, par qui, ce que l’app en a fait et la fiche qu’il désigne.</p>
+      <div class="actions"><button class="btn" id="go-journal">Ouvrir le journal</button></div>
     </section>
     </div>`;
   $('#go-assoc')?.addEventListener('click', openConfirmSheet);
+  $('#go-journal')?.addEventListener('click', () => openJournal());
   $('#keep-covers')?.addEventListener('click', keepCoversOffline);
   $('#go-drafts')?.addEventListener('click', () => {
     const id = [...new Set(cat.copies.filter((c) => !me || c.owner === me).map((c) => c.edition_id))].find((x) => PROVISIONAL.test(cat.editions.get(x)?.title ?? ''));
@@ -3390,6 +3415,51 @@ function renderCollection() {
   };
   $('#do-login')?.addEventListener('click', sync.login);
   for (const b of $$('[data-export]', el)) b.onclick = () => (b.dataset.export === 'csv' ? exportCsv(libraryItems()) : exportJson());
+}
+
+const SCAN_MODES = { verifier: 'Vérifier', ajouter: 'Ajouter', inventaire: 'Rafale', associer: 'Association' };
+const SCAN_VERDICTS = {
+  owned: 'déjà là', owned_other: 'autre édition', upcoming: 'à paraître', missing: 'tome manquant', unknown: 'inconnu',
+  unknown_known: 'pas dans la bibliothèque', associe: 'associé', question: 'question posée',
+};
+
+/** Journal des scans (serveur, 200 par page) : ouvrir une ligne ouvre la fiche du code. */
+async function openJournal() {
+  openSheet('<h2>Journal des scans</h2><p class="sub" id="journal-state">Chargement…</p><ul class="list journal"></ul>');
+  const list = $('#sheet .journal');
+  let before = null, day = '';
+  const more = async () => {
+    let rows;
+    try {
+      rows = (await (await sync.api(`/api/scans${before ? `?before=${before}` : ''}`, { timeout: 15000 })).json()).scans;
+    } catch {
+      $('#journal-state').textContent = 'Serveur injoignable : le journal se lit en ligne.';
+      return;
+    }
+    $('#sheet .journal-more')?.remove();
+    $('#journal-state').textContent = rows.length || before ? '' : 'Aucun scan enregistré pour l’instant.';
+    for (const r of rows) {
+      const at = new Date(r.scanned_at);
+      const d = at.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+      if (d !== day) list.insertAdjacentHTML('beforeend', `<li class="journal-day">${h((day = d).charAt(0).toUpperCase() + d.slice(1))}</li>`);
+      const ed = cat.editions.get(r.edition_id);
+      const title = r.title ?? 'Introuvable dans les catalogues';
+      list.insertAdjacentHTML('beforeend', `<li ${r.edition_id ? `data-ed="${h(r.edition_id)}"` : ''}>${ed ? cover(ed, 'small') : ''}<div>
+        <b>${h(title)}</b><div class="sub">${r.series ? `${h(r.series)} · ` : ''}${h(r.code)}</div>
+        <div class="sub">${at.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} · ${h(SCAN_MODES[r.mode] ?? r.mode)} · ${h(SCAN_VERDICTS[r.verdict] ?? r.verdict)}${r.user ? ` · ${h(ownerName(r.user))}` : ''}</div>
+        ${r.detail ? `<div class="sub">${h(r.detail)}</div>` : ''}</div></li>`);
+    }
+    if (rows.length === 200) {
+      before = rows[rows.length - 1].scanned_at;
+      list.insertAdjacentHTML('afterend', '<div class="actions journal-more"><button class="btn">Plus anciens</button></div>');
+      $('#sheet .journal-more button').onclick = more;
+    }
+  };
+  $('#sheet').onclick = (e) => {
+    const li = e.target.closest('[data-ed]');
+    if (li) openBook(li.dataset.ed);
+  };
+  await more();
 }
 
 /** « À ranger » : chaque livre avec son formulaire (intégrale : les tomes contenus). */

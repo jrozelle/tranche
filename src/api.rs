@@ -86,6 +86,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sync", get(sync))
         .route("/api/ops", post(ops))
         .route("/api/lookup/{code}", get(lookup))
+        .route("/api/scans", get(scans))
         .route("/api/series/{id}/refresh", post(refresh_series))
         .route("/api/export.json", get(export_json))
         .route("/api/export.csv", get(export_csv))
@@ -271,7 +272,7 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
             "merge_series" => merge_series(&tx, &op)?,
             "delete_series" => delete_series(&tx, &op)?,
             "place_edition" => place_edition(&tx, &op)?,
-            "scan" => record_scan(&tx, &op, &device)?,
+            "scan" => record_scan(&tx, &op, &device, &user)?,
             other => bail!("opération inconnue « {other} »"),
         };
         tx.execute(
@@ -770,11 +771,11 @@ pub fn reconcile_titles(c: &Connection) -> Result<Vec<String>> {
     Ok(done)
 }
 
-fn record_scan(c: &Connection, op: &Value, device: &str) -> Result<Value> {
+fn record_scan(c: &Connection, op: &Value, device: &str, user: &str) -> Result<Value> {
     let now = db::now_ms();
     c.execute(
-        "INSERT INTO scan_event (id, code, verdict, mode, device_id, scanned_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO scan_event (id, code, verdict, mode, device_id, scanned_at, created_at, updated_at, user, copy_id, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10) ON CONFLICT (id) DO NOTHING",
         rusqlite::params![
             op["op_id"].as_str(),
             op["code"].as_str().unwrap_or(""),
@@ -782,10 +783,45 @@ fn record_scan(c: &Connection, op: &Value, device: &str) -> Result<Value> {
             op["mode"].as_str().unwrap_or(""),
             device,
             op["scanned_at"].as_i64().unwrap_or(now),
-            now
+            now,
+            user,
+            op["copy_id"].as_str(),
+            op["detail"].as_str().map(|d| d.chars().take(300).collect::<String>()),
         ],
     )?;
     Ok(Value::Null)
+}
+
+#[derive(Deserialize)]
+struct ScansQuery {
+    before: Option<i64>,
+}
+
+/// Journal des scans, du plus récent au plus ancien (200 par page) : le code, quand, qui, ce que l'app en a
+/// fait, et la fiche qu'il désigne aujourd'hui.
+async fn scans(_auth: Auth, State(st): State<AppState>, Query(q): Query<ScansQuery>) -> ApiResult<Json<Value>> {
+    let before = q.before.unwrap_or(i64::MAX);
+    let rows = resolve::with_db(&st.db, move |c| journal(c, before)).await?;
+    Ok(Json(json!({ "scans": rows })))
+}
+
+fn journal(c: &Connection, before: i64) -> Result<Vec<Value>> {
+    rows_as_json(
+        c,
+        "SELECT s.id, s.code, s.verdict, s.mode, s.user, s.scanned_at, s.detail, s.copy_id,
+                ed.id AS edition_id, ed.title, ed.cover_path,
+                (SELECT sr.name || CASE WHEN se.out_of_numbering = 0 AND se.number IS NOT NULL THEN ' · T.' || se.number ELSE '' END
+                   FROM series_entry_edition l
+                   JOIN series_entry se ON se.id = l.entry_id AND se.deleted_at IS NULL
+                   JOIN series sr ON sr.id = se.series_id
+                  WHERE l.edition_id = ed.id AND l.deleted_at IS NULL LIMIT 1) AS series
+           FROM scan_event s
+           LEFT JOIN copy k ON k.id = s.copy_id
+           LEFT JOIN edition ed ON ed.id = COALESCE((SELECT id FROM edition WHERE isbn13 = s.code AND deleted_at IS NULL), k.edition_id)
+          WHERE s.deleted_at IS NULL AND s.scanned_at < ?1
+          ORDER BY s.scanned_at DESC LIMIT 200",
+        &[&before],
+    )
 }
 
 /// Recherche en ligne d'un code lu, pour le verdict « inconnu » quand le réseau le permet.
@@ -1057,6 +1093,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!((title.as_str(), n), ("Silent Jenny", 1));
+    }
+
+    /// Journal : un scan d'association garde qui, l'exemplaire et le détail, et montre la fiche du code.
+    #[test]
+    fn journal_lists_scans() {
+        let c = base();
+        let s = db::ensure_series(&c, "Largo Winch", "bd").unwrap();
+        let t3 = db::ensure_entry(&c, &s, Some("3"), Some("OPA"), false).unwrap();
+        let ed = edition(&c, Some("9782803612345"), "OPA");
+        db::link_entry_edition(&c, &t3, &ed).unwrap();
+        record_scan(&c, &json!({ "op_id": "a", "code": "9782803612345", "verdict": "associe", "mode": "associer", "scanned_at": 10, "copy_id": "k", "detail": "associé au T.3" }), "tel", "alice").unwrap();
+        record_scan(&c, &json!({ "op_id": "b", "code": "9782000000001", "verdict": "unknown", "mode": "verifier", "scanned_at": 20 }), "tel", "alice").unwrap();
+        let rows = journal(&c, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["code"], "9782000000001");
+        assert!(rows[0]["title"].is_null());
+        assert_eq!(rows[1]["title"], "OPA");
+        assert_eq!(rows[1]["series"], "Largo Winch · T.3");
+        assert_eq!(rows[1]["user"], "alice");
+        assert_eq!(rows[1]["detail"], "associé au T.3");
+        assert_eq!(journal(&c, 20).unwrap().len(), 1);
     }
 
     #[test]

@@ -334,6 +334,10 @@ a { color: var(--accent); }
 .list li:hover { background: var(--surface); }
 .list li > div { flex: 1; min-width: 0; }
 .list li b { font-weight: 600; }
+/* Journal des scans : un intertitre par jour, lignes sans lien quand le code n'a pas de fiche. */
+.list li.journal-day { display: block; min-height: 0; padding: .9rem 0 .3rem; font-size: .8rem; font-weight: 600; color: var(--muted); background: none; cursor: default; }
+.journal li:not([data-ed]) { cursor: default; }
+.journal li:not([data-ed]):hover { background: none; }
 .list li.missing .cover { opacity: .45; filter: grayscale(1); }
 .miss-tag { background: color-mix(in srgb, var(--missing) 16%, transparent); color: var(--missing); border-color: transparent; font-weight: 600; white-space: nowrap; }
 .series-hits { display: flex; flex-wrap: wrap; gap: .5rem; padding: .4rem 1rem 1rem; }
