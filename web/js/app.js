@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=25';
-import * as sync from './sync.js?v=25';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=25';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=25';
+import * as store from './store.js?v=26';
+import * as sync from './sync.js?v=26';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=26';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=26';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -510,7 +510,10 @@ function renderAssocBar() {
   const entry = cat.entriesOf(ed.id)[0];
   const left = assoc.ids.filter((id) => !assoc.done.some((d) => d.copyId === id)).length;
   // Ordinateur : une douchette USB (ou la saisie de l'ISBN) plutôt que la webcam, qui ne lit pas les codes-barres.
-  const typed = finePointer() ? `<form class="assoc-type"><input name="code" inputmode="numeric" autocomplete="off" placeholder="Code-barre : douchette ou saisie, puis Entrée" aria-label="Code-barre de ce livre"></form>` : '';
+  // Téléphone : livre sans code-barre (vieille édition, étiquette arrachée) → l'ISBN imprimé dedans, tapé à la main.
+  const typed = finePointer()
+    ? `<form class="assoc-type"><input name="code" inputmode="numeric" autocomplete="off" placeholder="Code-barre : douchette ou saisie, puis Entrée" aria-label="Code-barre de ce livre"></form>`
+    : `<button class="link assoc-type-open" data-a="type">Pas de code-barre ? Taper l’ISBN</button><form class="assoc-type" hidden><input name="code" inputmode="numeric" enterkeyhint="done" autocomplete="off" placeholder="ISBN (13 chiffres)" aria-label="ISBN de ce livre"></form>`;
   bar.innerHTML = `<button class="assoc-pick" data-a="pick" aria-label="Choisir le livre à scanner">${cover(ed, 'small')}</button><div class="grow" data-a="pick"><span class="hint">${assoc.single ? 'Scanner le code-barre de' : `Livre ${assoc.i + 1} sur ${assoc.ids.length}${assoc.done.length ? ` · ${left} restant${left > 1 ? 's' : ''}` : ''}`}</span>
       <b>${entry && !entry.out_of_numbering && /^\d/.test(entry.number ?? '') ? `T.${h(entry.number)} · ` : ''}${h(ed.title)}</b><span class="sub">${h(entry ? (!entry.out_of_numbering && /^\d/.test(entry.number ?? '') ? cat.series.get(entry.series_id)?.name ?? '' : seriesLabel(entry, ed)) : authorsLine(ed.id))}${assoc.single ? '' : ' · <u>changer</u>'}</span></div>
     <div class="assoc-act">${assoc.single ? '' : '<button class="btn" data-a="skip">Passer</button>'}<button class="btn" data-a="stop">${assoc.single ? 'Annuler' : 'Terminer'}</button></div>${typed}`;
@@ -520,13 +523,24 @@ function renderAssocBar() {
       e.preventDefault();
       const v = form.code.value.trim();
       form.code.value = '';
+      if (!finePointer()) form.code.blur(); // referme le clavier du téléphone
       if (v) assocScan(v);
     };
-    requestAnimationFrame(() => form.code.focus({ preventScroll: true }));
+    if (!form.hidden) requestAnimationFrame(() => form.code.focus({ preventScroll: true }));
+    // Saisie au clavier : la caméra attend, pour ne pas associer un autre livre visé entre-temps.
+    form.code.onblur = () => {
+      if (!form.hidden && !form.code.value.trim() && $('#sheet').hidden) scanner?.pause(false);
+    };
   }
   bar.onclick = (e) => {
     if (e.target.closest('.assoc-type')) return;
     const a = e.target.closest('[data-a]')?.dataset.a;
+    if (a === 'type' && form) {
+      scanner?.pause();
+      form.hidden = false;
+      e.target.closest('[data-a]').hidden = true;
+      form.code.focus();
+    }
     if (a === 'skip') nextAssoc();
     if (a === 'pick' && !assoc.single) pickAssoc();
     if (a === 'stop') endAssoc(true);
@@ -3711,7 +3725,16 @@ async function boot() {
   window.addEventListener('hashchange', () => onRoute());
   for (const b of $$('.segmented button')) b.onclick = () => setMode(b.dataset.mode);
   $('#inventory-bar').addEventListener('click', (e) => e.stopPropagation());
-  $('#manual').onclick = openManual;
+  $('#manual').onclick = () => {
+    // Confirmation en cours : l'ISBN tapé va au livre affiché, pas à la recherche.
+    if (assoc) {
+      const open = $('#assoc-bar [data-a="type"]');
+      if (open && !open.hidden) open.click();
+      else $('.assoc-type input')?.focus();
+      return;
+    }
+    openManual();
+  };
   $('#torch').onclick = async () => $('#torch').classList.toggle('on', await scanner.toggleTorch());
   // Recherche unique.
   const q = $('#q');
