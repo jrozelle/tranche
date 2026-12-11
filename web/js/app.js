@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=34';
-import * as sync from './sync.js?v=34';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=34';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=34';
+import * as store from './store.js?v=35';
+import * as sync from './sync.js?v=35';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=35';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=35';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1547,6 +1547,7 @@ const LEGEND = {
   manque: '<i class="lg st-manque"></i>manque',
   inconnu: '<i class="lg st-inconnu"></i>inconnu du catalogue',
   a_paraitre: '<i class="lg st-a-paraitre"></i>à paraître',
+  attente: '<i class="lg st-attente"></i>en attente de l’intégrale',
   doute: '<i class="lg st-doute">?</i>à vérifier (intégrale)',
   coche: '<i class="lg st-coche">+</i>coché, sera ajouté',
 };
@@ -1560,9 +1561,9 @@ function legend(states) {
 /** Classe d'état d'une tuile de série. */
 function stClass(t) {
   if (t.state === 'possede') return t.inIntegrale && !t.single ? 'st-integrale' : 'st-possede';
-  return t.state === 'a_paraitre' ? 'st-a-paraitre' : 'st-manque';
+  return t.state === 'a_paraitre' ? 'st-a-paraitre' : t.state === 'attente' ? 'st-attente' : 'st-manque';
 }
-const ST_KEY = { 'st-possede': 'possede', 'st-integrale': 'integrale', 'st-manque': 'manque', 'st-a-paraitre': 'a_paraitre', 'st-inconnu': 'inconnu' };
+const ST_KEY = { 'st-possede': 'possede', 'st-integrale': 'integrale', 'st-manque': 'manque', 'st-a-paraitre': 'a_paraitre', 'st-attente': 'attente', 'st-inconnu': 'inconnu' };
 
 /** Carte verdict : la réponse à « est-ce qu'on l'a ? », la même partout (recherche, séries, scanner). */
 function verdictCard(v, a = null) {
@@ -1882,9 +1883,10 @@ function renderLibraryResults() {
       <div class="strip-wrap"><button class="strip-nav prev" aria-label="Précédents" tabindex="-1">‹</button><div class="strip"${attrs.replace('data-sid', 'data-strip')}>${list}</div><button class="strip-nav next" aria-label="Suivants" tabindex="-1">›</button></div></section>`;
   const fresh = !filtered() ? freshForMe() : [];
   const recentShelf = (fresh.length
-    ? shelfOf('<h2>Le nouveau tome de ta série est sorti</h2>', fresh.map(({ entry, ed, s }) => card({
+    ? shelfOf('<h2>Le nouveau tome de ta série est sorti</h2>', fresh.map(({ entry, ed, s, integ }) => card({
       attrs: `data-edition="${h(ed.id)}"`, cls: 'fresh', cov: cover(ed), pills: '<span class="pill new">Nouveau</span>',
-      title: entryTitle(entry, s) || ed.title, sub: h(`${s.name} · T.${entry.number}`),
+      title: integ ? displayTitle(ed) : entryTitle(entry, s) || ed.title,
+      sub: h(integ ? `${s.name} · Intégrale${numbersIn(ed.id, s.id) ? ` ${numbersIn(ed.id, s.id)}` : ''}` : `${s.name} · T.${entry.number}`),
     })).join(''))
     : '') + (recent.length >= 4 && !filtered() && ui.sort !== 'recent'
     ? shelfOf('<h2>Ajoutés récemment</h2>', recent.map((x) => bookCard(x)).join(''))
@@ -2256,7 +2258,7 @@ function renderSeriesPage(seriesId) {
   // Résumé « Manquent : 6, 7, 9–24 » : inutile quand la phrase d'état le dit déjà ou que la liste est ouverte dessous.
   const sum = missing.length <= 1 || missOpen ? '' : mapSummary(items, st);
   // Légende : seulement pour les états rares (le plein et le vide se lisent sans).
-  const rare = new Set([...states].filter((k) => ['integrale', 'a_paraitre', 'doute', 'inconnu', 'coche'].includes(k)));
+  const rare = new Set([...states].filter((k) => ['integrale', 'a_paraitre', 'attente', 'doute', 'inconnu', 'coche'].includes(k)));
   const map = items.length
     ? `<section class="map-wrap${items.length > 30 ? ' foldable' : ''}${checking ? ' checking' : ''}">
         ${sum ? `<p class="map-sum">${h(sum)}</p>` : ''}
@@ -2287,6 +2289,13 @@ function renderSeriesPage(seriesId) {
     ? `<details class="sec-fold miss-fold"${missOpen ? ' open' : ''}><summary><h2 class="sec">Manquants <span class="sub">${missing.length}${s.followed ? '' : ' · série non complétée'}${budgetC ? ` · budget ≈ ${euros(budgetC)}` : ''}</span></h2></summary>
         ${nCopy || basketable.length ? `<p class="miss-tools">${basketable.length > 1 ? `<button class="btn small${allIn ? '' : ' primary'}" data-a="basket-all" aria-pressed="${!!allIn}">${allIn ? 'Tout est au panier ✓' : `Tout au panier (${basketable.length})`}</button>` : ''}${nCopy ? `<button class="btn small" data-a="copy-missing">Copier ces ${nCopy} tome${nCopy > 1 ? 's' : ''}</button>` : ''}</p>` : ''}
         <ul class="list cols">${missing.map(missingRow).join('')}</ul></details>`
+    : '';
+  // Série en intégrales : les tomes qu'on attend, et les intégrales connues qui les contiennent.
+  const ints = st.waiting.length ? cat.integralesFor(seriesId) : [];
+  const waitingHtml = st.waiting.length
+    ? `<h2 class="sec">En attente de l’intégrale <span class="sub">T.${h(numRanges(st.waiting.map((t) => Number(t.entry.number))).join(', '))}</span></h2>
+      ${ints.length ? `<ul class="list cols">${ints.map(({ ed, entries }) => `<li data-edition="${h(ed.id)}">${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${numbersIn(ed.id, seriesId) ? `tomes ${h(numbersIn(ed.id, seriesId))} · ` : ''}${priceLine(ed, { ean: false })}</div></div><span class="state-tag st-manque">Disponible</span></li>`).join('')}</ul>`
+        : '<p class="sub pad-l">Aucune intégrale connue pour ces tomes : elle apparaîtra ici, et en tête de la Bibliothèque si vous avez tout lu.</p>'}`
     : '';
   const holder = st.holders[0];
   // Une seule mention de l'intégrale non rangée : la phrase d'état, avec son bouton.
@@ -2324,6 +2333,7 @@ function renderSeriesPage(seriesId) {
     ${map}
     ${unverified.length ? `<p class="todo-line">${unverified.length} édition${unverified.length > 1 ? 's' : ''} à confirmer <button class="link" data-a="assoc">Scanner</button></p>` : ''}
     ${missingHtml}
+    ${waitingHtml}
     ${numbered.length + nInt ? `<h2 class="sec">Dans la bibliothèque <span class="sub">${numbered.length + nInt} livre${numbered.length + nInt > 1 ? 's' : ''}${nInt ? ` (dont ${nInt} intégrale${nInt > 1 ? 's' : ''})` : ''}</span></h2><div class="grid">${numbered.map(tileCard).join('')}${integrales.map(tileCard).join('')}${unplacedInt.map(unplacedCard).join('')}</div>` : ''}
     ${noNumber.length ? `<h2 class="sec">${regular.length ? 'Sans numéro' : 'Dans la bibliothèque'} <span class="sub">${noNumber.length}</span></h2><div class="grid">${noNumber.map(unplacedCard).join('')}</div>` : ''}
     ${hsList.length ? `<h2 class="sec">Hors-séries <span class="sub">${hsList.length}</span></h2><div class="grid">${hsList.map(unplacedCard).join('')}</div>` : ''}
@@ -2331,6 +2341,7 @@ function renderSeriesPage(seriesId) {
     ${siblings.length ? `<h2 class="sec">Dans le même univers</h2><div class="grid">${siblings.map(seriesCard).join('')}</div>` : ''}
     <details class="settings" id="series-settings"><summary>Réglages de la série</summary>
       <label class="switch-row"><input type="checkbox" role="switch" data-act="follow" ${s.followed ? 'checked' : ''}><span><b>Compléter cette série</b><span class="hint">Ses tomes manquants apparaissent dans « À acheter » et au scanner.</span></span></label>
+      <label class="switch-row"><input type="checkbox" role="switch" data-act="collect" ${s.collect === 'integrales' ? 'checked' : ''}><span><b>Je la collectionne en intégrales</b><span class="hint">Un tome paru en album n’est plus proposé à l’achat : on attend l’intégrale qui le contiendra.</span></span></label>
       <p class="hint">Tomes connus de la BnF, mis à jour le ${h(refreshed)}.
         <button class="link bnf-link" data-act="refresh" ${recent ? 'disabled' : ''}>Mettre à jour depuis la BnF</button><br>
         À utiliser avec parcimonie : la BnF bloque après quelques dizaines d’appels.${recent ? ' Déjà mise à jour il y a moins de 24 h.' : ''}</p>
@@ -2435,6 +2446,13 @@ function renderSeriesPage(seriesId) {
         toast('Copie impossible ici');
       }
       return;
+    }
+    if (e.target.closest('[data-act=collect]')) {
+      const collect = s.collect === 'integrales' ? null : 'integrales';
+      await store.putPending('series', { ...s, collect, updated_at: Date.now() });
+      await sync.queue({ kind: 'update_series', series_id: s.id, collect });
+      await reload();
+      return toast(collect ? `${h(s.name)} : en intégrales, les albums ne sont plus proposés` : `${h(s.name)} : de nouveau en albums`);
     }
     if (e.target.closest('[data-act=follow]')) {
       const followed = s.followed ? 0 : 1;
@@ -2688,6 +2706,8 @@ function renderBookPage(editionId) {
     }).join(' · ');
   } else if (doubt) {
     stateLine = `<span class="dot st-doute"></span>${doubt.probable ? `Sans doute dans votre intégrale « ${h(doubt.ed?.title ?? '')} »` : `Peut-être dans « ${h(doubt.ed?.title ?? '')} »`} <button class="btn small" data-act="place-doubt">Préciser ses tomes</button>`;
+  } else if (entry && s && !entry.out_of_numbering && s.collect === 'integrales' && cat.isPublished(entry)) {
+    stateLine = '<span class="dot st-attente"></span>En attente de l’intégrale (série collectionnée en intégrales)';
   } else if (entry && s && !entry.out_of_numbering) {
     const k = cat.isPublished(entry) ? missingKind(s.id, entry.id) : 'a_paraitre';
     stateLine = k === 'a_paraitre'
@@ -2711,7 +2731,8 @@ function renderBookPage(editionId) {
   const oldOnly = !mine && onlyOldEdition(ed);
   // Tome manquant : le panier d'abord (le geste du rayon), « Je l'ai acheté » ensuite ; l'EAN se copie d'un tap sur sa ligne.
   const inBasket = entry && basket.has(entry.id);
-  const buyActions = viaOther.length ? '' : !mine
+  const waitInt = !mine && !viaOther.length && entry && s?.collect === 'integrales' && !entry.out_of_numbering && cat.isPublished(entry);
+  const buyActions = viaOther.length || waitInt ? '' : !mine
     ? `${entry && s && cat.isPublished(entry) ? `<button class="btn ${inBasket ? '' : 'primary'}" data-act="basket" aria-pressed="${!!inBasket}">${inBasket ? 'Dans le panier ✓' : 'Au panier'}</button>` : ''}${entry && s ? `<button class="btn" data-act="bought">Je l’ai acheté…</button>` : ''}`
     : needsPlace ? `<button class="btn primary" data-act="place">${cat.kindOf(entries[0], ed) === 'integrale' ? 'Indiquer les tomes contenus' : 'Indiquer son numéro de tome'}</button>` : '';
   // Lu : pour soi. Un album lu dans son intégrale l'est aussi (pas de bouton à cocher en double).
@@ -3164,11 +3185,13 @@ function buyGroups() {
     const holes = missing.filter((t) => !doubtful(t) && tiles.indexOf(t) < lastOwned);
     const after = missing.filter((t) => !doubtful(t) && tiles.indexOf(t) > lastOwned);
     const soon = tiles.filter((t) => t.state === 'a_paraitre');
+    const waiting = st.waiting ?? [];
+    const ints = waiting.length ? cat.integralesFor(s.id) : [];
     const unknown = st.unknownPub;
     const pubs = new Set([...holes, ...after].map((t) => cat.publisherOf(t.edition)).filter(Boolean));
     const budgets = [...holes, ...after].map((t) => tomeBudget(t.edition, s.id));
     const budget = { cents: budgets.reduce((a, b) => a + (b?.cents ?? 0), 0), n: holes.length + after.length, est: budgets.filter((b) => b?.est).length, none: budgets.filter((b) => !b).length };
-    if (holes.length || after.length || soon.length || verify.length || unknown.length) groups.push({ s, st, holes, after, soon, verify, unknown, budget, publisher: pubs.size === 1 ? [...pubs][0] : null });
+    if (holes.length || after.length || soon.length || verify.length || unknown.length || ints.length) groups.push({ s, st, holes, after, soon, verify, unknown, ints, waiting, budget, publisher: pubs.size === 1 ? [...pubs][0] : null });
   }
   groups.sort((a, b) => normalize(cat.universeOf(a.s) + a.s.name).localeCompare(normalize(cat.universeOf(b.s) + b.s.name)));
   return { groups, ignored };
@@ -3243,14 +3266,14 @@ function buyView(g, view) {
   if (v === g) return g;
   const budgets = [...v.holes, ...v.after].map((t) => tomeBudget(t.edition, g.s.id));
   v.budget = { cents: budgets.reduce((a, b) => a + (b?.cents ?? 0), 0), n: budgets.length, est: budgets.filter((b) => b?.est).length, none: budgets.filter((b) => !b).length };
-  return v.holes.length || v.after.length ? v : null;
+  return v.holes.length || v.after.length || v.ints?.length ? v : null;
 }
 
 /** Filtre de la recherche sur « À acheter » : série, univers, éditeur, titres des tomes. */
 function buyMatches(g, q) {
   const terms = normalize(q).split(' ').filter(Boolean);
   if (!terms.length) return true;
-  const hay = normalize([g.s.name, g.s.universe, g.publisher, ...[...g.holes, ...g.after, ...g.soon].flatMap((t) => [entryTitle(t.entry, g.s), cat.publisherOf(t.edition)])].filter(Boolean).join(' '));
+  const hay = normalize([g.s.name, g.s.universe, g.publisher, ...(g.ints ?? []).map((i) => i.ed.title), ...[...g.holes, ...g.after, ...g.soon].flatMap((t) => [entryTitle(t.entry, g.s), cat.publisherOf(t.edition)])].filter(Boolean).join(' '));
   return terms.every((t) => hay.includes(t));
 }
 
@@ -3264,7 +3287,7 @@ function renderBuy() {
   const shown = allGroups.filter((g) => buyMatches(g, q)).map((g) => buyView(g, view)).filter(Boolean);
   // Une série sans album à acheter (seulement des tomes à vérifier ou à identifier) n'a pas sa carte :
   // une ligne au-dessus de la grille renvoie vers ce qu'il reste à préciser.
-  const groups = shown.filter((g) => g.holes.length || g.after.length || g.soon.length);
+  const groups = shown.filter((g) => g.holes.length || g.after.length || g.soon.length || g.ints?.length);
   const pending = shown.filter((g) => !groups.includes(g));
   const toBuy = groups.flatMap((g) => [...g.holes, ...g.after]);
   const nVerify = shown.reduce((a, g) => a + g.verify.length, 0);
@@ -3299,6 +3322,7 @@ function renderBuy() {
       ${first ? `<h4>Pour continuer : T.${h(first.entry.number)}${nextTitle ? ` ${h(nextTitle)}` : ''}${rest.length ? `, puis T.${h(rest[0].entry.number)}${rest.length > 1 ? ` à T.${h(rest[rest.length - 1].entry.number)}` : ''} (${rest.length})` : ''}</h4><ul class="list">${line(first, g)}${rest.length ? `<li class="more-li"><button class="link" data-unfold>${rest.length > 1 ? `voir les ${rest.length} suivants` : 'voir le suivant'}</button></li>${rest.map((t) => line(t, g).replace('<li class="', '<li hidden class="extra ')).join('')}` : ''}</ul>` : ''}
       ${g.unknown.length ? `<h4>Titres à identifier (${g.unknown.length})</h4><p class="sub unknown-line">T.${h(numRanges(g.unknown).join(', '))} : titres non référencés ici · à demander au libraire</p>` : ''}
       ${g.verify.length ? `<h4 class="tone-doute">À vérifier : ${may} dans ${dv?.probable ? 'l’intégrale' : 'un livre sans numéro'} (${g.verify.length})</h4><p class="sub verify-line">${doubtEd ? `« ${h(doubtEd.title)} » contient ${may} ${g.verify.length > 1 ? `les T.${g.verify.length > 8 ? `${h(g.verify[0].entry.number)} à ${h(g.verify[g.verify.length - 1].entry.number)}` : g.verify.map((t) => h(t.entry.number)).join(', ')}` : `le T.${h(g.verify[0].entry.number)}`} : hors du total. ` : 'Hors du total. '}<button class="btn small" data-place="${h(g.s.id)}">Préciser ses tomes</button></p>` : ''}
+      ${g.ints?.length ? `<h4>Intégrale disponible</h4><ul class="list">${g.ints.map(({ ed }) => `<li data-edition="${h(ed.id)}">${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${numbersIn(ed.id, g.s.id) ? `tomes ${h(numbersIn(ed.id, g.s.id))} · ` : ''}${priceLine(ed, { ean: false })}</div></div></li>`).join('')}</ul>` : ''}
       ${g.soon.length ? `<h4>À paraître</h4><ul class="list">${g.soon.slice(0, 2).map((t) => line(t, g, true)).join('')}</ul>` : ''}</section>`;
   };
   // Le panier : tomes encore manquants, avec leur prix (le même qu'à l'écran).
@@ -3558,13 +3582,15 @@ function freshForMe() {
   const since = Date.now() - 90 * 24 * 3600e3;
   for (const s of cat.series.values()) {
     const tiles = cat.grid(s.id);
-    const news = tiles.filter((t) => t.entry.discovered_at > since && t.state === 'manquant');
+    const news = s.collect === 'integrales'
+      ? cat.integralesFor(s.id).filter(({ entries }) => entries.some((e) => e.discovered_at > since)).map(({ ed, entries }) => ({ entry: entries[0], state: 'manquant', ed }))
+      : tiles.filter((t) => t.entry.discovered_at > since && t.state === 'manquant');
     if (!news.length) continue;
     const mine = tiles.filter((t) => t.state === 'possede' && t.copies.some((c) => c.owner === me));
     if (!mine.length || !mine.every((t) => entryReadByMe(t.entry))) continue;
     for (const t of news) {
-      const ed = (cat.linksByEntry.get(t.entry.id) ?? []).map((id) => cat.editions.get(id)).find(Boolean);
-      if (ed) out.push({ entry: t.entry, ed, s });
+      const ed = t.ed ?? (cat.linksByEntry.get(t.entry.id) ?? []).map((id) => cat.editions.get(id)).find(Boolean);
+      if (ed) out.push({ entry: t.entry, ed, s, integ: !!t.ed });
     }
   }
   return out.sort((a, b) => b.entry.discovered_at - a.entry.discovered_at);

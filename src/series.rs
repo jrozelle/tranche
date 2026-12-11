@@ -167,7 +167,7 @@ pub async fn refresh(database: &db::Db, http: &reqwest::Client, series_id: &str)
             let now = db::now_ms();
             Ok(c.execute(
                 "UPDATE series_entry SET discovered_at = ?3, updated_at = ?3
-                  WHERE series_id = ?1 AND created_at >= ?2 AND out_of_numbering = 0 AND deleted_at IS NULL AND discovered_at IS NULL",
+                  WHERE series_id = ?1 AND created_at >= ?2 AND deleted_at IS NULL AND discovered_at IS NULL",
                 rusqlite::params![sid, started, now],
             )?)
         })

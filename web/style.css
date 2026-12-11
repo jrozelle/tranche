@@ -884,6 +884,11 @@ body[data-view=scan] main { height: 100%; }
 .map .t.st-integrale { background: var(--st-integrale); color: #fff; }
 .map .t.st-manque { border-color: var(--st-manque); color: var(--st-manque); background: none; }
 .map .t.st-a-paraitre { border: 2px dashed var(--st-a-paraitre); color: var(--muted); background: none; }
+/* En attente de l'intégrale : ni manquant (orange) ni possédé, pointillé couleur « autre édition ». */
+.st-attente { --c: var(--ok-other); }
+.lg.st-attente { border: 2px dashed var(--ok-other); }
+.map .t.st-attente { border: 2px dashed var(--ok-other); color: var(--muted); background: none; }
+.dot.st-attente { background: var(--ok-other); }
 .map .t.st-inconnu { border: 1.5px dashed var(--muted); color: var(--muted); background: none; cursor: default; line-height: 1; grid-template-rows: auto auto; align-content: center; gap: 1px; }
 .map .t.st-inconnu small { font-size: .6rem; font-weight: 600; }
 .map .t.pick.on { background: var(--st-possede); border-color: var(--st-possede); color: #fff; }

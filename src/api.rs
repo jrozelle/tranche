@@ -586,6 +586,10 @@ fn update_series(c: &Connection, op: &Value) -> Result<Value> {
         let u = u.as_str().map(str::trim).filter(|s| !s.is_empty());
         c.execute("UPDATE series SET universe = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![series_id, u, now])?;
     }
+    if let Some(v) = op.get("collect") {
+        let v = v.as_str().filter(|v| *v == "integrales");
+        c.execute("UPDATE series SET collect = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![series_id, v, now])?;
+    }
     if let Some(f) = op["followed"].as_bool() {
         c.execute("UPDATE series SET followed = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![series_id, f, now])?;
     }

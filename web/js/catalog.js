@@ -315,6 +315,8 @@ export class Catalog {
   }
 
   _grid(seriesId) {
+    // Série collectionnée en intégrales : un tome paru qu'on n'a pas n'est pas « manquant », on attend son intégrale.
+    const waits = this.series.get(seriesId)?.collect === 'integrales';
     return (this.entriesBySeries.get(seriesId) ?? []).map((entry) => {
       const copies = this.copiesOfEntry(entry.id);
       // Couvert par une intégrale possédée ; « single » : aussi possédé en album à l'unité.
@@ -323,7 +325,7 @@ export class Catalog {
         entry,
         edition: this.displayEdition(entry.id),
         copies,
-        state: copies.length ? 'possede' : this.isPublished(entry) ? 'manquant' : 'a_paraitre',
+        state: copies.length ? 'possede' : !this.isPublished(entry) ? 'a_paraitre' : waits ? 'attente' : 'manquant',
         regular: !entry.out_of_numbering && REGULAR.test(entry.number ?? ''),
         inIntegrale: multi.length > 0,
         single: copies.length > multi.length,
@@ -376,6 +378,7 @@ export class Catalog {
     const owned = tiles.filter((t) => t.state === 'possede').length;
     const knownPublished = tiles.filter((t) => t.state !== 'a_paraitre').length;
     const missingTiles = tiles.filter((t) => t.state === 'manquant');
+    const waiting = tiles.filter((t) => t.state === 'attente');
     const upcoming = tiles.filter((t) => t.state === 'a_paraitre').length;
     const num = (t) => (/^\d+$/.test(t.entry.number) ? Number(t.entry.number) : 0);
     const max = Math.max(0, ...tiles.map(num));
@@ -426,6 +429,8 @@ export class Catalog {
       tone = 'miss';
       label = missing === 1 ? `${owned}/${published} · manque le ${firstGap.entry.number}${unk}` : `${owned}/${published} · ${missing} manquants, dès le ${firstGap.entry.number}${unk}`;
       short = `${owned}/${published} · ${missing === 1 ? `manque le ${firstGap.entry.number}` : `${missing} manquent`}`;
+    } else if (waiting.length) {
+      label = short = `${owned}/${published} · ${pl(waiting.length, 'tome', 'tomes')} en attente de l’intégrale`;
     } else if (unknownPub.length) {
       label = short = `${owned}/${published}${unk}`;
     } else {
@@ -433,7 +438,7 @@ export class Catalog {
       label = short = `À jour · ${owned}/${published}`;
     }
     return {
-      owned, published, knownPublished, missing, missingTiles, firstGap, upcoming, unknown, unknownPub, inIntegrale, unplaced,
+      owned, published, knownPublished, missing, missingTiles, waiting, firstGap, upcoming, unknown, unknownPub, inIntegrale, unplaced,
       integralesToPlace, othersToPlace, suspects, holders,
       // Tant qu'un livre de la série n'est pas rangé, ses manquants douteux ne comptent pas dans le total à acheter.
       holdBuy,
@@ -479,6 +484,22 @@ export class Catalog {
    *  missing      : tome connu d'une série, pas possédé
    *  unknown      : rien dans la copie locale
    */
+  /** Intégrales connues de la série, pas possédées, qui contiennent au moins un tome en attente. */
+  integralesFor(seriesId) {
+    const waiting = new Set(this.grid(seriesId).filter((t) => t.state === 'attente').map((t) => t.entry.id));
+    const out = new Map();
+    for (const e of this.entriesBySeries.get(seriesId) ?? []) {
+      for (const id of this.linksByEntry.get(e.id) ?? []) {
+        if (out.has(id) || this.copiesOf(id).length) continue;
+        const entries = this.entriesOf(id).filter((x) => x?.series_id === seriesId);
+        const ed = this.editions.get(id);
+        const isInt = entries.length > 1 || (entries[0] && this.kindOf(entries[0], ed) === 'integrale');
+        if (isInt && (entries.some((x) => waiting.has(x.id)) || entries.every((x) => x.out_of_numbering))) out.set(id, { ed, entries });
+      }
+    }
+    return [...out.values()];
+  }
+
   verdict(code) {
     const isbn = isbn13(code);
     if (!isbn) return { kind: 'invalid', code };
