@@ -12,9 +12,9 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/icon-180.png">
-  <link rel="stylesheet" href="/style.css?v=16">
+  <link rel="stylesheet" href="/style.css?v=17">
   <script src="/vendor/barcode-detector-ponyfill.js" defer></script>
-  <script type="module" src="/js/app.js?v=16"></script>
+  <script type="module" src="/js/app.js?v=17"></script>
 </head>
 <body>
   <a class="skip" href="#main">Aller au contenu</a>
@@ -34,6 +34,7 @@
     <h1 id="top-h1" tabindex="-1">Bibliothèque</h1>
     <div id="results-chip" class="results-chip" hidden></div>
     <button id="top-find" class="top-find" type="button" aria-label="Rechercher" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
+    <button id="top-more" class="top-find top-more" type="button" aria-label="Gérer" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg></button>
     <div id="top-search" class="top-search">
       <div class="search-row" id="search-box">
         <label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="q" type="search" placeholder="Titre, série + n°, auteur ou ISBN" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-label="Rechercher dans la bibliothèque"><button class="search-clear" type="button" aria-label="Effacer" hidden>✕</button></label>

@@ -1077,6 +1077,11 @@ details.manage > summary::-webkit-details-marker { display: none; }
   #apptop.detail:not(.finding) .top-search { display: none; }
   #apptop.detail.finding { flex-wrap: wrap; }
   #apptop.detail.finding .top-find { display: none; }
+  .top-more { margin-left: 0; color: var(--fg); }
+  #apptop.detail .top-find:not(.top-more) + .top-more { margin-left: -.4rem; }
+  /* Le menu Gérer passe en haut à droite ; une rangée d'actions qui ne contenait que lui disparaît. */
+  .page details.manage { display: none; }
+  .hero .actions:not(:has(> :not(details.manage))) { display: none; }
   #apptop.detail .results-chip { flex: 1 1 auto; }
 }
 @media (min-width: 700px) {

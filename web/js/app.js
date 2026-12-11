@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=16';
-import * as sync from './sync.js?v=16';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=16';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=16';
+import * as store from './store.js?v=17';
+import * as sync from './sync.js?v=17';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=17';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=17';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1247,6 +1247,7 @@ function renderTop() {
   chip.hidden = !(detail && ui.search.trim().length >= 2 && !p.search);
   if (!chip.hidden) chip.innerHTML = `<button class="link" data-a="results">Résultats « ${h(ui.search.trim())} »</button><button class="chip-x" data-a="clear" aria-label="Effacer la recherche">✕</button>`;
   $('#top-find').hidden = !detail;
+  $('#top-more').hidden = !(detail && $('.view:not([hidden]) details.manage'));
   const q = $('#q');
   if (q && document.activeElement !== q && q.value !== ui.search) q.value = ui.search;
   syncClear();
@@ -2452,6 +2453,11 @@ function manageAsSheet(e, page) {
   const sum = e.target.closest('details.manage > summary');
   if (!sum || !narrow()) return false;
   e.preventDefault();
+  openManageSheet(sum);
+  return true;
+}
+
+function openManageSheet(sum) {
   const items = $$('.manage-menu button', sum.parentElement);
   openSheet(`<h2>Gérer</h2><div class="sheet-menu">${items.map((b, i) => `<button class="btn" data-mi="${i}">${b.innerHTML}</button>`).join('')}</div>`);
   sheetReturn = sum;
@@ -2461,7 +2467,6 @@ function manageAsSheet(e, page) {
     closeSheet();
     items[Number(mi)].click();
   };
-  return true;
 }
 
 async function copyEan(ean) {
@@ -3226,6 +3231,13 @@ async function boot() {
     if (se) return openSeries(se.dataset.series);
     const un = e.target.closest('[data-universe]');
     if (un) return openUniverse(un.dataset.universe);
+  };
+  // Téléphone : « ⋯ » en haut à droite ouvre le menu Gérer de la page (le bouton de la page est masqué).
+  $('#top-more').onclick = () => {
+    const sum = $('.view:not([hidden]) details.manage > summary');
+    if (!sum) return;
+    openManageSheet(sum);
+    sheetReturn = $('#top-more');
   };
   $('#top-find').onclick = () => {
     $('#apptop').classList.add('finding');
