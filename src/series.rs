@@ -5,7 +5,7 @@
 //! Chaque notice devient une édition (avec son ISBN) liée au tome : rééditions comprises, ce qui permet de
 //! reconnaître hors ligne un tome possédé dans une autre édition, et de signaler un tome manquant.
 
-use crate::{bnf, db, resolve};
+use crate::{bnf, db, resolve, wikidata};
 use anyhow::Result;
 
 pub struct Report {
@@ -13,6 +13,8 @@ pub struct Report {
     pub notices: usize,
     pub kept: usize,
     pub entries: usize,
+    /// Tomes ajoutés d'après Wikidata (absents des notices BnF).
+    pub wikidata: usize,
 }
 
 /// Mots significatifs des éditeurs : « Hachette / Albert René » → [hachette, albert, rene].
@@ -104,10 +106,68 @@ pub async fn refresh(database: &db::Db, http: &reqwest::Client, series_id: &str)
         Ok(count as usize)
     })
     .await?;
+    let wikidata = complete_from_wikidata(database, http, series_id).await.unwrap_or_else(|e| {
+        tracing::warn!("Wikidata, série {series_id} : {e:#}");
+        0
+    });
     let series = resolve::with_db(database, {
         let sid = series_id.to_string();
         move |c| Ok(c.query_row("SELECT name FROM series WHERE id = ?1", [&sid], |r| r.get::<_, String>(0))?)
     })
     .await?;
-    Ok(Report { series, notices: total, kept: kept_count, entries })
+    Ok(Report { series, notices: total, kept: kept_count, entries: entries + wikidata, wikidata })
+}
+
+/// Tomes numérotés que Wikidata connaît et la BnF non : créés avec leur titre et leur année, sans édition.
+/// Un livre scanné plus tard sans numéro de tome s'y range par son titre (voir `resolve::attach_by_title`).
+pub async fn complete_from_wikidata(database: &db::Db, http: &reqwest::Client, series_id: &str) -> Result<usize> {
+    let sid = series_id.to_string();
+    let (name, known): (String, Vec<(String, String)>) = resolve::with_db(database, move |c| {
+        let name: String = c.query_row("SELECT name FROM series WHERE id = ?1", [&sid], |r| r.get(0))?;
+        let mut q = c.prepare(
+            "SELECT e.number, e.title FROM series_entry e
+              WHERE e.series_id = ?1 AND e.out_of_numbering = 0 AND e.deleted_at IS NULL AND e.title IS NOT NULL
+             UNION
+             SELECT e.number, ed.title FROM series_entry e
+               JOIN series_entry_edition l ON l.entry_id = e.id AND l.deleted_at IS NULL
+               JOIN edition ed ON ed.id = l.edition_id
+              WHERE e.series_id = ?1 AND e.out_of_numbering = 0 AND e.deleted_at IS NULL",
+        )?;
+        let known = q.query_map([&sid], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok((name, known))
+    })
+    .await?;
+    let Some(albums) = wikidata::best_match(wikidata::albums(http, &name).await?, &known) else { return Ok(0) };
+    let sid = series_id.to_string();
+    resolve::with_db(database, move |c| {
+        let tx = c.transaction()?;
+        let mut added = 0;
+        for a in &albums {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM series_entry WHERE series_id = ?1 AND number = ?2 AND out_of_numbering = 0 AND deleted_at IS NULL)",
+                [&sid, &a.number],
+                |r| r.get(0),
+            )?;
+            if exists {
+                continue;
+            }
+            db::ensure_entry(&tx, &sid, Some(&a.number), Some(&a.title), false)?;
+            if let Some(y) = &a.year {
+                tx.execute(
+                    "UPDATE series_entry SET published = ?3 WHERE series_id = ?1 AND number = ?2 AND out_of_numbering = 0 AND deleted_at IS NULL",
+                    rusqlite::params![sid, a.number, y],
+                )?;
+            }
+            added += 1;
+        }
+        if added > 0 {
+            tx.execute(
+                "UPDATE series SET known_count = (SELECT COUNT(*) FROM series_entry WHERE series_id = ?1 AND out_of_numbering = 0 AND deleted_at IS NULL), updated_at = ?2 WHERE id = ?1",
+                rusqlite::params![sid, db::now_ms()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(added)
+    })
+    .await
 }

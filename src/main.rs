@@ -9,6 +9,7 @@ mod libraires;
 mod resolve;
 mod series;
 mod sources;
+mod wikidata;
 
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
@@ -24,6 +25,8 @@ tranche <commande>
   healthcheck                             vérifie que le serveur répond (healthcheck Docker)
   refresh-series [nom de série]           récupère les tomes à la BnF (toutes les séries suivies par défaut)
   reconcile                               range par leur titre les livres importés sans numéro de tome
+  wikidata [nom de série]                 complète les tomes d'après Wikidata, sans appeler la BnF, puis range
+                                          par leur titre les livres sans série
   universe <univers> <série>…             range des séries d'un même monde ensemble (Descender et Ascender)
   fetch-covers [--pace <secondes>]        cherche les couvertures manquantes (BnF, 480 px), une toutes les 30 s
                                           par défaut : la BnF bloque l'adresse IP au-delà ; le serveur le fait
@@ -120,6 +123,37 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("wikidata") => {
+            let wanted = positional.get(1).map(|s| db::name_key(s));
+            let ids: Vec<(String, String)> = {
+                let c = database.lock().unwrap();
+                let mut q = c.prepare("SELECT id, name FROM series WHERE deleted_at IS NULL ORDER BY name")?;
+                let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+                rows.into_iter().filter(|(_, n)| wanted.as_ref().is_none_or(|w| &db::name_key(n) == w)).collect()
+            };
+            for (id, name) in ids {
+                match series::complete_from_wikidata(&database, &resolver.http, &id).await {
+                    Ok(0) => {}
+                    Ok(n) => println!("{name} : {n} tome(s) ajouté(s) d'après Wikidata"),
+                    Err(e) => println!("{name} : échec, {e:#}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            let c = database.lock().unwrap();
+            let lone: Vec<(String, String)> = c
+                .prepare(
+                    "SELECT ed.id, ed.title FROM edition ed WHERE ed.deleted_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM series_entry_edition l WHERE l.edition_id = ed.id)",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (eid, title) in lone {
+                if resolve::attach_by_title(&c, &eid)?.is_some() {
+                    println!("« {title} » rangé par son titre");
+                }
+            }
+            Ok(())
+        }
         Some("refresh-series") => {
             let wanted = positional.get(1).map(|s| db::name_key(s));
             let ids: Vec<(String, String)> = {
@@ -133,7 +167,7 @@ async fn main() -> Result<()> {
             }
             for (id, name) in ids {
                 match series::refresh(&database, &resolver.http, &id).await {
-                    Ok(r) => println!("{name} : {} notices BnF, {} retenues, {} tomes connus", r.notices, r.kept, r.entries),
+                    Ok(r) => println!("{name} : {} notices BnF, {} retenues, {} tomes connus (dont {} d'après Wikidata)", r.notices, r.kept, r.entries, r.wikidata),
                     Err(e) => println!("{name} : échec, {e:#}"),
                 }
                 // La BnF est un service public gratuit : on reste raisonnable.

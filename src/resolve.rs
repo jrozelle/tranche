@@ -160,6 +160,38 @@ pub fn upsert_edition(conn: &Connection, isbn13: &str, m: &Merged, fetched: bool
 }
 
 /// Rattache une édition au tome de sa série (créés si besoin) et retient l'identifiant BnF de la série.
+/// Édition sans série (notice sans numéro de tome, comme certaines éditions originales) : si son titre est
+/// celui d'un seul tome numéroté connu, toutes séries confondues, elle y est rangée. Renvoie le tome choisi.
+pub fn attach_by_title(conn: &Connection, edition_id: &str) -> Result<Option<String>> {
+    let linked: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM series_entry_edition WHERE edition_id = ?1)",
+        [edition_id],
+        |r| r.get(0),
+    )?;
+    if linked {
+        // Rangée, ou retirée d'un tome à la main (lien effacé) : on ne revient pas sur ce choix.
+        return Ok(None);
+    }
+    let title: String = conn.query_row("SELECT title FROM edition WHERE id = ?1", [edition_id], |r| r.get(0))?;
+    let key = db::name_key(&title);
+    if key.len() < 6 {
+        return Ok(None); // « Tome 1 », « Zoé » : trop court pour être sûr
+    }
+    let mut q = conn.prepare(
+        "SELECT e.id, e.title FROM series_entry e
+          WHERE e.out_of_numbering = 0 AND e.deleted_at IS NULL AND e.title IS NOT NULL",
+    )?;
+    let hits: Vec<String> = q
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .filter_map(|r| r.ok())
+        .filter(|(_, t)| db::name_key(t) == key)
+        .map(|(id, _)| id)
+        .collect();
+    let [entry] = hits.as_slice() else { return Ok(None) };
+    db::link_entry_edition(conn, entry, edition_id)?;
+    Ok(Some(entry.clone()))
+}
+
 pub fn attach_series(conn: &Connection, edition_id: &str, s: &bnf::SeriesRef) -> Result<()> {
     let book_type: String = conn.query_row("SELECT book_type FROM edition WHERE id = ?1", [edition_id], |r| r.get(0))?;
     let series_type = if book_type == "roman" || book_type == "autre" { "bd" } else { book_type.as_str() };
@@ -224,6 +256,7 @@ impl Resolver {
         let id = with_db(database, move |c| {
             let tx = c.transaction()?;
             let id = upsert_edition(&tx, &isbn, &merged, true)?;
+            attach_by_title(&tx, &id)?;
             tx.commit()?;
             Ok(id)
         })
@@ -458,6 +491,29 @@ fn shrink(bytes: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edition_sans_serie_rangee_par_son_titre() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let ed = |isbn: &str, title: &str| {
+            let id = db::new_id();
+            c.execute("INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, ?2, ?3, 0, 0)", rusqlite::params![id, isbn, title]).unwrap();
+            id
+        };
+        let s = db::ensure_series(&c, "Série A", "bd").unwrap();
+        let t25 = db::ensure_entry(&c, &s, Some("25"), Some("Le Grand Fossé"), false).unwrap();
+        db::ensure_entry(&c, &s, Some("3"), Some("Les jumeaux"), false).unwrap();
+        let other = db::ensure_series(&c, "Série B", "bd").unwrap();
+        db::ensure_entry(&c, &other, Some("1"), Some("Les Jumeaux"), false).unwrap();
+
+        let original = ed("9782864970002", "Le grand fossé");
+        assert_eq!(attach_by_title(&c, &original).unwrap(), Some(t25.clone()));
+        assert_eq!(attach_by_title(&c, &original).unwrap(), None, "déjà rangée");
+        let ambigu = ed("9780000000002", "Les jumeaux");
+        assert_eq!(attach_by_title(&c, &ambigu).unwrap(), None, "deux séries ont ce titre");
+        let court = ed("9780000000019", "Zoé");
+        assert_eq!(attach_by_title(&c, &court).unwrap(), None);
+    }
 
     #[test]
     fn miniature_fabriquee_puis_reprise() {
