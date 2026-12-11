@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=21';
-import * as sync from './sync.js?v=21';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=21';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=21';
+import * as store from './store.js?v=22';
+import * as sync from './sync.js?v=22';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=22';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=22';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -390,6 +390,9 @@ async function startScanner() {
   try {
     scanner ??= new Scanner($('#camera'), onCode);
     await scanner.start();
+    // Retour au scanner : la lecture reprend, sauf sous un verdict ou une fiche encore ouverts. Sans cela, une pause
+    // laissée par un verdict refermé autrement (lien, geste retour, autre onglet) gardait la caméra muette.
+    scanner.pause(!$('#verdict').hidden || !$('#sheet').hidden);
     err.hidden = true;
     $('#torch').hidden = !scanner.canTorch();
   } catch (e) {

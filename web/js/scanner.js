@@ -1,7 +1,7 @@
 // Caméra et lecture des codes-barres EAN-13.
 // Safari sur iPhone n'a pas l'API BarcodeDetector activée : on utilise alors zxing-wasm (copie locale, marche hors ligne).
 
-import { decodeEan13, toGray } from './ean.js?v=21';
+import { decodeEan13, toGray } from './ean.js?v=22';
 
 let detector = null;
 const pick = (codes) => codes.find((c) => /^\d{8,13}$/.test(c.rawValue))?.rawValue ?? null;
@@ -40,13 +40,22 @@ export class Scanner {
   async start() {
     if (this.running) return;
     this.running = true;
+    // Chaque démarrage a son numéro : une boucle d'un démarrage précédent (rappel d'image encore en attente) s'arrête
+    // d'elle-même au lieu de tourner à côté de la nouvelle.
+    const gen = (this.gen = (this.gen ?? 0) + 1);
+    const alive = () => this.running && this.gen === gen;
+    // Nouveau démarrage (retour au scanner) : le dernier livre lu peut être relu tout de suite.
+    this.last = { code: null, at: 0 };
     const det = await getDetector();
     const native = !(det instanceof (window.BarcodeDetectionAPI?.BarcodeDetector ?? class {}));
-    this.stream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       // 1080p : des barres plus larges en pixels, donc une lecture qui tolère mieux le flou.
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
     });
+    // Scanner quitté pendant que la caméra démarrait : on la rend tout de suite.
+    if (!alive()) return stream.getTracks().forEach((t) => t.stop());
+    this.stream = stream;
     this.video.srcObject = this.stream;
     this.video.setAttribute('playsinline', '');
     this.video.muted = true;
@@ -60,13 +69,13 @@ export class Scanner {
     });
     let n = 0;
     const next = () => {
-      if (!this.running) return;
+      if (!alive()) return;
       // Une lecture par nouvelle image de la caméra, sans attente fixe entre deux.
       if (this.video.requestVideoFrameCallback) this.video.requestVideoFrameCallback(() => loop());
       else setTimeout(loop, 40);
     };
     const loop = async () => {
-      if (!this.running) return;
+      if (!alive()) return;
       if (!this.paused && this.video.readyState >= 2 && this.video.videoWidth) {
         try {
           // Sur quatre images : deux fois la bande horizontale autour du cadre de visée, une fois une bande
