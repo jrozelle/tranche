@@ -89,8 +89,36 @@ pub fn router(state: AppState) -> Router {
         .route("/api/series/{id}/refresh", post(refresh_series))
         .route("/api/export.json", get(export_json))
         .route("/api/export.csv", get(export_csv))
+        .route("/api/scan-diag", post(scan_diag))
         .route("/vignettes/{name}", get(vignette))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct DiagQuery {
+    info: String,
+}
+
+/// Diagnostic du scanner (temporaire) : mesures d'une visée envoyées par le téléphone, écrites au journal, et pour une
+/// visée sans lecture l'image de la bande de visée (JPEG), gardée dans data/scan-diag (les 40 dernières).
+async fn scan_diag(auth: Auth, State(st): State<AppState>, Query(q): Query<DiagQuery>, body: axum::body::Bytes) -> ApiResult<Response> {
+    let info: String = q.info.chars().filter(|c| !c.is_control()).take(2000).collect();
+    let mut saved = String::new();
+    if body.len() > 2 && body.len() < 1_500_000 && body[..2] == [0xFF, 0xD8] {
+        if let Some(dir) = st.resolver.covers_dir.parent().map(|d| d.join("scan-diag")) {
+            tokio::fs::create_dir_all(&dir).await?;
+            let name = format!("{}-{}.jpg", db::now_ms(), auth.user.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>());
+            tokio::fs::write(dir.join(&name), &body).await?;
+            saved = format!(" image {name}");
+            let mut files: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+            files.sort();
+            for old in files.iter().rev().skip(40) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    tracing::info!("scan-diag {} : {info}{saved}", auth.user);
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Miniature d'une couverture (cartes, listes) ; la couverture entière reste sous /covers/.
