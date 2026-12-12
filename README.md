@@ -7,10 +7,12 @@ Le catalogue de la bibliothèque du foyer. Il répond en magasin, même sans ré
   <img src="docs/captures/mobile-recherche.webp" width="190" alt="Recherche : « Vous l'avez », avec le propriétaire">
   <img src="docs/captures/mobile-serie.webp" width="190" alt="Série : tomes possédés, en intégrale et manquants">
   <img src="docs/captures/mobile-acheter.webp" width="190" alt="À acheter : albums manquants et budget par série">
+  <img src="docs/captures/mobile-collection.webp" width="190" alt="Collection : valeur à neuf par personne et par type">
 </p>
 
 <p align="center">
   <img src="docs/captures/bureau-serie.webp" width="780" alt="Page d'une série sur ordinateur">
+  <img src="docs/captures/bureau-bibliotheque.webp" width="780" alt="Bibliothèque sur ordinateur : étagères par série et filtres">
 </p>
 
 Ce qu'il sait faire :
@@ -18,9 +20,10 @@ Ce qu'il sait faire :
 - **Scanner** le code-barre au dos d'un album, un par un ou en rafale devant l'étagère, même hors ligne.
 - **Répondre tout de suite** : vous l'avez, vous l'avez dans une autre édition, ou il vous manque.
 - **Suivre les séries** : tomes possédés, rangés dans une intégrale, manquants ou à paraître, d'après la BnF.
-- **Préparer les achats** : liste des albums manquants par série, avec le prix neuf actuel et un budget.
+- **Préparer les achats** : liste des albums manquants par série, avec le prix neuf actuel et un budget ; un panier, intégrales comprises.
 - **Partager une bibliothèque** à plusieurs, chaque livre ayant son propriétaire, y compris des membres du foyer sans compte (les enfants).
-- **Marquer les livres lus**, par personne, et signaler « le nouveau tome de ta série est sorti » quand toute la série est lue.
+- **Marquer les livres lus**, par personne (« Lu par… » pour les enfants), et signaler « le nouveau tome de ta série est sorti » quand toute la série est lue, dans la Bibliothèque et en notification.
+- **Noter les tomes annoncés**, à paraître jusqu'à leur date de sortie.
 - **Collectionner en intégrales** : une série peut attendre l'intégrale suivante plutôt que les albums à l'unité.
 - **Estimer la valeur** de la collection à neuf, par personne et par type, avec les prix moyens.
 - **Choisir la couverture** de son édition parmi les sources, ou la prendre en photo.
@@ -53,7 +56,7 @@ Sur le téléphone : ouvrir l'adresse dans Safari, se connecter sur la page d'Au
 Tranche n'a pas de mots de passe. Traefik fait passer chaque requête par le middleware forward-auth d'Authelia, qui ajoute `Remote-User`, `Remote-Name` et `Remote-Groups` :
 
 - chaque compte est créé à sa première visite ; son identifiant Authelia sert de propriétaire (`alice`, `bob`) ;
-- un membre du foyer sans compte (un enfant) se déclare avec `tranche user-add` : il peut posséder des livres, sans se connecter ;
+- un membre du foyer sans compte (un enfant) s'ajoute depuis la Collection, ou avec `tranche user-add` : il peut posséder des livres et avoir ses lectures, sans se connecter ;
 - le groupe `admins` donne le rôle d'administrateur ;
 - **Tranche fait confiance à ces en-têtes** : le conteneur ne doit être joignable que par Traefik, sans port publié.
 
@@ -116,7 +119,8 @@ Règles générales appliquées à toutes les séries (au démarrage du serveur 
 - **Tomes manquants à la BnF.** Les trous de numérotation des séries suivies sont cherchés tome par tome chez Google Books : ISBN français, même éditeur, numéro dans le titre.
 - **Premier tome sans numéro.** Dans une série qui commence au T.2, le seul livre sans numéro paru avant le T.2 est le T.1.
 - **Types.** Un type seulement deviné (« ill. » dans la notice d'un poche) prend celui de la majorité des livres possédés de sa série. « Jeunesse » est deviné pour un livre illustré d'au plus 80 pages d'un éditeur jeunesse, ou pour un public jeunesse selon la BnF.
-- **Collections d'éditeur** (poches, numéros au-delà de 500) : ce ne sont pas des séries.
+- **Collections d'éditeur** (poches, « … poche », numéros au-delà de 500) : ce ne sont pas des séries.
+- **Type inconnu.** Un livre sans type renseigné (fiche venue d'ailleurs que la BnF) prend celui de sa série.
 
 Le serveur passe en tâche de fond les séries jamais mises à jour, puis chaque série suivie tous les 30 jours ; un tome découvert ainsi alimente l'alerte « nouveau tome ».
 
@@ -124,9 +128,13 @@ Le serveur passe en tâche de fond les séries jamais mises à jour, puis chaque
 
 **Couvertures.** Cherchées par ISBN chez Place des Libraires, puis Open Library, puis à la BnF (ARK de la notice), réduites à 480 px. Le serveur les récupère seul, une toutes les `TRANCHE_COVER_PACE` secondes, livres possédés d'abord, avec une heure de pause au premier refus. Un livre sans couverture montre celle d'une autre édition du même tome, signalée comme telle. Un poche réimprimé garde son ISBN et change de couverture : « Changer la couverture » (menu Gérer de la fiche) montre côte à côte celles des sources, ou prend une photo ; le choix est verrouillé. `refresh-series` renseigne l'adresse des couvertures sans appel supplémentaire ; `fetch-covers` force un passage (même rythme). Un fichier `covers/<isbn>.jpg` déjà présent est repris tel quel.
 
-**Lu.** Chaque personne marque ses lectures ; un album lu dans son intégrale l'est aussi. Une série entièrement lue dont un nouveau tome paraît remonte en tête de la Bibliothèque.
+**Lu.** Chaque personne marque ses lectures ; « Lu par… » (menu Gérer de la fiche) marque celles d'un autre membre du foyer, un enfant par exemple. Un album lu dans son intégrale l'est aussi. Une série entièrement lue dont un nouveau tome paraît remonte en tête de la Bibliothèque.
 
-**Valeurs.** Valeur à neuf au prix éditeur, par personne et par type ; chaque ligne se détaille dans l'autre dimension, avec le prix moyen des livres dont le prix est connu.
+**Notifications.** Collection → Notifications abonne l'appareil (Web Push ; sur iPhone, l'application doit être sur l'écran d'accueil). Le serveur annonce chaque nouveau tome une fois par personne, quand elle a lu tous ses tomes de la série. Le message est chiffré selon la RFC 8291 et signé selon la RFC 8292 (VAPID) ; la clé du serveur est créée au premier lancement dans `/data/vapid.key`.
+
+**Tomes annoncés.** Aucune source fiable ne donne les sorties à venir : « Ajouter un tome annoncé… » (page de la série) prend le numéro, le titre et la date ; le tome est « à paraître » jusqu'à cette date, puis déclenche l'alerte.
+
+**Valeurs.** Valeur à neuf au prix éditeur (à défaut le prix actuel en librairie), par personne et par type ; chaque ligne se détaille dans l'autre dimension, avec le prix moyen des livres dont le prix est connu.
 
 **Univers.** Plusieurs séries d'un même monde (Descender et Ascender, le monde de Troy) se rangent ensemble : champ « Univers » de la page série, ou `tranche universe "Monde de Troy" "Lanfeust de Troy" "Trolls de Troy"`. La bibliothèque les montre comme une collection.
 

@@ -30,7 +30,10 @@ impl Vapid {
             Ok(s) => SecretKey::from_slice(&B64.decode(s.trim())?).context("vapid.key illisible")?,
             Err(_) => {
                 let k = SecretKey::random(&mut OsRng);
-                std::fs::write(&path, B64.encode(k.to_bytes()))?;
+                // Clé privée : lisible par le seul compte du serveur.
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(B64.encode(k.to_bytes()).as_bytes())?;
                 k
             }
         };

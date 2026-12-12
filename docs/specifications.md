@@ -1,6 +1,6 @@
 # Tranche, spécifications
 
-Dec 10, 2026
+Dec 10, 2026 · état mis à jour le 12 décembre 2026
 
 ## Vision et périmètre
 
@@ -9,7 +9,7 @@ Tranche est le catalogue de la bibliothèque du foyer : il répond en moins de 2
 **Dans le périmètre**
 
 - Tous les livres du foyer : BD, comics, mangas, romans, livres illustrés, beaux livres, livres photo, guides.
-- Deux propriétaires, Alice et Bob, plus une propriété « commune ».
+- Deux propriétaires, Alice et Bob, plus une propriété « commune » et des membres du foyer sans compte (les enfants).
 - Les séries, avec les tomes possédés, manquants et à paraître.
 - Les métadonnées complétées automatiquement à partir du code-barre ou d'une recherche.
 - La valeur estimée de la collection, les prêts, la liste d'envies.
@@ -277,9 +277,15 @@ L'inventaire BD déjà fait (166 albums, dont un doublon) est importé tel quel 
 
 1. **Lot 0, socle** : fait. Schéma SQLite, API Axum, connecteur BnF, import du classeur, récupération des tomes de série. Critère vérifié : l'inventaire est importé et un ISBN saisi à la main renvoie une notice complète.
 2. **Lot 1, MVP** : fait, à valider sur iPhone. PWA (bibliothèque, fiche, série, recherche, À acheter), scanner, verdict hors ligne, prochain tome manquant, mode inventaire, synchronisation, export, Google Books et Open Library. Critère : un scan en magasin, mode avion activé, donne le bon verdict en moins de 2 s.
-3. **Lot 2, mise en service** : image Docker sur le lab, HTTPS derrière le reverse proxy, sauvegarde nocturne, inventaire des étagères au scanner.
-4. **Lot 3, V1** : prêts, liste d'envies, prix et valeur, emplacements, suivi des sorties, champs personnalisés, notifications Ntfy, supervision complète.
-5. **Lot 4, V2** : reconnaissance par photo, statistiques, statut de lecture, cote de revente si une source est trouvée.
+3. **Lot 2, mise en service** : fait. Image Docker sur le lab, HTTPS derrière le reverse proxy et Authelia, sauvegarde nocturne ; inventaire des étagères au scanner en cours.
+4. **Lot 3, V1** : en partie fait.
+   - Fait : exemplaires multiples et doublons ; prix et valeur (valeur à neuf par personne et par type, prix moyens) ; suivi des sorties (tomes découverts à la BnF, trous comblés par Google Books, tomes annoncés saisis à la main) avec l'alerte « nouveau tome » dans la Bibliothèque et en notification Web Push (à la place de Ntfy) ; panier et budget d'achat, intégrales comprises.
+   - Reste : prêts, liste d'envies, emplacements, champs personnalisés (seules les marques EO, dédicace, tirage de tête et ex-libris existent, dans les notes), supervision complète.
+5. **Lot 4, V2** : en partie fait.
+   - Fait : statut de lecture « lu » par personne, y compris pour les enfants (« Lu par… ») ; couverture prise en photo.
+   - Reste : reconnaissance d'un livre par photo, statistiques au-delà des valeurs, cote de revente.
+
+**Ajouté en route** : journal des scans ; saisie de l'ISBN au clavier ; codes-barres sans ISBN ; séries collectionnées en intégrales ; types « Jeunesse » ; choix de la couverture parmi les sources ; règles générales de rangement (intégrales, découpages différents, collections d'éditeur, premier tome sans numéro, types alignés sur la série), décrites dans le README.
 
 Le développement peut se faire avec Claude Code sur le lab, lot par lot, chaque lot se terminant par son critère de fin vérifié.
 
@@ -288,8 +294,9 @@ Le développement peut se faire avec Claude Code sur le lab, lot par lot, chaque
 - [x] Tester l'API BnF sur les albums de l'inventaire : série et tome fiables en zone 461 ; 136 BD sur 166 rattachées automatiquement. Reste les Astérix récents, sans numéro de tome dans leur notice.
 - [x] Choisir la distribution iOS : PWA, pas d'abonnement Apple Developer. Alice et Bob sont sur iPhone.
 - [ ] Valider le scan zxing-wasm sur un vrai iPhone : rapidité, mise au point, faible lumière.
-- [ ] Trouver une source pour les tomes annoncés mais pas encore parus, ou accepter la saisie manuelle.
+- [x] Tomes annoncés : aucune source automatique fiable (catalogues de libraires trop pauvres, sites de BD fermés aux robots) ; saisie manuelle « Ajouter un tome annoncé… » sur la page de la série.
 - [ ] Décider si la cote de revente vaut un effort (source, accord de Bedetheque) ou reste une saisie manuelle.
-- [ ] Fixer le nom interne, le certificat et le reverse proxy de Tranche sur le lab.
+- [x] Fixer le nom interne, le certificat et le reverse proxy de Tranche sur le lab.
 - [x] Choisir l'hôte : un conteneur Docker sur le serveur du foyer.
-- [ ] Obtenir une clé Google Books : sans clé, Google refuse vite les requêtes.
+- [x] Obtenir une clé Google Books : sans clé, Google refuse vite les requêtes.
+- [ ] Valider sur un vrai iPhone : notifications Web Push (application sur l'écran d'accueil), photo de couverture.
