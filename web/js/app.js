@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=36';
-import * as sync from './sync.js?v=36';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=36';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=36';
+import * as store from './store.js?v=37';
+import * as sync from './sync.js?v=37';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=37';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=37';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -2207,7 +2207,10 @@ function renderSeriesPage(seriesId) {
   const authors = seriesCredits(regular);
   const hero = firstCover(tiles);
   const pubs = owned.map((t) => cat.publisherOf(cat.editions.get(t.copies[0].edition_id))).filter(Boolean);
-  const publisher = pubs.sort((a, b) => pubs.filter((x) => x === b).length - pubs.filter((x) => x === a).length)[0] ?? cat.publisherOf(hero);
+  // Tous les éditeurs des livres possédés, du plus fréquent au moins fréquent : une série achetée chez plusieurs
+  // éditeurs ne porte pas le nom d'un seul (au-delà de deux, « + N »).
+  const pubList = [...new Set(pubs)].sort((a, b) => pubs.filter((x) => x === b).length - pubs.filter((x) => x === a).length);
+  if (!pubList.length && cat.publisherOf(hero)) pubList.push(cat.publisherOf(hero));
   // Une intégrale possédée couvre plusieurs tomes : une seule carte pour elle.
   const seen = new Set();
   const cardsOf = (list) => list.filter((t) => {
@@ -2309,7 +2312,8 @@ function renderSeriesPage(seriesId) {
     nInt ? `<span class="chip"><b>${nInt}</b> intégrale${nInt > 1 ? 's' : ''}</span>` : '',
     hsList.length ? `<span class="chip"><b>${hsList.length}</b> hors-série${hsList.length > 1 ? 's' : ''}</span>` : '',
     st.upcoming ? `<span class="chip"><b>${st.upcoming}</b> à paraître</span>` : '',
-    publisher ? `<span class="chip">${h(publisher)}</span>` : '',
+    ...pubList.slice(0, 2).map((p) => `<span class="chip">${h(p)}</span>`),
+    pubList.length > 2 ? `<span class="chip" title="${h(pubList.slice(2).join(', '))}">+ ${pubList.length - 2} éditeur${pubList.length > 3 ? 's' : ''}</span>` : '',
   ].filter(Boolean).join('');
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
       ${unverified.length ? `<button role="menuitem" data-a="assoc">Confirmer les codes-barres (${unverified.length})</button>` : ''}

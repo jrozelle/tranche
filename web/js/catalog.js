@@ -36,6 +36,12 @@ const PUBLISHER_ALIAS = {
 };
 
 /** « les Éd. du Lombard » → « Le Lombard » ; « Paris » (le lieu, pris pour l'éditeur) → null. */
+/** Collections qui sont des éditeurs de poche à part entière. */
+const IMPRINTS = Object.fromEntries(
+  ['Pocket', 'Presses Pocket', "J'ai lu", 'Le Livre de poche', 'Livre de poche', 'Points', '10/18', 'Folio', 'Babel', 'Pocket Jeunesse', 'Le Livre de poche jeunesse']
+    .map((n) => [normalize(n), n.replace('Presses Pocket', 'Pocket').replace(/^Livre de poche$/, 'Le Livre de poche')]),
+);
+
 export function publisherName(raw) {
   let s = String(raw ?? '').replace(/\s*\([^)]*\)\s*/g, ' ').trim();
   if (!s || CITIES.has(normalize(s))) return null;
@@ -168,6 +174,9 @@ export class Catalog {
   /** Éditeur lisible d'une édition ; une ville ou un champ vide : celui d'une édition sœur du même tome. */
   publisherOf(ed) {
     if (!ed) return null;
+    // Poche co-édité (« Christian Bourgois », collection « Pocket ») : sur la couverture et en librairie, c'est Pocket.
+    const imprint = IMPRINTS[normalize(ed.collection ?? '')];
+    if (imprint) return imprint;
     const own = publisherName(ed.publisher);
     if (own) return own;
     for (const en of this.linksByEdition.get(ed.id) ?? []) {
