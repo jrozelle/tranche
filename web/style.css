@@ -1513,3 +1513,14 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
   .buy-group .ean, .buy-item .ean { padding: .5rem 0; }
   .neighbours .link { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center; }
 }
+
+/* Lu sans l'avoir (emprunté, bibliothèque) */
+.read-tag { display: inline-block; color: var(--ok); font-size: .8rem; font-weight: 600; margin-left: .4rem; }
+.wish-group .read-tag, .buy-item .read-tag { margin-left: 0; }
+/* Sur le verdict orange, un vert serait illisible : un encart sombre, texte blanc. */
+.v-read { color: #fff; font-weight: 700; margin: .6rem 0 0; padding: .45rem .7rem; border-radius: 8px; background: rgb(0 0 0 / .28); }
+.re-src { border: 0; padding: 0; margin: 0 0 .8rem; display: grid; gap: .3rem; }
+.re-src legend { font-weight: 600; margin-bottom: .3rem; }
+.form .re-opt, .re-opt { display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: .6rem; min-height: 44px; text-align: left; }
+.form .re-opt input[type=radio], .form .re-opt input[type=checkbox] { width: 22px; height: 22px; flex: none; margin: 0; }
+.form .re-opt input[name=who] { flex: 1; min-width: 0; width: auto; }

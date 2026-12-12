@@ -314,7 +314,7 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
     // Un scan « inconnu » fait hors ligne : la fiche est cherchée quand il arrive, pour la prochaine fois.
     let unknown_scan = kind == "scan" && op["verdict"].as_str() == Some("unknown");
     // Un EAN qui n'est pas un ISBN : aucun catalogue à interroger.
-    let to_resolve = (matches!(kind.as_str(), "add_copy" | "confirm_copy" | "set_wish") || unknown_scan)
+    let to_resolve = (matches!(kind.as_str(), "add_copy" | "confirm_copy" | "set_wish" | "set_read") || unknown_scan)
         .then(|| isbn.clone().filter(|i| isbn::normalize(i).is_some()))
         .flatten();
 
@@ -338,7 +338,7 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
             "delete_series" => delete_series(&tx, &op)?,
             "place_edition" => place_edition(&tx, &op)?,
             "scan" => record_scan(&tx, &op, &device, &user)?,
-            "set_read" => set_read(&tx, &op, &user)?,
+            "set_read" => set_read(&tx, &op, isbn.as_deref(), &user)?,
             "add_member" => add_member(&tx, &op)?,
             "set_role" => set_role(&tx, &op, &user, proxy)?,
             "rename_member" => rename_member(&tx, &op, proxy)?,
@@ -484,8 +484,8 @@ fn confirm_copy_to(c: &Connection, copy_id: &str, new_edition: &str, verified: b
         inherit_blank(c, &old_edition, &new_edition, now)?;
         // Lu sur l'ancienne édition : lu sur la nouvelle aussi (confirmer un livre ne le rend pas « pas lu »).
         c.execute(
-            "INSERT INTO read_mark (id, user, edition_id, read_at, created_at, updated_at)
-             SELECT lower(hex(randomblob(16))), user, ?2, read_at, ?3, ?3 FROM read_mark WHERE edition_id = ?1 AND deleted_at IS NULL
+            "INSERT INTO read_mark (id, user, edition_id, read_at, source, created_at, updated_at)
+             SELECT lower(hex(randomblob(16))), user, ?2, read_at, source, ?3, ?3 FROM read_mark WHERE edition_id = ?1 AND deleted_at IS NULL
              ON CONFLICT (user, edition_id) DO NOTHING",
             rusqlite::params![old_edition, new_edition, now],
         )?;
@@ -742,8 +742,18 @@ fn add_member(c: &Connection, op: &Value) -> Result<Value> {
     Ok(json!({ "name": name, "display": display }))
 }
 
-fn set_read(c: &Connection, op: &Value, me: &str) -> Result<Value> {
-    let edition_id = op["edition_id"].as_str().ok_or_else(|| anyhow!("edition_id manquant"))?;
+fn set_read(c: &Connection, op: &Value, isbn13: Option<&str>, me: &str) -> Result<Value> {
+    // Par édition connue, ou par ISBN : un livre lu qui n'est pas à nous (emprunté, de la bibliothèque) n'est pas
+    // forcément au catalogue ; sa fiche est créée puis complétée en arrière-plan, comme une envie.
+    let by_isbn;
+    let edition_id = match (op["edition_id"].as_str(), isbn13) {
+        (Some(e), _) => e,
+        (None, Some(i)) => {
+            by_isbn = edition_for(c, i, op)?;
+            by_isbn.as_str()
+        }
+        (None, None) => bail!("ni édition ni ISBN"),
+    };
     // « Lu par… » : un parent marque la lecture d'un enfant (membre du foyer, avec ou sans compte).
     let user = op["for"].as_str().unwrap_or(me);
     if user != me {
@@ -754,10 +764,15 @@ fn set_read(c: &Connection, op: &Value, me: &str) -> Result<Value> {
     let now = db::now_ms();
     if read {
         let at = op["read_at"].as_i64().unwrap_or(now);
+        // Provenance (« Bibliothèque », « Prêté par Marc ») : présente dans l'opération, elle remplace l'ancienne ;
+        // absente, elle reste (changer la date ne l'efface pas).
+        let has_source = op.get("source").is_some();
+        let source = op["source"].as_str().and_then(db::clean_display).map(|s| s.chars().take(60).collect::<String>());
         c.execute(
-            "INSERT INTO read_mark (id, user, edition_id, read_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-             ON CONFLICT (user, edition_id) DO UPDATE SET read_at = excluded.read_at, deleted_at = NULL, updated_at = excluded.updated_at",
-            rusqlite::params![db::new_id(), user, edition_id, at, now],
+            "INSERT INTO read_mark (id, user, edition_id, read_at, source, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT (user, edition_id) DO UPDATE SET read_at = excluded.read_at, deleted_at = NULL, updated_at = excluded.updated_at,
+               source = CASE WHEN ?7 THEN excluded.source ELSE read_mark.source END",
+            rusqlite::params![db::new_id(), user, edition_id, at, source, now, has_source],
         )?;
         // Lu : ni « à lire » ni « en cours ».
         c.execute(
@@ -1653,6 +1668,20 @@ mod tests {
 
     /// Lu, pas lu, relu : une seule marque par personne et par édition ; celle des autres ne bouge pas.
     #[test]
+    fn read_elsewhere() {
+        let c = base();
+        // Lu sans l'avoir : par ISBN (fiche créée), avec sa provenance ; changer la date garde la provenance.
+        let r = set_read(&c, &json!({ "isbn": "9782070612758", "source": "Bibliothèque", "read_at": 0 }), Some("9782070612758"), "alice").unwrap();
+        let ed = r["edition_id"].as_str().unwrap().to_string();
+        set_read(&c, &json!({ "edition_id": ed, "read_at": 7 }), None, "alice").unwrap();
+        let (src, at): (Option<String>, i64) = c.query_row("SELECT source, read_at FROM read_mark WHERE user = 'alice'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((src.as_deref(), at), (Some("Bibliothèque"), 7));
+        set_read(&c, &json!({ "edition_id": ed, "source": "" }), None, "alice").unwrap();
+        let src: Option<String> = c.query_row("SELECT source FROM read_mark WHERE user = 'alice'", [], |r| r.get(0)).unwrap();
+        assert_eq!(src, None, "provenance effacée");
+    }
+
+    #[test]
     fn reading_states() {
         let c = base();
         let ed = edition(&c, None, "OPA");
@@ -1665,7 +1694,7 @@ mod tests {
         assert_eq!(state().as_deref(), Some("en_cours"));
         assert!(set_reading(&c, &json!({ "edition_id": ed, "state": "fini" }), "alice").is_err());
         // Lu : plus « en cours ».
-        set_read(&c, &json!({ "edition_id": ed }), "alice").unwrap();
+        set_read(&c, &json!({ "edition_id": ed }), None, "alice").unwrap();
         assert_eq!(state(), None);
         set_reading(&c, &json!({ "edition_id": ed, "state": "a_lire" }), "alice").unwrap();
         set_reading(&c, &json!({ "edition_id": ed }), "alice").unwrap();
@@ -1677,20 +1706,20 @@ mod tests {
         let c = base();
         db::declare_user(&c, "bob", "Bob").unwrap();
         let ed = edition(&c, None, "OPA");
-        set_read(&c, &json!({ "edition_id": ed, "read_at": 5 }), "alice").unwrap();
-        set_read(&c, &json!({ "edition_id": ed }), "bob").unwrap();
-        set_read(&c, &json!({ "edition_id": ed, "read": false }), "alice").unwrap();
+        set_read(&c, &json!({ "edition_id": ed, "read_at": 5 }), None, "alice").unwrap();
+        set_read(&c, &json!({ "edition_id": ed }), None, "bob").unwrap();
+        set_read(&c, &json!({ "edition_id": ed, "read": false }), None, "alice").unwrap();
         let live = |u: &str| -> i64 {
             c.query_row("SELECT count(*) FROM read_mark WHERE user = ?1 AND deleted_at IS NULL", [u], |r| r.get(0)).unwrap()
         };
         assert_eq!((live("alice"), live("bob")), (0, 1));
-        set_read(&c, &json!({ "edition_id": ed, "read_at": 9 }), "alice").unwrap();
+        set_read(&c, &json!({ "edition_id": ed, "read_at": 9 }), None, "alice").unwrap();
         let (n, at): (i64, i64) = c.query_row("SELECT count(*), max(read_at) FROM read_mark WHERE user = 'alice'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((n, at), (1, 9));
         // Pour un enfant du foyer ; jamais pour un inconnu ni pour « commun ».
-        set_read(&c, &json!({ "edition_id": ed, "for": "bob" }), "alice").unwrap();
-        assert!(set_read(&c, &json!({ "edition_id": ed, "for": "inconnu" }), "alice").is_err());
-        assert!(set_read(&c, &json!({ "edition_id": ed, "for": "commun" }), "alice").is_err());
+        set_read(&c, &json!({ "edition_id": ed, "for": "bob" }), None, "alice").unwrap();
+        assert!(set_read(&c, &json!({ "edition_id": ed, "for": "inconnu" }), None, "alice").is_err());
+        assert!(set_read(&c, &json!({ "edition_id": ed, "for": "commun" }), None, "alice").is_err());
     }
 
     #[test]
@@ -1773,7 +1802,7 @@ mod tests {
         let c = base();
         let old = edition(&c, None, "OPA");
         c.execute("INSERT INTO copy (id, edition_id, owner, status, edition_verified, created_at, updated_at) VALUES ('k', ?1, 'alice', 'possede', 0, 0, 0)", [&old]).unwrap();
-        set_read(&c, &json!({ "edition_id": old }), "alice").unwrap();
+        set_read(&c, &json!({ "edition_id": old }), None, "alice").unwrap();
         let r = confirm_copy(&c, &json!({ "copy_id": "k" }), Some("9782803612345")).unwrap();
         let new = r["edition_id"].as_str().unwrap();
         let n: i64 = c.query_row("SELECT count(*) FROM read_mark WHERE edition_id = ?1 AND user = 'alice' AND deleted_at IS NULL", [new], |r| r.get(0)).unwrap();

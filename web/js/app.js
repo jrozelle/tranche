@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=59';
-import * as sync from './sync.js?v=59';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=59';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=59';
+import * as store from './store.js?v=60';
+import * as sync from './sync.js?v=60';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=60';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=60';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1005,6 +1005,11 @@ function showVerdict(v) {
     if (me && canEdit() && !v.noIsbn && users.length > 1) actions.push(`<button class="link" data-act="wish-for">Envie pour quelqu’un d’autre…</button>`);
   }
 
+  // Lu sans l'avoir (emprunté, bibliothèque) : dit avant d'acheter ; sinon, on peut le noter d'ici.
+  const absent = ['missing', 'unknown_known', 'waiting', 'upcoming'].includes(v.kind) || (v.kind === 'unknown' && !v.noIsbn);
+  const readMk = me && ed ? cat.readOf(ed.id, me) : null;
+  const readHere = absent && readMk ? `<p class="v-read">✓ ${h(readNote(readMk))}</p>` : '';
+  if (absent && me && !readMk && !v.noIsbn) actions.push(`<button class="link" data-act="read-elsewhere">Je l’ai lu (emprunté, bibliothèque…)</button>`);
   el.innerHTML = `<div class="v-card">
     <div class="v-head"><span class="v-icon">${meta.icon}</span><span class="v-word">${h(meta.word)}</span></div>
     <div class="v-body">
@@ -1019,6 +1024,7 @@ function showVerdict(v) {
           return b ? `<div class="sub">Prix ${b.est ? '≈ ' : ''}<b>${euros(b.cents)}</b>${b.est ? ' (estimé)' : ''}</div>` : '';
         })() : ed?.price_cents != null ? `<div class="sub">Prix éditeur ${priceHtml(ed)}</div>` : ''}
         ${detail}
+        ${readHere}
         ${v.kind === 'missing' && !v.integrale && v.series && v.entry ? (() => {
           // Une intégrale contient ce tome et d'autres qui manquent : souvent moins chère que les albums un à un.
           const int = cat.integralesCovering(v.series.id, v.entry.id)[0];
@@ -1044,6 +1050,7 @@ function showVerdict(v) {
       return openBook(e.target.closest('[data-ed]').dataset.ed);
     }
     if (act === 'buy') return v.noIsbn ? (closeVerdict(false), openAddForm(v)) : buy(v);
+    if (act === 'read-elsewhere') return openReadElsewhere(ed ? { ed } : { isbn: v.isbn, title: onlineTitle?.(v.isbn) }, () => closeVerdict());
     if (act === 'wish' || act === 'wish-for') {
       (async () => {
         const who = act === 'wish' ? me : await pickPerson('Envie de qui ?');
@@ -1871,7 +1878,7 @@ const FILTERS = {
       const who = readerShown();
       const years = new Set();
       for (const m of cat.reads.values()) { const r = m.get(who); if (r?.read_at) years.add(new Date(r.read_at).getFullYear()); }
-      return [['lu', 'Lus'], ['non_lu', 'Pas lus'], ['en_cours', 'En cours'], ['a_lire', 'À lire'], ...[...years].sort((a, b) => b - a).map((y) => [`an-${y}`, `Lus en ${y}`])];
+      return [['lu', 'Lus'], ['non_lu', 'Pas lus'], ['ailleurs', 'Lus, pas à nous'], ['en_cours', 'En cours'], ['a_lire', 'À lire'], ...[...years].sort((a, b) => b - a).map((y) => [`an-${y}`, `Lus en ${y}`])];
     },
   },
 };
@@ -1984,6 +1991,8 @@ function onLibraryClick(e) {
   if (ow) return wishByIsbn(ow);
   const owf = e.target.closest('[data-owish-for]')?.dataset.owishFor;
   if (owf) return pickPerson('Envie de qui ?').then((who) => who && wishByIsbn(owf, who));
+  const ord = e.target.closest('[data-oread]')?.dataset.oread;
+  if (ord) return openReadElsewhere(cat.byIsbn.get(ord) ? { ed: cat.byIsbn.get(ord) } : { isbn: ord, title: onlineTitle(ord) }, () => renderLibrary());
   const oa = e.target.closest('[data-oadd]')?.dataset.oadd;
   if (oa) return cat.byIsbn.get(oa) && cat.copiesOf(cat.byIsbn.get(oa).id).length ? openBook(cat.byIsbn.get(oa).id) : openAddForm(cat.verdict(oa), { title: onlineTitle(oa) });
   if (la === 'scan') return onTab('scan');
@@ -2162,6 +2171,18 @@ function renderLibraryResults() {
     : '') + (recent.length >= 4 && onlyOwner && ui.sort !== 'recent'
     ? shelfOf('<h2>Ajoutés récemment</h2>', recent.map((x) => bookCard(x)).join(''))
     : '');
+  // Lus mais pas à nous (empruntés, de la bibliothèque) : ils n'ont pas d'exemplaire, la liste vient des lectures.
+  if (ui.lu === 'ailleurs') {
+    const who = readerShown();
+    const list = [...cat.reads].map(([id, m]) => ({ ed: cat.editions.get(id), m: m.get(who) }))
+      .filter(({ ed, m }) => ed && m && !cat.copiesOf(ed.id).length)
+      .sort((a, b) => (b.m.read_at || 0) - (a.m.read_at || 0));
+    count.textContent = `${list.length} livre${list.length > 1 ? 's' : ''}`;
+    out.innerHTML = list.length
+      ? `<div class="grid">${list.map(({ ed }) => bookCard({ ed, copies: [], entry: cat.entriesOf(ed.id).find((e) => !e.out_of_numbering) ?? cat.entriesOf(ed.id)[0] ?? null }, '', cat.readMark(ed.id, who)?.source || 'Lu ailleurs')).join('')}</div>`
+      : '<p class="empty">Aucun livre lu ailleurs pour l’instant. Au scan ou sur la fiche d’un livre qui n’est pas à vous : « Je l’ai lu ».</p>';
+    return afterShelves();
+  }
   // Filtre de lecture (lus, lus en 2025, en cours, à lire) : les livres eux-mêmes, du plus récemment lu, jamais une
   // carte de série (on cherche « ce que j'ai lu cet été », pas la série).
   if (ui.lu && ui.lu !== 'non_lu') {
@@ -3082,7 +3103,7 @@ function renderBookPage(editionId) {
   // Pas encore lu : « À lire » ou « En cours » ; lu : la date, modifiable (« lu cet été », pas le jour de la saisie).
   const rstate = me && !rm ? cat.readingOf(ed.id, me) : null;
   const readingBtns = !me || rm ? '' : `<span class="reading-btns">${[['en_cours', '▶ En cours'], ['a_lire', 'À lire']].map(([k, l]) => `<button class="link${rstate === k ? ' on' : ''}" data-act="reading" data-state="${k}" aria-pressed="${rstate === k}">${l}</button>`).join('')}</span>`;
-  const readDateBtn = me && ownRead ? `<button class="link read-date" data-act="read-date" title="Changer la date de lecture">${ownRead.read_at ? `lu le ${h(readDate(ownRead))}` : 'lu, date inconnue'}</button>` : '';
+  const readDateBtn = me && ownRead ? `<button class="link read-date" data-act="read-date" title="Changer la date de lecture">${ownRead.read_at ? `lu le ${h(readDate(ownRead))}` : 'lu, date inconnue'}${ownRead.source ? ` · ${h(ownRead.source)}` : ''}</button>` : '';
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
       ${canEdit() && copies.some((c) => !cat.loans.has(c.id)) ? '<button role="menuitem" data-act="lend">Prêter…</button>' : ''}
       ${me && !isInt && entry && !entry.out_of_numbering && Number(entry.number) > 1 ? `<button role="menuitem" data-act="read-upto">Lu jusqu’ici (T.1 à ${h(entry.number)})</button>` : ''}
@@ -3187,7 +3208,7 @@ function renderBookPage(editionId) {
     if (e.target.closest('[data-act=place]')) return openPlaceSheet(ed, entries[0].series_id);
     if (e.target.closest('[data-act=editions]')) return openEditionsSheet(entry, copies);
     if (e.target.closest('[data-act=copy-ean]')) return copyEan(ean);
-    if (e.target.closest('[data-act=read]')) return setRead(ed, !cat.readMark(ed.id, me));
+    if (e.target.closest('[data-act=read]')) return !mine && !cat.readMark(ed.id, me) ? openReadElsewhere({ ed }) : setRead(ed, !cat.readMark(ed.id, me));
     const rb = e.target.closest('[data-act=reading]');
     if (rb) return setReading(ed, cat.readingOf(ed.id, me) === rb.dataset.state ? null : rb.dataset.state);
     if (e.target.closest('[data-act=read-date]')) return openReadDateSheet(ed);
@@ -3843,7 +3864,7 @@ function renderBuy() {
     const sub = soon ? `Annoncé${/^\d{4}-\d{2}-\d{2}/.test(t.entry.published ?? '') ? ` · ${releaseText(t.entry.published)}` : t.entry.published ? ` · dépôt légal ${h(t.entry.published)}` : ''}` : old ? `<span class="wrap">${h(oldEditionNote(ed))}</span>${estTxt ? ` · ${estTxt}` : ''}` : b?.est ? [!g.publisher && ed && cat.publisherOf(ed) && h(cat.publisherOf(ed)), estTxt].filter(Boolean).join(' · ') : priceLine(ed, { ean: false, publisher: !g.publisher });
     const inB = basket.has(t.entry.id);
     return `<li class="${soon ? 'soon' : ''}${inB ? ' in-basket' : ''}">${soon ? '' : `<label class="basket-chk" title="${inB ? 'Retirer du panier' : 'Mettre au panier'}">${BASKET_ICON}<input type="checkbox" data-basket="${h(t.entry.id)}" ${inB ? 'checked' : ''} aria-label="Au panier : ${h(g.s.name)} tome ${h(t.entry.number)}"></label>`}
-      <div class="buy-main"><button class="buy-item" ${ed ? `data-edition="${h(ed.id)}"` : `data-series="${h(t.entry.series_id)}" data-entry="${h(t.entry.id)}"`}>${cover(ed, 'small')}<span><b>T.${h(t.entry.number)}${tt ? ` · ${h(tt)}` : ''}</b>${inB ? '<span class="basket-tag">Dans le panier</span>' : ''}${sub ? `<span class="sub">${sub}</span>` : ''}${!soon && !old && ed?.isbn13 ? `<span class="ean" data-ean="${h(ed.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(ed.isbn13)}</span>` : ''}</span></button></div></li>`;
+      <div class="buy-main"><button class="buy-item" ${ed ? `data-edition="${h(ed.id)}"` : `data-series="${h(t.entry.series_id)}" data-entry="${h(t.entry.id)}"`}>${cover(ed, 'small')}<span><b>T.${h(t.entry.number)}${tt ? ` · ${h(tt)}` : ''}</b>${inB ? '<span class="basket-tag">Dans le panier</span>' : ''}${(() => { const m = me && (cat.linksByEntry.get(t.entry.id) ?? []).map((id) => cat.readOf(id, me)).find(Boolean); return m ? `<span class="read-tag" title="${h(readNote(m))}">déjà lu${m.source ? ` · ${h(m.source)}` : ''}</span>` : ''; })()}${sub ? `<span class="sub">${sub}</span>` : ''}${!soon && !old && ed?.isbn13 ? `<span class="ean" data-ean="${h(ed.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(ed.isbn13)}</span>` : ''}</span></button></div></li>`;
   };
   const fold = (rows, max) => (rows.length > max
     ? `${rows.slice(0, max).join('')}<li class="more-li"><button class="link" data-unfold>${rows.length - max > 1 ? `voir les ${rows.length - max} autres` : 'voir l’autre'}</button></li>${rows.slice(max).map((x) => x.replace('<li class="', '<li hidden class="extra ')).join('')}`
@@ -3911,7 +3932,7 @@ function renderBuy() {
         <ul class="list">${items.map(({ ed }) => {
           const w = cat.wishByEdition.get(ed.id)?.get(u);
           const gift = u !== me ? gifts.find((g) => g.recipient === u && g.edition_id === ed.id) : null;
-          return `<li data-edition="${h(ed.id)}">${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${[seriesLabel(cat.entriesOf(ed.id)[0], ed), cat.publisherOf(ed), ed.current_price_cents > 0 ? euros(ed.current_price_cents) : ed.price_cents > 0 ? euros(ed.price_cents) : ''].filter(Boolean).map(h).join(' · ')}</div>${w?.note ? `<div class="wish-note">« ${h(w.note)} »</div>` : ''}${gift ? `<div class="wish-gift">🎁 Réservé par ${h(gift.giver)}</div>` : ''}${u === me ? `<button class="link wish-note-edit" data-wish-note="${h(ed.id)}">${w?.note ? 'Changer la note' : 'Ajouter une note'}</button>` : ''}</div></li>`;
+          return `<li data-edition="${h(ed.id)}">${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${[seriesLabel(cat.entriesOf(ed.id)[0], ed), cat.publisherOf(ed), ed.current_price_cents > 0 ? euros(ed.current_price_cents) : ed.price_cents > 0 ? euros(ed.price_cents) : ''].filter(Boolean).map(h).join(' · ')}</div>${w?.note ? `<div class="wish-note">« ${h(w.note)} »</div>` : ''}${cat.readOf(ed.id, u) ? `<div class="read-tag">${h(readNote(cat.readOf(ed.id, u)))}</div>` : ''}${gift ? `<div class="wish-gift">🎁 Réservé par ${h(gift.giver)}</div>` : ''}${u === me ? `<button class="link wish-note-edit" data-wish-note="${h(ed.id)}">${w?.note ? 'Changer la note' : 'Ajouter une note'}</button>` : ''}</div></li>`;
         }).join('')}</ul></div>`).join('')}</section>`
     : '';
   el.innerHTML = `<div class="buy">
@@ -4296,7 +4317,7 @@ async function searchOnlineInto(out, q, { cachedOnly = false } = {}) {
         const owned = ed && cat.copiesOf(ed.id).length;
         const wished = ed && cat.wishByEdition.get(ed.id)?.has(me);
         return `<li>${r.cover_url ? `<img class="cover small" alt="" loading="lazy" referrerpolicy="no-referrer" src="${h(r.cover_url)}">` : ''}<div><b>${h(r.title ?? r.isbn13)}</b><div class="sub">${h([r.authors?.join(', '), r.publisher, r.published?.slice(0, 4)].filter(Boolean).join(' · '))}</div></div>
-          <span class="online-acts">${owned ? '<span class="state-tag st-possede">✓ Vous l’avez</span>' : `${me ? `<button class="btn small${wished ? ' is-wished' : ''}" data-owish="${h(r.isbn13)}" ${wished ? 'disabled' : ''} aria-label="Envie : ${h(r.title ?? '')}">${wished ? '♥' : '♡'}</button>${users.length > 1 ? `<button class="btn small" data-owish-for="${h(r.isbn13)}" aria-label="Envie pour quelqu’un d’autre : ${h(r.title ?? '')}" title="Envie pour quelqu’un d’autre">♡…</button>` : ''}` : ''}<button class="btn small" data-oadd="${h(r.isbn13)}" aria-label="Ajouter : ${h(r.title ?? '')}">Ajouter</button>`}</span></li>`;
+          <span class="online-acts">${owned ? '<span class="state-tag st-possede">✓ Vous l’avez</span>' : `${me ? `<button class="btn small${wished ? ' is-wished' : ''}" data-owish="${h(r.isbn13)}" ${wished ? 'disabled' : ''} aria-label="Envie : ${h(r.title ?? '')}">${wished ? '♥' : '♡'}</button>${users.length > 1 ? `<button class="btn small" data-owish-for="${h(r.isbn13)}" aria-label="Envie pour quelqu’un d’autre : ${h(r.title ?? '')}" title="Envie pour quelqu’un d’autre">♡…</button>` : ''}` : ''}<button class="btn small" data-oadd="${h(r.isbn13)}" aria-label="Ajouter : ${h(r.title ?? '')}">Ajouter</button>${me && !(cat.byIsbn.get(r.isbn13) && cat.readOf(cat.byIsbn.get(r.isbn13).id, me)) ? `<button class="btn small" data-oread="${h(r.isbn13)}" aria-label="Lu sans l’avoir : ${h(r.title ?? '')}" title="Je l’ai lu (emprunté, bibliothèque…)">Lu</button>` : ''}`}</span></li>`;
       }).join('')}</ul>`
       : '<p class="sub">Rien trouvé en ligne.</p>';
   } catch (err) {
@@ -4824,15 +4845,15 @@ const readDate = (m) => (m.read_at ? frDate(m.read_at) : 'à une date inconnue')
 
 /** Lu / pas lu pour la personne connectée (ou, « Lu par… », un autre membre du foyer), tout de suite à l'écran
  *  (hors ligne compris), puis envoyé. */
-async function setRead(ed, read, who = me, quiet = false, at = null) {
+async function setRead(ed, read, who = me, quiet = false, at = null, source = undefined) {
   const now = Date.now();
   const cur = cat.readMark(ed.id, who);
   if (!read && !cur) return;
   const readAt = at ?? now;
   await store.putPending('read_mark', read
-    ? { id: cur?.id ?? `local-${who}-${ed.id}`, user: who, edition_id: ed.id, read_at: readAt, created_at: now, updated_at: now }
+    ? { id: cur?.id ?? `local-${who}-${ed.id}`, user: who, edition_id: ed.id, read_at: readAt, source: source === undefined ? cur?.source ?? null : source || null, created_at: now, updated_at: now }
     : { ...cur, deleted_at: now, updated_at: now });
-  await sync.queue({ kind: 'set_read', edition_id: ed.id, read, read_at: readAt, ...(who !== me ? { for: who } : {}) });
+  await sync.queue({ kind: 'set_read', edition_id: ed.id, read, read_at: readAt, ...(source !== undefined ? { source } : {}), ...(who !== me ? { for: who } : {}) });
   await reload();
   if (read && who === me && !quiet) setTimeout(() => nudgeNotifications(ed), 5500);
   if (quiet) return;
@@ -4884,6 +4905,58 @@ function nudgeNotifications(ed) {
   const allRead = owned.length >= 2 && owned.every((t) => (cat.linksByEntry.get(t.entry.id) ?? []).some((id) => cat.readOf(id, me)));
   if (!allRead || !nudgedOnce('push')) return;
   toast(`Vous avez tout lu ${h(de(s?.name ?? 'la série'))}. Être prévenu quand le prochain tome sort ?`, { label: 'Oui', run: pushOn }, 12000);
+}
+
+/**
+ * « Je l'ai lu » d'un livre qui n'est pas à nous (emprunté, de la bibliothèque) : d'où il venait et quand. Ainsi, si
+ * on l'achète un jour, c'est en connaissance de cause. target : { ed } (fiche connue) ou { isbn, title }.
+ */
+function openReadElsewhere(target, done = null) {
+  const title = target.ed ? displayTitle(target.ed) : target.title || `Code ${target.isbn}`;
+  const known = prefs.readSources ?? [];
+  openSheet(`<h2>Je l’ai lu</h2><p class="sub">${h(title)} · pas dans la bibliothèque</p>
+    <form id="re-form" class="form">
+      <fieldset class="re-src"><legend>D’où venait-il ?</legend>
+        <label class="re-opt"><input type="radio" name="src" value="Bibliothèque" checked> Bibliothèque</label>
+        <label class="re-opt"><input type="radio" name="src" value="pret"> Prêté par <input name="who" maxlength="40" placeholder="prénom" autocomplete="off" list="re-known"></label>
+        <label class="re-opt"><input type="radio" name="src" value=""> Je ne précise pas</label>
+        <datalist id="re-known">${known.map((k) => `<option value="${h(k)}">`).join('')}</datalist>
+      </fieldset>
+      <label>Lu le <input type="date" name="d" value="${today()}" max="${today()}"></label>
+      <label class="re-opt"><input type="checkbox" name="unknown"> Je ne sais plus quand</label>
+      <div class="actions"><button type="button" class="btn" data-act="close">Annuler</button><button class="btn primary">C’est noté</button></div>
+    </form>`);
+  $('#sheet').onclick = (e) => e.target.closest('[data-act=close]') && closeSheet();
+  // Taper un prénom choisit « Prêté par ».
+  $('#re-form [name=who]').addEventListener('input', () => { $('#re-form [name=src][value=pret]').checked = true; });
+  $('#re-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const choice = f.src.value;
+    const who = f.who.value.trim();
+    const source = choice === 'pret' ? (who ? `Prêté par ${who}` : 'Emprunté') : choice;
+    if (choice === 'pret' && who) {
+      prefs.readSources = [who, ...known.filter((k) => k !== who)].slice(0, 8);
+      savePrefs();
+    }
+    const at = f.unknown.checked || !f.d.value ? 0 : new Date(`${f.d.value}T12:00:00`).getTime();
+    closeSheet();
+    if (target.ed) {
+      await setRead(target.ed, true, me, true, at, source);
+    } else {
+      await sync.queue({ kind: 'set_read', isbn: target.isbn, read: true, read_at: at, source });
+      await sync.sync();
+      await reload();
+    }
+    toast(`« ${h(title)} » : lu${source ? ` (${h(source.charAt(0).toLowerCase() + source.slice(1))})` : ''}`);
+    done?.();
+  };
+}
+
+/** « Déjà lu le 3 mars 2025 · Bibliothèque » : ce qu'on sait d'une lecture, pour ne pas racheter sans le savoir. */
+function readNote(m) {
+  if (!m) return '';
+  return `Déjà lu ${m.read_at ? `le ${readDate(m)}` : '(date inconnue)'}${m.source ? ` · ${m.source}` : ''}`;
 }
 
 /** « À lire », « En cours » ou rien (state null), pour soi. */
