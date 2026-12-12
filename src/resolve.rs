@@ -329,29 +329,40 @@ pub fn align_type(conn: &Connection, edition_id: &str) -> Result<bool> {
 
 /// Livres de type inconnu (« autre », aucune source n'a donné de type) hors série : la collection ou l'éditeur
 /// le disent souvent. Une collection « roman », « policier », « thriller »… ou un poche d'au moins 150 pages est un
-/// roman ; un éditeur de beaux livres (Taschen, Rizzoli…) fait un beau livre. Renvoie les titres typés.
+/// roman ; un éditeur de beaux livres (Taschen, Rizzoli…) fait un beau livre, de photographie un livre photo ;
+/// une collection de développement personnel ou de psychologie un guide (aussi pour un roman seulement deviné).
+/// Renvoie les titres typés.
 pub fn guess_unknown_types(conn: &Connection) -> Result<Vec<String>> {
-    let eds: Vec<(String, String, Option<String>, Option<String>, Option<i64>, String)> = conn
+    let eds: Vec<(String, String, Option<String>, Option<String>, Option<i64>, String, String)> = conn
         .prepare(
-            "SELECT e.id, e.title, e.collection, e.publisher, e.pages, e.locked FROM edition e
-              WHERE e.deleted_at IS NULL AND e.book_type = 'autre' AND json_extract(e.sources, '$.book_type') IS NULL
+            "SELECT e.id, e.title, e.collection, e.publisher, e.pages, e.locked, e.book_type FROM edition e
+              WHERE e.deleted_at IS NULL
+                AND ((e.book_type = 'autre' AND json_extract(e.sources, '$.book_type') IS NULL)
+                     OR (e.book_type = 'roman' AND json_extract(e.sources, '$.book_type') = 'devine'))
                 AND EXISTS (SELECT 1 FROM copy k WHERE k.edition_id = e.id AND k.deleted_at IS NULL)",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
         .collect::<rusqlite::Result<_>>()?;
     const NOVEL: &[&str] = &["roman", "romans", "policier", "policiers", "thriller", "thrillers", "polar", "polars", "noir", "suspense", "science fiction", "fantasy", "litterature"];
     const POCHE: &[&str] = &["pocket", "presse pocket", "presses pocket", "livre de poche", "le livre de poche", "lgf", "j ai lu", "folio", "points", "10 18", "babel"];
     const ART: &[&str] = &["taschen", "rizzoli", "phaidon", "assouline", "thames", "chene"];
     const PHOTO: &[&str] = &["aperture", "steidl", "delpire", "xavier barral", "kehrer", "mack"];
+    const SELF_HELP: &[&str] = &["developpement personnel", "psychologie", "vie pratique", "bien etre", "pratique"];
+    const SELF_HELP_PUB: &[&str] = &["jouvence", "leduc"];
     let mut done = Vec::new();
-    for (id, title, collection, publisher, pages, locked) in eds {
+    for (id, title, collection, publisher, pages, locked, current) in eds {
         if serde_json::from_str::<Vec<String>>(&locked).unwrap_or_default().iter().any(|f| f == "book_type") {
             continue;
         }
         let col = db::name_key(collection.as_deref().unwrap_or(""));
         let publ = db::name_key(publisher.as_deref().unwrap_or(""));
         let has = |text: &str, list: &[&str]| list.iter().any(|w| format!(" {text} ").contains(&format!(" {w} ")));
-        let ty = if has(&col, NOVEL) || ((has(&col, POCHE) || has(&publ, POCHE)) && pages.is_some_and(|p| p >= 150)) {
+        // Développement personnel, psychologie, vie pratique : un guide, pas un roman (le poche le faisait deviner).
+        let ty = if has(&col, SELF_HELP) || has(&publ, SELF_HELP_PUB) {
+            "guide"
+        } else if current == "roman" {
+            continue; // un roman deviné ne change que pour un guide
+        } else if has(&col, NOVEL) || ((has(&col, POCHE) || has(&publ, POCHE)) && pages.is_some_and(|p| p >= 150)) {
             "roman"
         } else if has(&publ, PHOTO) {
             "photo"
@@ -1447,9 +1458,15 @@ mod tests {
         mk("Un poche", Some("POCKET"), Some("Presse Pocket"), Some(475));
         mk("Une maison", None, Some("Rizzoli Publications"), None);
         mk("Un petit livre", Some("Poches Jouvence"), Some("Jouvence"), Some(141));
+        mk("Une énigme", Some("Jeux"), None, Some(90));
+        let amis = mk("Se faire des amis", Some("Psychologie et Développement personnel"), Some("LGF"), Some(250));
+        c.execute("UPDATE edition SET book_type = 'roman', sources = '{\"book_type\":\"devine\"}' WHERE id = ?1", [&amis]).unwrap();
         let mut got = guess_unknown_types(&c).unwrap();
         got.sort();
-        assert_eq!(got, vec!["Un poche", "Un polar", "Une maison"]);
+        assert_eq!(got, vec!["Se faire des amis", "Un petit livre", "Un poche", "Un polar", "Une maison"]);
+        let ty: String = c.query_row("SELECT book_type FROM edition WHERE id = ?1", [&amis], |r| r.get(0)).unwrap();
+        assert_eq!(ty, "guide");
+        assert!(guess_unknown_types(&c).unwrap().is_empty(), "stable");
     }
 
     #[test]
