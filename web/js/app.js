@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=47';
-import * as sync from './sync.js?v=47';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=47';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=47';
+import * as store from './store.js?v=48';
+import * as sync from './sync.js?v=48';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=48';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=48';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -175,9 +175,20 @@ const yearOf = (ed) => parseInt(ed?.published ?? '', 10) || 0;
 const isOldPrice = (ed) => !(ed?.current_price_cents > 0) && ed?.price_cents != null && !!yearOf(ed) && cat.year - yearOf(ed) > 5;
 
 /** Prix d'une édition : le prix neuf relevé chez les libraires, sinon « 16,50 € », ou « 9,20 € en 2004 » en gris. */
+/** D'où vient le prix éditeur d'une édition (« bnf », « google », « edition_actuelle »…). */
+function priceSource(ed) {
+  try {
+    return JSON.parse(ed?.sources ?? '{}').price_cents ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function priceHtml(ed) {
   if (ed?.current_price_cents > 0) return `<span title="Prix neuf actuel chez les libraires">${euros(ed.current_price_cents)}</span>`;
   if (ed?.price_cents == null) return '';
+  // Livre épuisé : prix neuf de l'édition qu'on achèterait aujourd'hui pour le remplacer.
+  if (priceSource(ed) === 'edition_actuelle') return `<span class="old-price" title="Édition épuisée : prix neuf de l’édition actuelle du même livre">≈ ${euros(ed.price_cents)} (édition actuelle)</span>`;
   return isOldPrice(ed) ? `<span class="old-price" title="Prix de ${yearOf(ed)}, sans doute plus élevé aujourd’hui">${euros(ed.price_cents)} en ${yearOf(ed)}</span>` : euros(ed.price_cents);
 }
 

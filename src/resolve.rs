@@ -987,43 +987,63 @@ impl Resolver {
     }
 
     /// Livres possédés sans aucun prix : une recherche à la BnF (prix en euros ou en francs) puis chez Google
-    /// (prix en euros), une seule fois par livre, `pace` entre deux livres. Renvoie le nombre de prix trouvés.
+    /// (prix en euros) ; à défaut, livre épuisé, le prix neuf de son édition actuelle chez Les Libraires (marqué
+    /// « edition_actuelle » : c'est ce que coûterait le remplacer). Chaque recherche une seule fois par livre,
+    /// `pace` entre deux. Renvoie le nombre de prix trouvés.
     pub async fn fill_missing_prices(&self, database: &db::Db, pace: std::time::Duration) -> Result<usize> {
-        let todo: Vec<(String, String)> = with_db(database, |c| {
+        let todo: Vec<(String, String, String, Option<String>, bool, Option<String>)> = with_db(database, |c| {
             Ok(c.prepare(
-                "SELECT DISTINCT e.id, e.isbn13 FROM edition e JOIN copy k ON k.edition_id = e.id AND k.deleted_at IS NULL
+                "SELECT DISTINCT e.id, e.isbn13, e.title,
+                        (SELECT p.name FROM edition_contributor ec JOIN contributor p ON p.id = ec.contributor_id
+                          WHERE ec.edition_id = e.id AND ec.deleted_at IS NULL AND ec.role <> 'traduction' ORDER BY ec.position LIMIT 1),
+                        json_extract(e.sources, '$.price_checked') IS NOT NULL, e.publisher
+                   FROM edition e JOIN copy k ON k.edition_id = e.id AND k.deleted_at IS NULL
                   WHERE e.deleted_at IS NULL AND e.isbn13 LIKE '97%' AND e.price_cents IS NULL AND COALESCE(e.current_price_cents, 0) = 0
-                    AND json_extract(e.sources, '$.price_checked') IS NULL LIMIT 20",
+                    AND (json_extract(e.sources, '$.price_checked') IS NULL OR json_extract(e.sources, '$.estimate_checked') IS NULL)
+                  LIMIT 20",
             )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
             .collect::<rusqlite::Result<_>>()?)
         })
         .await?;
         let mut found = 0;
-        for (id, isbn) in todo {
+        for (id, isbn, title, author, checked, publisher) in todo {
             tokio::time::sleep(pace).await;
-            let bnf_price = match bnf::Client::new(self.http.clone()).by_isbn(&isbn).await {
-                Ok(n) => n.and_then(|n| n.price_cents),
-                Err(e) => {
-                    tracing::warn!("prix manquant {isbn}, BnF : {e:#} ; reprise au prochain démarrage");
-                    return Ok(found);
+            let mut price: Option<(i64, &str, Option<String>)> = None;
+            if !checked {
+                match bnf::Client::new(self.http.clone()).by_isbn(&isbn).await {
+                    Ok(n) => price = n.and_then(|n| n.price_cents).map(|p| (p, "bnf", None)),
+                    Err(e) => {
+                        tracing::warn!("prix manquant {isbn}, BnF : {e:#} ; reprise au prochain démarrage");
+                        return Ok(found);
+                    }
                 }
-            };
-            let (price, src) = match bnf_price {
-                Some(p) => (Some(p), "bnf"),
-                None => (sources::google_books(&self.http, &isbn).await.ok().flatten().and_then(|g| g.price_cents), "google"),
-            };
+                if price.is_none() {
+                    price = sources::google_books(&self.http, &isbn).await.ok().flatten().and_then(|g| g.price_cents).map(|p| (p, "google", None));
+                }
+            }
+            if price.is_none() {
+                match crate::libraires::current_edition_price(&self.http, &title, author.as_deref(), publisher.as_deref(), std::time::Duration::from_secs(2)).await {
+                    Ok(Some((p, from))) => price = Some((p, "edition_actuelle", Some(from))),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("prix de l'édition actuelle de « {title} » : {e:#}"),
+                }
+            }
             found += price.is_some() as usize;
             with_db(database, move |c| {
-                let (sources, locked): (String, String) = c.query_row("SELECT sources, locked FROM edition WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                let mut sources = serde_json::from_str::<Map<String, Value>>(&sources).unwrap_or_default();
-                sources.insert("price_checked".into(), Value::from(db::now_ms()));
+                let (srcs, locked): (String, String) = c.query_row("SELECT sources, locked FROM edition WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let mut srcs = serde_json::from_str::<Map<String, Value>>(&srcs).unwrap_or_default();
+                srcs.insert("price_checked".into(), Value::from(db::now_ms()));
+                srcs.insert("estimate_checked".into(), Value::from(db::now_ms()));
                 let locked = serde_json::from_str::<Vec<String>>(&locked).unwrap_or_default().iter().any(|f| f == "price_cents");
-                if let (Some(p), false) = (price, locked) {
-                    sources.insert("price_cents".into(), Value::from(src));
+                if let (Some((p, src, from)), false) = (price, locked) {
+                    srcs.insert("price_cents".into(), Value::from(src));
+                    if let Some(f) = from.filter(|f| !f.is_empty()) {
+                        srcs.insert("price_from".into(), Value::from(f));
+                    }
                     c.execute("UPDATE edition SET price_cents = ?2, updated_at = ?3 WHERE id = ?1 AND price_cents IS NULL", rusqlite::params![id, p, db::now_ms()])?;
                 }
-                c.execute("UPDATE edition SET sources = ?2 WHERE id = ?1", rusqlite::params![id, serde_json::to_string(&sources)?])?;
+                c.execute("UPDATE edition SET sources = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![id, serde_json::to_string(&srcs)?, db::now_ms()])?;
                 Ok(())
             })
             .await?;

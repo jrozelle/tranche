@@ -140,6 +140,69 @@ pub async fn fetch(http: &reqwest::Client, isbn13: &str) -> Result<Option<Detail
     Ok(parse(&page, isbn13))
 }
 
+/// Livre épuisé : le prix neuf de l'édition actuelle du même livre (même titre, même auteur), pour une valeur
+/// à neuf (ce que coûterait le remplacer). Les résultats de recherche dont l'adresse ne reprend pas tous les mots
+/// du titre et le nom de l'auteur (ou de l'éditeur) sont écartés. Renvoie (prix, ISBN de cette édition).
+pub async fn current_edition_price(http: &reqwest::Client, title: &str, author: Option<&str>, publisher: Option<&str>, pace: Duration) -> Result<Option<(i64, String)>> {
+    let words: Vec<String> = db::name_key(title).split(' ').filter(|w| w.len() >= 3).map(str::to_string).collect();
+    let last = author.and_then(|a| db::name_key(a).split(' ').filter(|w| w.len() >= 3).last().map(str::to_string));
+    // La maison telle que l'écrivent les adresses du site (« le-livre-de-poche », « pocket ») ; la Librairie
+    // générale française est Le Livre de poche.
+    let house = publisher.map(db::name_key).map(|p| {
+        if p.contains("librairie generale") || p.split(' ').any(|w| w == "lgf") { "poche".to_string() }
+        else { p.split(' ').find(|w| w.len() >= 4 && !matches!(*w, "editions" | "edition" | "presse" | "presses" | "publications")).unwrap_or("").to_string() }
+    }).filter(|h| !h.is_empty());
+    if words.is_empty() {
+        return Ok(None);
+    }
+    let get = |url: String| async move {
+        let res = http.get(url).header("User-Agent", "Mozilla/5.0 (compatible; Tranche, catalogue familial)").timeout(Duration::from_secs(20)).send().await?;
+        anyhow::ensure!(res.status().is_success(), "leslibraires : {}", res.status());
+        Ok::<String, anyhow::Error>(res.text().await?)
+    };
+    let in_slug = |slug: &str, w: &str| slug.contains(&format!(" {w} "));
+    let fits = |path: &str| {
+        let slug = format!(" {} ", path.replace('-', " "));
+        // Pas les livres audio ni les éditions numériques : un livre papier se remplace par un livre papier.
+        !in_slug(&slug, "audio") && !in_slug(&slug, "ebook")
+            && words.iter().all(|w| in_slug(&slug, w))
+            // Même auteur, ou à défaut même éditeur (un auteur mal attribué par une source).
+            && (last.as_ref().is_none_or(|l| in_slug(&slug, l)) || house.as_ref().is_some_and(|h| in_slug(&slug, h)))
+    };
+    // Avec l'auteur d'abord ; s'il fait échouer la recherche (auteur mal attribué), avec l'éditeur.
+    let base = db::name_key(title);
+    let queries: Vec<String> = [last.clone(), house.clone()].into_iter().flatten().map(|x| format!("{base} {x}")).chain([base.clone()]).collect();
+    let mut links: Vec<String> = Vec::new();
+    for q in queries {
+        let page = get(format!("https://www.leslibraires.fr/recherche/?q={}", q.replace(' ', "+"))).await?;
+        for part in page.split("href=\"/livre/").skip(1) {
+            let Some(path) = part.split('"').next() else { continue };
+            if fits(path) && !links.iter().any(|l| l == path) {
+                links.push(path.to_string());
+            }
+        }
+        if !links.is_empty() {
+            break;
+        }
+        tokio::time::sleep(pace).await;
+    }
+    // La même maison d'abord (le poche se remplace par le poche), puis l'ordre du site.
+    links.sort_by_key(|p| !house.as_ref().is_some_and(|h| in_slug(&format!(" {} ", p.replace('-', " ")), h)));
+    for path in links.into_iter().take(3) {
+        tokio::time::sleep(pace).await;
+        let product = get(format!("https://www.leslibraires.fr/livre/{path}")).await?;
+        if let Some(price) = new_price(&product) {
+            let isbn = product
+                .split("itemprop=\"isbn\">")
+                .nth(1)
+                .map(|r| r.chars().take_while(|c| *c != '<').filter(|c| c.is_ascii_digit()).collect::<String>())
+                .unwrap_or_default();
+            return Ok(Some((price, isbn)));
+        }
+    }
+    Ok(None)
+}
+
 /// Complète les fiches (résumé, format, dimensions…) des éditions à ISBN, les livres possédés d'abord.
 /// Ne remplace jamais une valeur déjà renseignée. Renvoie (essayées, complétées).
 pub async fn fill_details(database: &db::Db, http: &reqwest::Client, pace: Duration, limit: usize) -> Result<(usize, usize)> {
@@ -233,5 +296,25 @@ mod tests {
         assert_eq!(d.dimensions.as_deref(), Some("32,1 x 21,2 x 2,8 cm"));
         assert_eq!(d.price_cents, Some(1550));
         assert!(parse(page, "9782000000000").is_none());
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// Interroge le vrai site (lancé à la main : `cargo test -- --ignored live_current_edition`).
+    #[tokio::test]
+    #[ignore]
+    async fn live_current_edition() {
+        let http = reqwest::Client::new();
+        for (t, a, p) in [
+            ("Comment se faire des amis", Some("Dale Carnegie"), Some("Librairie générale française")),
+            ("Les Deux Tours", Some("John Ronald Reuel Tolkien"), Some("Pocket")),
+            ("Les Aventures de Tom Bombadil", Some("John Ronald Reuel Tolkien"), Some("Christian Bourgois editeur")),
+            ("Cape light", Some("Bruce K. MacDonald"), Some("Aperture")),
+            ("Mad About the House", Some("Kate Watson-Smyth"), Some("Rizzoli Publications")),
+        ] {
+            let r = super::current_edition_price(&http, t, a, p, std::time::Duration::from_secs(2)).await;
+            println!("{t} → {r:?}");
+        }
     }
 }
