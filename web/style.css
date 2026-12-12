@@ -1713,3 +1713,5 @@ body:has(#sheet:not([hidden])) .toast { top: calc(var(--safe-t) + .8rem); bottom
 /* Prochains : même retrait que les Envies (la ligne déborde de 7,5 px pour le survol, la couverture tombe sur 16 px) */
 .buy-next li { padding-left: 7.5px; padding-right: 7.5px; }
 .buy-next .buy-item { padding-left: 0; }
+/* Panier et cœur : même axe vertical partout (l'ancienne marge négative du panier de la page série le décalait) */
+.list li .line-acts > .basket-chk, .list li .line-acts > .wish-chk { margin: 0; width: 44px; height: 44px; display: grid; place-items: center; }
