@@ -27,12 +27,16 @@ Ce qu'il sait faire :
 - **Collectionner en intégrales** : une série peut attendre l'intégrale suivante plutôt que les albums à l'unité.
 - **Estimer la valeur** de la collection à neuf, par personne et par type, avec les prix moyens.
 - **Choisir la couverture** de son édition parmi les sources, ou la prendre en photo.
+- **Prêter un livre** : à qui, retour prévu, rappel en cas de retard.
+- **Noter ses envies** (et celles des enfants) et envoyer la liste pour les cadeaux.
+- **Retrouver un livre sans code-barre** en photographiant sa couverture ou sa tranche.
+- **Voir des statistiques** : éditeurs, auteurs, années de parution, ajouts et lectures par mois.
 
 Les captures viennent d'une copie de démonstration, les noms des propriétaires y sont fictifs.
 
 ## Technique
 
-- **Serveur** : Rust (Axum, SQLite). Il sert l'API et l'application, résout les ISBN (BnF, Google Books, Open Library) et garde les couvertures.
+- **Serveur** : Rust (Axum, SQLite). Il sert l'API et l'application, résout les ISBN (BnF, Google Books, Open Library), garde les couvertures, lit le texte des photos (Tesseract, installé dans l'image) et envoie les notifications.
 - **Client** : PWA en JavaScript natif, sans étape de compilation. Le catalogue entier est copié dans IndexedDB ; le verdict se calcule sur le téléphone en quelques millisecondes. La lecture des codes-barres passe par zxing-wasm (copie locale dans `web/vendor`), car Safari sur iPhone n'a pas l'API BarcodeDetector. Quand zxing ne lit rien, un petit lecteur EAN-13 maison (`web/js/ean.js`) prend le relais : il accepte les codes imprimés sur l'illustration sans marge claire, que zxing refuse, et ne retient une lecture que si deux images de suite la confirment.
 
 ## Démarrage
@@ -118,6 +122,7 @@ Règles générales appliquées à toutes les séries (au démarrage du serveur 
 - **Le titre l'emporte sur le numéro** quand la BnF suit un autre découpage que la série (six volumes pour trois tomes, réédition numérotée à part), seulement sans ambiguïté : un seul tome porte ce titre, ce n'est ni le nom de la série ni une partie du titre d'un autre tome (diptyques).
 - **Tomes manquants à la BnF.** Les trous de numérotation des séries suivies sont cherchés tome par tome chez Google Books : ISBN français, même éditeur, numéro dans le titre.
 - **Premier tome sans numéro.** Dans une série qui commence au T.2, le seul livre sans numéro paru avant le T.2 est le T.1.
+- **Titres.** Une mention de genre (« roman », « récit », « nouvelles »…) n'est jamais un titre ; une série sans tome numéroté dont le seul livre porte son nom en fait son T.1.
 - **Types.** Un type seulement deviné (« ill. » dans la notice d'un poche) prend celui de la majorité des livres possédés de sa série. « Jeunesse » est deviné pour un livre illustré d'au plus 80 pages d'un éditeur jeunesse, ou pour un public jeunesse selon la BnF.
 - **Collections d'éditeur** (poches, « … poche », numéros au-delà de 500) : ce ne sont pas des séries.
 - **Type inconnu.** Un livre sans type renseigné (fiche venue d'ailleurs que la BnF) prend celui de sa série.
@@ -135,6 +140,14 @@ Le serveur passe en tâche de fond les séries jamais mises à jour, puis chaque
 **Tomes annoncés.** Aucune source fiable ne donne les sorties à venir : « Ajouter un tome annoncé… » (page de la série) prend le numéro, le titre et la date ; le tome est « à paraître » jusqu'à cette date, puis déclenche l'alerte.
 
 **Valeurs.** Valeur à neuf au prix éditeur (à défaut le prix actuel en librairie), par personne et par type ; chaque ligne se détaille dans l'autre dimension, avec le prix moyen des livres dont le prix est connu.
+
+**Prêts.** « Prêter… » (menu Gérer de la fiche) : à qui, et une date de retour facultative. La fiche, les cartes (« Prêté ») et le filtre « Prêtés » le montrent ; la Collection liste les prêts, retards en tête. Le lendemain de la date prévue, le propriétaire reçoit un rappel par notification.
+
+**Envies.** « Envie » sur la fiche d'un livre qu'on n'a pas, « Envie de… » pour un autre membre du foyer. Les envies, par personne, sont en tête d'À acheter ; « Envoyer la liste » les partage en texte (titre, série, éditeur, EAN, prix). Une envie disparaît quand le livre arrive.
+
+**Livre sans code-barre.** Dans « Chercher un livre », « Lire une photo » envoie une photo de la couverture ou de la tranche ; le serveur en lit le texte avec Tesseract (droit, puis tourné d'un quart de tour dans les deux sens pour une tranche) et la recherche le prend, dans le catalogue puis en ligne (Google Books). Un résultat s'ajoute comme un scan.
+
+**Statistiques.** Éditeurs, auteurs, décennies de parution, livres ajoutés et lectures par mois, dans la Collection. La cote de revente se saisit par exemplaire (aucune source fiable) et s'additionne dans les valeurs.
 
 **Univers.** Plusieurs séries d'un même monde (Descender et Ascender, le monde de Troy) se rangent ensemble : champ « Univers » de la page série, ou `tranche universe "Monde de Troy" "Lanfeust de Troy" "Trolls de Troy"`. La bibliothèque les montre comme une collection.
 

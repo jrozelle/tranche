@@ -280,10 +280,14 @@ L'inventaire BD déjà fait (166 albums, dont un doublon) est importé tel quel 
 3. **Lot 2, mise en service** : fait. Image Docker sur le lab, HTTPS derrière le reverse proxy et Authelia, sauvegarde nocturne ; inventaire des étagères au scanner en cours.
 4. **Lot 3, V1** : en partie fait.
    - Fait : exemplaires multiples et doublons ; prix et valeur (valeur à neuf par personne et par type, prix moyens) ; suivi des sorties (tomes découverts à la BnF, trous comblés par Google Books, tomes annoncés saisis à la main) avec l'alerte « nouveau tome » dans la Bibliothèque et en notification Web Push (à la place de Ntfy) ; panier et budget d'achat, intégrales comprises.
-   - Reste : prêts, liste d'envies, emplacements, champs personnalisés (seules les marques EO, dédicace, tirage de tête et ex-libris existent, dans les notes), supervision complète.
+   - Fait aussi : prêts (rappel de retard par notification), liste d'envies par personne, partagée en texte.
+   - Reste : partage de la liste d'envies par un lien public (exige une exception dans Authelia), supervision complète.
+   - Écartés : emplacements, champs personnalisés (seules les marques EO, dédicace, tirage de tête et ex-libris existent, dans les notes).
 5. **Lot 4, V2** : en partie fait.
    - Fait : statut de lecture « lu » par personne, y compris pour les enfants (« Lu par… ») ; couverture prise en photo.
-   - Reste : reconnaissance d'un livre par photo, statistiques au-delà des valeurs, cote de revente.
+   - Fait aussi : livre retrouvé par photo de sa couverture ou de sa tranche (texte lu par Tesseract, puis recherche) ; statistiques (éditeurs, auteurs, décennies, ajouts et lectures par mois) ; cote de revente saisie à la main.
+   - Reste : cote de revente automatique, faute de source.
+   - Écarté : synchronisation du statut de lecture avec Komga.
 
 **Ajouté en route** : journal des scans ; saisie de l'ISBN au clavier ; codes-barres sans ISBN ; séries collectionnées en intégrales ; types « Jeunesse » ; choix de la couverture parmi les sources ; règles générales de rangement (intégrales, découpages différents, collections d'éditeur, premier tome sans numéro, types alignés sur la série), décrites dans le README.
 
