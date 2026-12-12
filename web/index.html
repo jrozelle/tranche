@@ -12,9 +12,9 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/icon-180.png">
-  <link rel="stylesheet" href="/style.css?v=51">
+  <link rel="stylesheet" href="/style.css?v=55">
   <script src="/vendor/barcode-detector-ponyfill.js" defer></script>
-  <script type="module" src="/js/app.js?v=51"></script>
+  <script type="module" src="/js/app.js?v=55"></script>
 </head>
 <body>
   <a class="skip" href="#main">Aller au contenu</a>
@@ -39,7 +39,7 @@
       <div class="search-row" id="search-box">
         <label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="q" type="search" placeholder="Titre, série + n°, auteur ou ISBN" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-label="Rechercher dans la bibliothèque"><button class="search-clear" type="button" aria-label="Effacer" hidden>✕</button></label>
         <button class="link search-cancel" type="button" hidden>Annuler</button>
-        <p class="cam-line" title="Une douchette USB tape le code-barre dans ce champ">Douchette acceptée · <button class="link" id="cam-line" type="button">Utiliser la caméra</button></p>
+        <p class="cam-line" title="Un lecteur de codes-barres USB (douchette) tape le code dans ce champ">Lecteur USB accepté · <button class="link" id="cam-line" type="button">Utiliser la caméra</button></p>
       </div>
     </div>
   </header>
@@ -52,7 +52,7 @@
         <div class="segmented" role="tablist" aria-label="Mode du scanner">
           <button data-mode="verifier" class="on">Vérifier</button>
           <button data-mode="ajouter">Ajouter</button>
-          <button data-mode="inventaire">Rafale</button>
+          <button data-mode="inventaire" title="Chaque bip enregistre le livre, sans question : pour ranger une étagère">Inventaire</button>
         </div>
         <span id="sync-dot" class="sync-dot" title="État de la synchronisation"></span>
       </div>
@@ -74,7 +74,7 @@
     <section id="view-collection" class="view" hidden></section>
   </main>
 
-  <div id="verdict" class="verdict" hidden></div>
+  <div id="verdict" class="verdict" hidden role="dialog" aria-label="Résultat du scan"></div>
   <div id="sheet-backdrop" class="sheet-backdrop" hidden></div>
   <div id="sheet" class="sheet" hidden role="dialog" aria-modal="true"></div>
   <div id="toast" class="toast" hidden role="status"></div>

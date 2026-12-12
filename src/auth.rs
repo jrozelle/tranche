@@ -425,7 +425,7 @@ pub fn op_allowed(role: &str, kind: &str, op: &Value, user: &str) -> Result<()> 
         "member" => Ok(()),
         _ => {
             let own = op["for"].as_str().is_none_or(|f| f == user);
-            if matches!(kind, "set_read" | "set_wish" | "scan") && own {
+            if matches!(kind, "set_read" | "set_reading" | "set_wish" | "scan" | "basket") && own {
                 Ok(())
             } else {
                 Err(refused("lecture seule : demandez à un membre du foyer"))

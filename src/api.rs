@@ -138,7 +138,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/password", post(change_password))
         .route("/api/invites", post(create_invite))
         // Seules adresses ouvertes sans connexion (exception dans Authelia) : pages partagées, en lecture seule.
-        .route("/partage/{token}", get(share_page))
+        .route("/partage/{token}", get(share_page).post(share_post))
         .route("/partage/{token}/c/{name}", get(share_cover))
         .route(
             "/api/covers/{id}",
@@ -209,7 +209,7 @@ fn users(c: &Connection) -> Result<Vec<Value>> {
 
 /// Tables copiées sur les appareils pour le fonctionnement hors ligne.
 const SYNCED: &[&str] =
-    &["edition", "contributor", "edition_contributor", "series", "series_entry", "series_entry_edition", "copy", "read_mark", "loan", "wish"];
+    &["edition", "contributor", "edition_contributor", "series", "series_entry", "series_entry_edition", "copy", "read_mark", "loan", "wish", "basket", "reading"];
 
 fn rows_as_json(c: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<Value>> {
     let mut st = c.prepare(sql)?;
@@ -243,6 +243,7 @@ async fn sync(auth: Auth, State(st): State<AppState>, Query(q): Query<SyncQuery>
     let since = q.since.unwrap_or(0);
     let me = auth.user.clone();
     let (mode, role) = (st.auth.mode_name(), auth.role.clone());
+    let me2 = auth.user.clone();
     let body = resolve::with_db(&st.db, move |c| {
         // L'heure est prise sous le verrou : aucune écriture ne peut se glisser entre elle et la lecture.
         let now = db::now_ms();
@@ -257,6 +258,12 @@ async fn sync(auth: Auth, State(st): State<AppState>, Query(q): Query<SyncQuery>
             out.insert(t.to_string(), rows.into());
         }
         out.insert("users".into(), users(c)?.into());
+        // Cadeaux réservés sur les listes partagées : ceux des autres seulement (la surprise reste entière).
+        let gifts: Vec<Value> = c
+            .prepare("SELECT recipient, edition_id, giver FROM gift WHERE cancelled_at IS NULL AND recipient <> ?1")?
+            .query_map([&me2], |r| Ok(json!({ "recipient": r.get::<_, String>(0)?, "edition_id": r.get::<_, String>(1)?, "giver": r.get::<_, String>(2)? })))?
+            .collect::<rusqlite::Result<_>>()?;
+        out.insert("gifts".into(), gifts.into());
         Ok(Value::Object(out))
     })
     .await?;
@@ -337,6 +344,8 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
             "rename_member" => rename_member(&tx, &op, proxy)?,
             "announce_entry" => announce_entry(&tx, &op)?,
             "set_wish" => set_wish(&tx, &op, isbn.as_deref(), &user)?,
+            "basket" => set_basket(&tx, &op, &user)?,
+            "set_reading" => set_reading(&tx, &op, &user)?,
             "lend" => lend(&tx, &op, &user)?,
             "return_loan" => return_loan(&tx, &op)?,
             other => bail!("opération inconnue « {other} »"),
@@ -585,11 +594,14 @@ fn set_wish(c: &Connection, op: &Value, isbn13: Option<&str>, me: &str) -> Resul
     let on = op["on"].as_bool().unwrap_or(true);
     let now = db::now_ms();
     if on {
-        let note = op["note"].as_str().map(str::trim).filter(|n| !n.is_empty());
+        // Note pour qui offre (« en poche », « l'édition reliée ») : présente dans l'opération, elle remplace
+        // l'ancienne (vide = effacée) ; absente, elle reste.
+        let has_note = op.get("note").is_some();
+        let note = op["note"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(|n| n.chars().take(200).collect::<String>());
         c.execute(
             "INSERT INTO wish (id, user, edition_id, note, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-             ON CONFLICT (user, edition_id) DO UPDATE SET deleted_at = NULL, note = COALESCE(excluded.note, note), updated_at = excluded.updated_at",
-            rusqlite::params![op["wish_id"].as_str().map(str::to_string).unwrap_or_else(db::new_id), user, edition_id, note, now],
+             ON CONFLICT (user, edition_id) DO UPDATE SET deleted_at = NULL, note = CASE WHEN ?6 THEN excluded.note ELSE note END, updated_at = excluded.updated_at",
+            rusqlite::params![op["wish_id"].as_str().map(str::to_string).unwrap_or_else(db::new_id), user, edition_id, note, now, has_note],
         )?;
     } else {
         c.execute(
@@ -598,6 +610,23 @@ fn set_wish(c: &Connection, op: &Value, isbn13: Option<&str>, me: &str) -> Resul
         )?;
     }
     Ok(json!({ "edition_id": edition_id, "user": user, "on": on }))
+}
+
+/// Panier commun : mettre ou retirer un tome (ou une intégrale « ed:<id> »).
+fn set_basket(c: &Connection, op: &Value, user: &str) -> Result<Value> {
+    let key = op["key"].as_str().filter(|k| !k.is_empty() && k.len() <= 80).ok_or_else(|| anyhow!("clé du panier manquante"))?;
+    let on = op["on"].as_bool().unwrap_or(true);
+    let now = db::now_ms();
+    if on {
+        c.execute(
+            "INSERT INTO basket (id, added_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT (id) DO UPDATE SET deleted_at = NULL, added_by = excluded.added_by, updated_at = excluded.updated_at WHERE basket.deleted_at IS NOT NULL",
+            rusqlite::params![key, user, now],
+        )?;
+    } else {
+        c.execute("UPDATE basket SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL", rusqlite::params![key, now])?;
+    }
+    Ok(json!({ "key": key, "on": on }))
 }
 
 /// Prêter un exemplaire : à qui (un nom libre), depuis quand, retour prévu facultatif (AAAA-MM-JJ). Un seul prêt
@@ -699,7 +728,7 @@ fn rename_member(c: &Connection, op: &Value, proxy: bool) -> Result<Value> {
 }
 
 /// Membre du foyer sans compte (un enfant) : il peut posséder des livres et avoir ses lectures. Son identifiant
-/// est tiré du prénom (« Aloïs » → « alois ») ; un compte Authelia du même identifiant le reprendrait.
+/// est tiré du prénom (« Éloïse » → « eloise ») ; un compte Authelia du même identifiant le reprendrait.
 fn add_member(c: &Connection, op: &Value) -> Result<Value> {
     let display = op["display"].as_str().map(str::trim).filter(|d| !d.is_empty()).ok_or_else(|| anyhow!("prénom manquant"))?;
     anyhow::ensure!(display.chars().count() <= 40, "prénom trop long");
@@ -728,6 +757,11 @@ fn set_read(c: &Connection, op: &Value, me: &str) -> Result<Value> {
              ON CONFLICT (user, edition_id) DO UPDATE SET read_at = excluded.read_at, deleted_at = NULL, updated_at = excluded.updated_at",
             rusqlite::params![db::new_id(), user, edition_id, at, now],
         )?;
+        // Lu : ni « à lire » ni « en cours ».
+        c.execute(
+            "UPDATE reading SET deleted_at = ?3, updated_at = ?3 WHERE user = ?1 AND edition_id = ?2 AND deleted_at IS NULL",
+            rusqlite::params![user, edition_id, now],
+        )?;
     } else {
         c.execute(
             "UPDATE read_mark SET deleted_at = ?3, updated_at = ?3 WHERE user = ?1 AND edition_id = ?2 AND deleted_at IS NULL",
@@ -735,6 +769,34 @@ fn set_read(c: &Connection, op: &Value, me: &str) -> Result<Value> {
         )?;
     }
     Ok(json!({ "edition_id": edition_id, "read": read, "user": user }))
+}
+
+/// « À lire » ou « En cours » (state), ou rien (state absent ou nul) ; pour soi ou un membre du foyer (« for »).
+fn set_reading(c: &Connection, op: &Value, me: &str) -> Result<Value> {
+    let edition_id = op["edition_id"].as_str().ok_or_else(|| anyhow!("edition_id manquant"))?;
+    let user = op["for"].as_str().unwrap_or(me);
+    if user != me {
+        anyhow::ensure!(user != "commun", "« commun » ne lit pas");
+        check_owner(c, user)?;
+    }
+    let now = db::now_ms();
+    match op["state"].as_str() {
+        Some(state @ ("a_lire" | "en_cours")) => {
+            c.execute(
+                "INSERT INTO reading (id, user, edition_id, state, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT (user, edition_id) DO UPDATE SET state = excluded.state, deleted_at = NULL, updated_at = excluded.updated_at",
+                rusqlite::params![db::new_id(), user, edition_id, state, now],
+            )?;
+        }
+        None => {
+            c.execute(
+                "UPDATE reading SET deleted_at = ?3, updated_at = ?3 WHERE user = ?1 AND edition_id = ?2 AND deleted_at IS NULL",
+                rusqlite::params![user, edition_id, now],
+            )?;
+        }
+        Some(other) => bail!("état de lecture inconnu : {other}"),
+    }
+    Ok(json!({ "edition_id": edition_id, "user": user, "state": op["state"] }))
 }
 
 fn update_copy(c: &Connection, op: &Value) -> Result<Value> {
@@ -1204,9 +1266,77 @@ async fn share_revoke(auth: Auth, State(st): State<AppState>, Json(b): Json<Shar
     Ok(Json(json!({ "ok": true })))
 }
 
+const GIVER_COOKIE: &str = "tranche_don";
+
+/// Donneur d'une page d'envies : cookie « prénom (base64) . clé ».
+fn giver_of(headers: &axum::http::HeaderMap) -> Option<share::Giver> {
+    use base64::Engine;
+    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
+    let v = cookies.split(';').map(str::trim).find_map(|kv| kv.strip_prefix(&format!("{GIVER_COOKIE}=")))?;
+    let (name, key) = v.split_once('.')?;
+    let name = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(name).ok()?).ok()?;
+    (!name.is_empty() && key.len() >= 16).then(|| share::Giver { name, key: key.to_string() })
+}
+
+fn giver_cookie(g: Option<&share::Giver>, secure: bool) -> String {
+    use base64::Engine;
+    let sec = if secure { "; Secure" } else { "" };
+    match g {
+        Some(g) => format!(
+            "{GIVER_COOKIE}={}.{}; Path=/partage/; HttpOnly; SameSite=Lax; Max-Age=31536000{sec}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(g.name.as_bytes()),
+            g.key
+        ),
+        None => format!("{GIVER_COOKIE}=; Path=/partage/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
+    }
+}
+
+/// Formulaires de la page des envies (prénom, « Je l'offre », annuler, vérifier un livre). Sans compte : le lien
+/// fait foi, comme pour la lecture.
+async fn share_post(
+    State(st): State<AppState>,
+    Path(token): Path<String>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
+) -> Response {
+    let giver = giver_of(&headers);
+    let back = format!("/partage/{token}");
+    let t = token.clone();
+    let g = giver.clone();
+    let res = resolve::with_db(&st.db, move |c| {
+        let a = share::act(c, &t, &form, g.as_ref())?;
+        let shown = match &a {
+            Some(share::Act::Message(m)) => share::page_for(c, &t, g.as_ref(), Some(m))?,
+            _ => None,
+        };
+        Ok((a, shown))
+    })
+    .await;
+    let html_resp = |html: String| ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response();
+    match res {
+        Ok((Some(share::Act::Giver(g)), _)) => {
+            (StatusCode::SEE_OTHER, [(header::SET_COOKIE, giver_cookie(Some(&g), st.auth.cookie_secure)), (header::LOCATION, back)]).into_response()
+        }
+        Ok((Some(share::Act::Forget), _)) => {
+            (StatusCode::SEE_OTHER, [(header::SET_COOKIE, giver_cookie(None, st.auth.cookie_secure)), (header::LOCATION, back)]).into_response()
+        }
+        Ok((Some(share::Act::Message(_)), Some((html, _)))) => html_resp(html),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let t = token.clone();
+            match resolve::with_db(&st.db, move |c| share::page_for(c, &t, giver.as_ref(), Some(&msg))).await {
+                Ok(Some((html, _))) => html_resp(html),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    }
+}
+
 /// Page partagée : pas d'`Auth` ici, personne n'est connecté. Un lien inconnu ou retiré répond 404.
-async fn share_page(State(st): State<AppState>, Path(token): Path<String>) -> Response {
-    match resolve::with_db(&st.db, move |c| share::page(c, &token)).await {
+async fn share_page(State(st): State<AppState>, Path(token): Path<String>, headers: axum::http::HeaderMap) -> Response {
+    let giver = giver_of(&headers);
+    match resolve::with_db(&st.db, move |c| share::page_for(c, &token, giver.as_ref(), None)).await {
         Ok(Some((html, _))) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "<!DOCTYPE html><meta charset=utf-8><title>Lien retiré</title><p>Ce lien de partage n’existe pas ou a été retiré.").into_response(),
         Err(e) => {
@@ -1507,6 +1637,26 @@ mod tests {
 
     /// Lu, pas lu, relu : une seule marque par personne et par édition ; celle des autres ne bouge pas.
     #[test]
+    fn reading_states() {
+        let c = base();
+        let ed = edition(&c, None, "OPA");
+        let state = || -> Option<String> {
+            c.query_row("SELECT state FROM reading WHERE user = 'alice' AND deleted_at IS NULL", [], |r| r.get(0)).optional().unwrap()
+        };
+        set_reading(&c, &json!({ "edition_id": ed, "state": "a_lire" }), "alice").unwrap();
+        assert_eq!(state().as_deref(), Some("a_lire"));
+        set_reading(&c, &json!({ "edition_id": ed, "state": "en_cours" }), "alice").unwrap();
+        assert_eq!(state().as_deref(), Some("en_cours"));
+        assert!(set_reading(&c, &json!({ "edition_id": ed, "state": "fini" }), "alice").is_err());
+        // Lu : plus « en cours ».
+        set_read(&c, &json!({ "edition_id": ed }), "alice").unwrap();
+        assert_eq!(state(), None);
+        set_reading(&c, &json!({ "edition_id": ed, "state": "a_lire" }), "alice").unwrap();
+        set_reading(&c, &json!({ "edition_id": ed }), "alice").unwrap();
+        assert_eq!(state(), None);
+    }
+
+    #[test]
     fn read_marks() {
         let c = base();
         db::declare_user(&c, "bob", "Bob").unwrap();
@@ -1595,10 +1745,10 @@ mod tests {
     #[test]
     fn member_without_account() {
         let c = base();
-        assert_eq!(add_member(&c, &json!({ "display": "Aloïs" })).unwrap()["name"], "alois");
-        assert!(add_member(&c, &json!({ "display": "aloïs" })).is_err(), "déjà là");
+        assert_eq!(add_member(&c, &json!({ "display": "Éloïse" })).unwrap()["name"], "eloise");
+        assert!(add_member(&c, &json!({ "display": "éloïse" })).is_err(), "déjà là");
         assert!(add_member(&c, &json!({ "display": "  " })).is_err());
-        check_owner(&c, "alois").unwrap();
+        check_owner(&c, "eloise").unwrap();
     }
 
     /// Un livre lu puis confirmé par son code-barre (autre édition) reste lu.

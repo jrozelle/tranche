@@ -11,10 +11,14 @@ use std::collections::HashSet;
 
 pub const KINDS: &[&str] = &["envies", "livre", "serie"];
 
+/// Lien des envies de toute la famille (une seule page, chaque personne en section) : cible « * ».
+pub const FAMILY: &str = "*";
+
 /// Le lien actif de cet objet, créé au besoin (un seul par objet : le repartager donne le même).
 pub fn create(c: &Connection, kind: &str, target: &str, user: &str) -> Result<String> {
     anyhow::ensure!(KINDS.contains(&kind), "partage inconnu");
     let exists: bool = match kind {
+        "envies" if target == FAMILY => true,
         "envies" => c.query_row("SELECT EXISTS (SELECT 1 FROM user WHERE name = ?1 AND deleted_at IS NULL)", [target], |r| r.get(0))?,
         "livre" => c.query_row("SELECT EXISTS (SELECT 1 FROM edition WHERE id = ?1 AND deleted_at IS NULL)", [target], |r| r.get(0))?,
         _ => c.query_row("SELECT EXISTS (SELECT 1 FROM series WHERE id = ?1 AND deleted_at IS NULL)", [target], |r| r.get(0))?,
@@ -102,8 +106,178 @@ fn book(c: &Connection, edition_id: &str) -> Result<Option<Book>> {
     Ok(Some(Book { title: full, series, authors, publisher, year, pages, isbn, price, description, cover }))
 }
 
+/// Qui offre, sur cette page : un prénom libre et une clé tirée au hasard (cookie de son navigateur).
+#[derive(Clone, Debug)]
+pub struct Giver {
+    pub name: String,
+    pub key: String,
+}
+
+/// Envies encore ouvertes d'une personne : (édition, note), dans l'ordre où elles ont été notées. Comme dans
+/// l'appli, une envie comblée (le livre, ou ce tome arrivé depuis) ne s'affiche plus.
+fn open_wishes(c: &Connection, user: &str) -> Result<Vec<(String, Option<String>)>> {
+    Ok(c
+        .prepare(
+            "SELECT w.edition_id, w.note FROM wish w WHERE w.user = ?1 AND w.deleted_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM copy k WHERE k.edition_id = w.edition_id AND k.deleted_at IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM series_entry_edition l JOIN series_entry en ON en.id = l.entry_id AND en.out_of_numbering = 0
+                                 JOIN series_entry_edition l2 ON l2.entry_id = en.id AND l2.deleted_at IS NULL
+                                 JOIN copy k ON k.edition_id = l2.edition_id AND k.deleted_at IS NULL AND k.created_at >= w.created_at
+                                WHERE l.edition_id = w.edition_id AND l.deleted_at IS NULL)
+             ORDER BY w.created_at",
+        )?
+        .query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Les personnes d'un lien d'envies : la cible, ou tout le foyer (lien de famille) qui a au moins une envie ouverte.
+fn recipients(c: &Connection, target: &str) -> Result<Vec<(String, String)>> {
+    let all: Vec<(String, String)> = if target == FAMILY {
+        c.prepare("SELECT name, display FROM user WHERE deleted_at IS NULL AND name <> 'commun' ORDER BY created_at, name")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        c.prepare("SELECT name, display FROM user WHERE name = ?1")?.query_map([target], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    Ok(all)
+}
+
+/// « d’Alice », « de Bob ».
+fn de(name: &str) -> String {
+    if name.chars().next().is_some_and(|c| "AEIOUYÉÈÊÂÎÔÛaeiouyéèêâîôûHh".contains(c)) { format!("d’{name}") } else { format!("de {name}") }
+}
+
+/// Code-barre EAN-13 en SVG (pour le montrer en caisse ou le scanner en rayon).
+pub fn ean13_svg(code: &str) -> Option<String> {
+    let d: Vec<usize> = code.chars().map(|c| c.to_digit(10).map(|x| x as usize)).collect::<Option<_>>()?;
+    if d.len() != 13 {
+        return None;
+    }
+    const L: [&str; 10] = ["0001101", "0011001", "0010011", "0111101", "0100011", "0110001", "0101111", "0111011", "0110111", "0001011"];
+    const PARITY: [&str; 10] = ["LLLLLL", "LLGLGG", "LLGGLG", "LLGGGL", "LGLLGG", "LGGLLG", "LGGGLL", "LGLGLG", "LGLGGL", "LGGLGL"];
+    let r = |x: usize| L[x].chars().map(|b| if b == '0' { '1' } else { '0' }).collect::<String>();
+    let g = |x: usize| r(x).chars().rev().collect::<String>();
+    let mut bits = String::from("101");
+    for (i, p) in PARITY[d[0]].chars().enumerate() {
+        bits += &if p == 'L' { L[d[i + 1]].to_string() } else { g(d[i + 1]) };
+    }
+    bits += "01010";
+    for x in &d[7..13] {
+        bits += &r(*x);
+    }
+    bits += "101";
+    let bars: String = bits
+        .chars()
+        .enumerate()
+        .filter(|(_, b)| *b == '1')
+        .map(|(i, _)| {
+            let guard = i < 3 || (45..50).contains(&i) || i >= 92;
+            format!(r#"<rect x="{}" y="0" width="1" height="{}"/>"#, i + 9, if guard { 56 } else { 50 })
+        })
+        .collect();
+    Some(format!(
+        r##"<svg class="ean" viewBox="0 0 113 66" role="img" aria-label="Code-barre {code}"><rect width="113" height="66" fill="#fff"/><g fill="#000">{bars}</g><text x="56.5" y="64" text-anchor="middle" font-size="9" font-family="monospace" fill="#000">{code}</text></svg>"##
+    ))
+}
+
+/// Ce que fait un formulaire de la page partagée.
+pub enum Act {
+    /// Prénom donné : le cookie du donneur à poser.
+    Giver(Giver),
+    /// Oublier le donneur (« ce n'est pas moi »).
+    Forget,
+    /// Message à afficher (réservation, annulation, vérification d'un livre).
+    Message(String),
+}
+
+/// Formulaires de la page des envies : prénom du donneur, « Je l'offre », annuler, « l'a-t-il déjà ? ».
+pub fn act(c: &Connection, token: &str, form: &std::collections::HashMap<String, String>, giver: Option<&Giver>) -> Result<Option<Act>> {
+    let row: Option<(String, String)> = c
+        .query_row("SELECT kind, target FROM share WHERE token = ?1 AND revoked_at IS NULL", [token], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((kind, target)) = row else { return Ok(None) };
+    if kind != "envies" {
+        return Ok(None);
+    }
+    let field = |k: &str| form.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+    let people = recipients(c, &target)?;
+    match field("a").as_str() {
+        "giver" => {
+            let name: String = field("name").chars().filter(|c| !c.is_control()).take(40).collect();
+            anyhow::ensure!(!name.is_empty(), "votre prénom ?");
+            let mut raw = [0u8; 16];
+            OsRng.fill_bytes(&mut raw);
+            Ok(Some(Act::Giver(Giver { name, key: B64.encode(raw) })))
+        }
+        "forget" => Ok(Some(Act::Forget)),
+        "offer" | "cancel" => {
+            let Some(g) = giver else { return Ok(Some(Act::Message("Indiquez d’abord votre prénom.".into()))) };
+            let (who, ed) = (field("who"), field("ed"));
+            // Seulement une envie ouverte de cette page.
+            anyhow::ensure!(people.iter().any(|(n, _)| *n == who), "envie inconnue");
+            anyhow::ensure!(open_wishes(c, &who)?.iter().any(|(e, _)| *e == ed), "cette envie n’est plus sur la liste");
+            if field("a") == "offer" {
+                let taken: Option<String> = c
+                    .query_row("SELECT giver FROM gift WHERE recipient = ?1 AND edition_id = ?2 AND cancelled_at IS NULL", [&who, &ed], |r| r.get(0))
+                    .optional()?;
+                if let Some(other) = taken {
+                    return Ok(Some(Act::Message(format!("Déjà réservé par {other}."))));
+                }
+                c.execute(
+                    "INSERT INTO gift (id, recipient, edition_id, giver, giver_key, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![db::new_id(), who, ed, g.name, g.key, db::now_ms()],
+                )?;
+                Ok(Some(Act::Message("C’est noté : vous l’offrez. Les autres le verront réservé ; la personne qui le reçoit, non.".into())))
+            } else {
+                c.execute(
+                    "UPDATE gift SET cancelled_at = ?4 WHERE recipient = ?1 AND edition_id = ?2 AND giver_key = ?3 AND cancelled_at IS NULL",
+                    rusqlite::params![who, ed, g.key, db::now_ms()],
+                )?;
+                Ok(Some(Act::Message("Réservation annulée.".into())))
+            }
+        }
+        "check" => {
+            let Some(code) = crate::isbn::book_code(&field("code")) else {
+                return Ok(Some(Act::Message("Ce n’est pas un code-barre de livre (13 chiffres, 978 ou 979, ou un ISBN à 10 caractères).".into())));
+            };
+            let names: Vec<String> = people.iter().map(|(_, d)| d.clone()).collect();
+            let them = if target == FAMILY { "la famille".to_string() } else { names.first().cloned().unwrap_or_default() };
+            let ed: Option<(String, String)> =
+                c.query_row("SELECT id, title FROM edition WHERE isbn13 = ?1 AND deleted_at IS NULL", [&code], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let Some((ed, title)) = ed else {
+                return Ok(Some(Act::Message(format!("Pas dans la bibliothèque {} : vous pouvez l’offrir.", de(&them)))));
+            };
+            let owned: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM copy WHERE edition_id = ?1 AND deleted_at IS NULL)", [&ed], |r| r.get(0))?;
+            let same_tome: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM series_entry_edition l JOIN series_entry en ON en.id = l.entry_id AND en.out_of_numbering = 0
+                                  JOIN series_entry_edition l2 ON l2.entry_id = en.id AND l2.deleted_at IS NULL
+                                  JOIN copy k ON k.edition_id = l2.edition_id AND k.deleted_at IS NULL
+                                 WHERE l.edition_id = ?1 AND l.deleted_at IS NULL)",
+                [&ed],
+                |r| r.get(0),
+            )?;
+            let wished = people.iter().find(|(n, _)| open_wishes(c, n).map(|w| w.iter().any(|(e, _)| *e == ed)).unwrap_or(false));
+            Ok(Some(Act::Message(if owned {
+                format!("« {title} » : déjà dans la bibliothèque {}.", de(&them))
+            } else if same_tome {
+                format!("« {title} » : ce tome est déjà dans la bibliothèque {} (dans une autre édition).", de(&them))
+            } else if let Some((_, d)) = wished {
+                format!("« {title} » : c’est dans les envies {} ! Réservez-le plus bas.", de(d))
+            } else {
+                format!("« {title} » : pas dans la bibliothèque {} : vous pouvez l’offrir.", de(&them))
+            })))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Page publique et les couvertures qu'elle a le droit de servir. None : lien inconnu ou retiré.
 pub fn page(c: &Connection, token: &str) -> Result<Option<(String, HashSet<String>)>> {
+    page_for(c, token, None, None)
+}
+
+/// La page vue par un donneur (réservations visibles, boutons « Je l'offre ») avec un message éventuel.
+pub fn page_for(c: &Connection, token: &str, giver: Option<&Giver>, message: Option<&str>) -> Result<Option<(String, HashSet<String>)>> {
     let row: Option<(String, String)> = c
         .query_row("SELECT kind, target FROM share WHERE token = ?1 AND revoked_at IS NULL", [token], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
@@ -134,24 +308,65 @@ pub fn page(c: &Connection, token: &str) -> Result<Option<(String, HashSet<Strin
     };
     let (title, body) = match kind.as_str() {
         "envies" => {
-            let who: String = c.query_row("SELECT display FROM user WHERE name = ?1", [&target], |r| r.get(0))?;
-            // Comme dans l'appli : une envie comblée (le livre, ou ce tome arrivé depuis) ne s'affiche plus.
-            let eds: Vec<String> = c
-                .prepare(
-                    "SELECT w.edition_id FROM wish w WHERE w.user = ?1 AND w.deleted_at IS NULL
-                       AND NOT EXISTS (SELECT 1 FROM copy k WHERE k.edition_id = w.edition_id AND k.deleted_at IS NULL)
-                       AND NOT EXISTS (SELECT 1 FROM series_entry_edition l JOIN series_entry en ON en.id = l.entry_id AND en.out_of_numbering = 0
-                                         JOIN series_entry_edition l2 ON l2.entry_id = en.id AND l2.deleted_at IS NULL
-                                         JOIN copy k ON k.edition_id = l2.edition_id AND k.deleted_at IS NULL AND k.created_at >= w.created_at
-                                        WHERE l.edition_id = w.edition_id AND l.deleted_at IS NULL)
-                     ORDER BY w.created_at",
-                )?
-                .query_map([&target], |r| r.get(0))?
+            let people = recipients(c, &target)?;
+            let family = target == FAMILY;
+            let gifts: Vec<(String, String, String, String)> = c
+                .prepare("SELECT recipient, edition_id, giver, giver_key FROM gift WHERE cancelled_at IS NULL")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            let items: Vec<String> = eds.iter().filter_map(|e| book(c, e).ok().flatten()).map(|b| line(&b, &mut covers)).collect();
-            let list = if items.is_empty() { "<p class=\"m\">Rien pour l'instant : tout a été offert !</p>".to_string() } else { format!("<ul class=\"l\">{}</ul>", items.join("")) };
-            let de = if who.chars().next().is_some_and(|c| "AEIOUYÉÈÊÂÎÔÛaeiouyéèêâîôûHh".contains(c)) { "d’" } else { "de " };
-            (format!("Envies {de}{who}"), format!("<h1>Envies {de}{}</h1><p class=\"m\">{} livre{}</p>{list}", esc(&who), eds.len(), if eds.len() > 1 { "s" } else { "" }))
+            let mut sections = Vec::new();
+            let mut total = 0;
+            for (who, display) in &people {
+                let wishes = open_wishes(c, who)?;
+                let items: Vec<String> = wishes
+                    .iter()
+                    .filter_map(|(e, note)| book(c, e).ok().flatten().map(|b| (e, note, b)))
+                    .map(|(e, note, b)| {
+                        let mut html = line(&b, &mut covers);
+                        let note = note.as_deref().filter(|n| !n.trim().is_empty()).map(|n| format!(r#"<span class="note">« {} »</span>"#, esc(n))).unwrap_or_default();
+                        // Réservations : seulement pour qui a donné son prénom (la personne qui reçoit ne le fait pas).
+                        let gift = gifts.iter().find(|(r, ed, _, _)| r == who && ed == e);
+                        let offer = match (giver, gift) {
+                            (None, _) => String::new(),
+                            (Some(g), Some((_, _, name, key))) if *key == g.key => format!(
+                                r#"<form method="post" class="gift mine"><input type="hidden" name="who" value="{w}"><input type="hidden" name="ed" value="{e}"><span>🎁 Vous l’offrez</span><button name="a" value="cancel" class="lnk">Annuler</button></form>"#,
+                                w = esc(who), e = esc(e)
+                            ),
+                            (Some(_), Some((_, _, name, _))) => format!(r#"<p class="gift taken">🎁 Réservé par {}</p>"#, esc(name)),
+                            (Some(_), None) => format!(
+                                r#"<form method="post" class="gift"><input type="hidden" name="who" value="{w}"><input type="hidden" name="ed" value="{e}"><button name="a" value="offer" class="btn">Je l’offre</button></form>"#,
+                                w = esc(who), e = esc(e)
+                            ),
+                        };
+                        let buy = b.isbn.as_deref().map(|i| {
+                            format!(
+                                r#"<span class="buy"><a href="https://www.placedeslibraires.fr/listeliv.php?base=allbooks&amp;mots_recherche={i}" rel="noopener noreferrer" target="_blank">Chez un libraire</a>{}</span>"#,
+                                ean13_svg(i).map(|svg| format!("<details><summary>Code-barre</summary>{svg}</details>")).unwrap_or_default()
+                            )
+                        });
+                        html = html.replacen("</div></li>", &format!("{note}{}{offer}</div></li>", buy.unwrap_or_default()), 1);
+                        html
+                    })
+                    .collect();
+                if items.is_empty() && family {
+                    continue;
+                }
+                total += items.len();
+                let list = if items.is_empty() { "<p class=\"m\">Pas d’envie notée pour l’instant.</p>".to_string() } else { format!("<ul class=\"l\">{}</ul>", items.join("")) };
+                sections.push(if family { format!("<h2>Envies {}</h2>{list}", esc(&de(display))) } else { list });
+            }
+            let who_line = match giver {
+                Some(g) => format!(
+                    r#"<form method="post" class="giver">Vous êtes <b>{}</b> · <button name="a" value="forget" class="lnk">Ce n’est pas moi</button></form>"#,
+                    esc(&g.name)
+                ),
+                None => r#"<form method="post" class="giver ask"><label>Vous voulez offrir un livre ? Votre prénom <input name="name" maxlength="40" autocomplete="given-name" required></label><button name="a" value="giver" class="btn">Continuer</button><span class="m">Vous verrez ce que d’autres ont déjà réservé et pourrez réserver à votre tour. La personne qui reçoit ne voit rien.</span></form>"#.to_string(),
+            };
+            let check = r#"<form method="post" class="check"><label>En librairie, vous hésitez ? Code-barre du livre <input name="code" inputmode="numeric" autocomplete="off" placeholder="978…" required></label><button name="a" value="check" class="btn">L’ont-ils déjà ?</button></form>"#;
+            let flash = message.map(|m| format!(r#"<p class="flash" role="status">{}</p>"#, esc(m))).unwrap_or_default();
+            let title = if family { "Envies de la famille".to_string() } else { format!("Envies {}", de(&people.first().map(|p| p.1.clone()).unwrap_or_default())) };
+            let count = if family && sections.is_empty() { "<p class=\"m\">Pas d’envie notée pour l’instant.</p>".to_string() } else { format!("<p class=\"m\">{total} livre{}</p>", if total > 1 { "s" } else { "" }) };
+            (title.clone(), format!("<h1>{}</h1>{count}{flash}{who_line}{}{check}", esc(&title), sections.join("")))
         }
         "livre" => {
             let Some(b) = book(c, &target)? else { return Ok(None) };
@@ -227,6 +442,16 @@ main{max-width:760px;margin:0 auto;padding:1.5rem 1rem 3rem}h1{font-size:1.5rem;
 .big{width:180px;max-width:40vw;border-radius:6px;flex:none;background:var(--line);aspect-ratio:2/3;object-fit:cover}
 .hero{display:flex;gap:1.2rem;align-items:flex-start}.d{margin-top:1.2rem;white-space:pre-line}
 .tag{font-weight:600}.ok .tag{color:var(--ok)}.miss .tag{color:var(--miss)}.f{margin-top:2.5rem;color:var(--mut);font-size:.8rem}
+h2{font-size:1.1rem;margin:1.6rem 0 .6rem}.note{font-style:italic}
+.btn{font:inherit;font-weight:600;padding:.45rem .9rem;border-radius:8px;border:1px solid var(--line);background:var(--fg);color:var(--bg);cursor:pointer;min-height:40px}
+.lnk{font:inherit;background:none;border:0;color:var(--miss);text-decoration:underline;cursor:pointer;padding:.2rem}
+.gift{display:flex;gap:.5rem;align-items:center;margin:.4rem 0 0}.gift.taken,.gift.mine span{color:var(--ok);font-weight:600}
+.giver,.check{display:flex;flex-wrap:wrap;gap:.5rem;align-items:end;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.8rem;margin:0 0 1rem}
+.check{margin-top:1.6rem}.giver label,.check label{display:flex;flex-direction:column;gap:.3rem;flex:1 1 220px;font-weight:600}
+.giver input,.check input{font:inherit;padding:.5rem .6rem;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
+.giver .m{flex-basis:100%;margin:0;font-size:.88rem}.flash{background:var(--card);border-left:4px solid var(--ok);padding:.7rem .9rem;border-radius:6px}
+.buy{display:flex;flex-wrap:wrap;gap:.8rem;align-items:baseline;font-size:.88rem;margin-top:.3rem}.buy a{color:var(--miss)}
+.buy summary{cursor:pointer;color:var(--mut)}.ean{display:block;width:min(260px,70vw);height:auto;margin-top:.4rem;border-radius:4px}
 ";
 
 #[cfg(test)]
@@ -255,5 +480,40 @@ mod tests {
         revoke(&c, &l).unwrap();
         assert!(page(&c, &l).unwrap().is_none());
         assert!(page(&c, "nimporte").unwrap().is_none());
+    }
+
+    #[test]
+    fn gifts_on_family_page() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        db::declare_user(&c, "alice", "Alice").unwrap();
+        db::declare_user(&c, "bob", "Bob").unwrap();
+        let ed = db::new_id();
+        c.execute("INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, '9782800117911', 'Un livre', 0, 0)", [&ed]).unwrap();
+        c.execute("INSERT INTO wish (id, user, edition_id, note, created_at, updated_at) VALUES ('w', 'alice', ?1, 'en poche', 1, 1)", [&ed]).unwrap();
+        let t = create(&c, "envies", FAMILY, "alice").unwrap();
+        let form = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::HashMap<_, _>>();
+        // Sans prénom : pas de réservation visible ni possible.
+        let (html, _) = page(&c, &t).unwrap().unwrap();
+        assert!(html.contains("Envies de la famille") && html.contains("Envies d’Alice") && !html.contains("Envies de Bob"));
+        assert!(html.contains("« en poche »") && html.contains("Code-barre") && !html.contains("Je l’offre"));
+        let Some(Act::Giver(marie)) = act(&c, &t, &form(&[("a", "giver"), ("name", "Marie")]), None).unwrap() else { panic!() };
+        assert!(page_for(&c, &t, Some(&marie), None).unwrap().unwrap().0.contains("Je l’offre"));
+        act(&c, &t, &form(&[("a", "offer"), ("who", "alice"), ("ed", &ed)]), Some(&marie)).unwrap();
+        let paul = Giver { name: "Paul".into(), key: "k".into() };
+        assert!(page_for(&c, &t, Some(&paul), None).unwrap().unwrap().0.contains("Réservé par Marie"));
+        let Some(Act::Message(m)) = act(&c, &t, &form(&[("a", "offer"), ("who", "alice"), ("ed", &ed)]), Some(&paul)).unwrap() else { panic!() };
+        assert!(m.contains("Déjà réservé"));
+        // Paul ne peut pas annuler la réservation de Marie ; Marie, si.
+        act(&c, &t, &form(&[("a", "cancel"), ("who", "alice"), ("ed", &ed)]), Some(&paul)).unwrap();
+        assert!(page_for(&c, &t, Some(&paul), None).unwrap().unwrap().0.contains("Réservé par Marie"));
+        act(&c, &t, &form(&[("a", "cancel"), ("who", "alice"), ("ed", &ed)]), Some(&marie)).unwrap();
+        assert!(!page_for(&c, &t, Some(&paul), None).unwrap().unwrap().0.contains("Réservé"));
+        // Envie inconnue refusée ; vérification d'un code.
+        assert!(act(&c, &t, &form(&[("a", "offer"), ("who", "bob"), ("ed", &ed)]), Some(&marie)).is_err());
+        let Some(Act::Message(m)) = act(&c, &t, &form(&[("a", "check"), ("code", "9782800117911")]), None).unwrap() else { panic!() };
+        assert!(m.contains("envies d’Alice"), "{m}");
+        let Some(Act::Message(m)) = act(&c, &t, &form(&[("a", "check"), ("code", "9782070612758")]), None).unwrap() else { panic!() };
+        assert!(m.to_lowercase().contains("pas dans la bibliothèque"), "{m}");
+        assert!(ean13_svg("9782800117911").unwrap().matches("<rect").count() > 30);
     }
 }

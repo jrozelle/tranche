@@ -25,6 +25,10 @@ const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql"), includ
     include_str!("../migrations/019_role_lecteur.sql"),
     include_str!("../migrations/020_comptes.sql"),
     include_str!("../migrations/021_comptes_existants.sql"),
+    include_str!("../migrations/022_cadeaux.sql"),
+    include_str!("../migrations/023_panier.sql"),
+    include_str!("../migrations/024_series_guillemets.sql"),
+    include_str!("../migrations/025_lecture.sql"),
 ];
 
 /// Connexion partagée. SQLite n'accepte qu'un écrivain : un verrou suffit à l'échelle d'un foyer.
@@ -153,7 +157,20 @@ pub fn declare_user(conn: &Connection, name: &str, display: &str) -> Result<()> 
 }
 
 /// Série par nom ; créée si besoin.
+/// Nom de série tel qu'affiché : sans guillemets autour (« "Millénium" » dans certaines notices).
+pub fn clean_series_name(name: &str) -> String {
+    let t = name.trim();
+    let quoted = (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('«') && t.ends_with('»')) || (t.starts_with('“') && t.ends_with('”'));
+    if quoted && t.chars().count() > 2 {
+        t.trim_matches(|c| matches!(c, '"' | '«' | '»' | '“' | '”')).trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
 pub fn ensure_series(conn: &Connection, name: &str, book_type: &str) -> Result<String> {
+    let cleaned = clean_series_name(name);
+    let name = cleaned.as_str();
     let key = name_key(name);
     if let Some((mut id, merged, deleted)) = conn
         .query_row("SELECT id, merged_into, deleted_at IS NOT NULL FROM series WHERE name_key = ?1", [&key], |r| {

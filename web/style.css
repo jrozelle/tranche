@@ -1453,3 +1453,40 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .member-list .member-acct:empty { display: none; }
 .stats-who { margin: .2rem 0 .6rem; }
 .member-list select { font: inherit; padding: .3rem .4rem; border-radius: 8px; background: var(--surface); color: var(--fg); border: 1px solid var(--line); }
+
+/* Envies : note pour qui offre, réservation vue par les autres, lien de la famille */
+.wish-note { font-style: italic; color: var(--muted, #a0a3ab); font-size: .88rem; }
+.wish-gift { color: var(--ok, #2f8f58); font-weight: 600; font-size: .88rem; }
+.wish-note-edit { font-size: .85rem; padding: .2rem 0; }
+.wish-family { margin: 0 0 1rem; font-size: .88rem; }
+
+/* À acheter, vue « Prochains » : une ligne par série */
+.buy-next { padding: 0 1rem; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: .2rem 1.5rem; }
+.buy-next li { border-bottom: 1px solid var(--line); padding: .35rem 0; min-height: 0; }
+.buy-next .next-series { color: var(--accent); }
+.buy-next .next-why { font-size: .8rem; }
+.v-int { margin: .6rem 0 0; padding: .5rem .7rem; border-left: 3px solid var(--accent); background: var(--surface-2, rgba(255,255,255,.04)); border-radius: 6px; font-size: .92rem; }
+
+/* Lecture : à lire / en cours, date, tomes lus sur la mini-carte */
+.reading-btns { display: inline-flex; gap: .2rem .8rem; align-items: center; flex-wrap: wrap; }
+.reading-btns .link.on { font-weight: 700; text-decoration: underline; }
+.read-date { font-size: .88rem; }
+.pill.reading { background: var(--accent); color: var(--accent-fg); }
+.mini .t.lu { box-shadow: inset 0 -3px 0 var(--ok); }
+
+/* Pastilles : deux lettres si l'initiale est partagée ; anneau sur les siennes */
+.owner.two { font-size: .62em; letter-spacing: -.02em; }
+.owner.me { box-shadow: 0 0 0 1.5px var(--bg), 0 0 0 3px var(--fg); }
+/* Cibles tactiles : 44 px au moins (doigt, pas souris) */
+@media (pointer: coarse) {
+  .btn, .btn.small, .segmented button, .basket-chk, .manage-menu button { min-height: 44px; }
+  /* Contrôle segmenté : le cadre grandit avec ses boutons (44 px en tout), sans pastille qui déborde. */
+  .seg { height: auto; min-height: 44px; border-radius: 22px; align-items: stretch; }
+  .tools select, .tools .fbtn { height: 44px; border-radius: 22px; }
+  .seg button, .buy-seg button { min-height: 38px; border-radius: 19px; }
+  .basket-chk { min-width: 44px; }
+}
+/* Bibliothèque vide : comment démarrer */
+.welcome { margin: 1rem; max-width: 640px; }
+.welcome h2 { font-size: 1.2rem; margin: 1rem 0 .6rem; }
+.welcome ol { padding-left: 1.3rem; display: grid; gap: .5rem; }

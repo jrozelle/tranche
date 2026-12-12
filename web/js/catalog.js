@@ -105,6 +105,9 @@ export class Catalog {
     this.loans = new Map();
     for (const l of (data.loan ?? []).filter(live)) if (!l.returned_at) this.loans.set(l.copy_id, l);
     for (const r of (data.read_mark ?? []).filter(live)) (this.reads.get(r.edition_id) ?? this.reads.set(r.edition_id, new Map()).get(r.edition_id)).set(r.user, r);
+    // À lire / en cours : édition → (personne → état).
+    this.readings = new Map();
+    for (const r of (data.reading ?? []).filter(live)) (this.readings.get(r.edition_id) ?? this.readings.set(r.edition_id, new Map()).get(r.edition_id)).set(r.user, r);
     for (const en of data.series_entry.filter(live)) {
       this.entries.set(en.id, en);
       push(this.entriesBySeries, en.series_id, en);
@@ -131,6 +134,11 @@ export class Catalog {
 
   /** Exemplaires d'un tome, toutes éditions confondues. */
   /** Marque « lu » de cette édition pour cette personne, ou null. */
+  /** « a_lire », « en_cours » ou null. */
+  readingOf(editionId, user) {
+    return this.readings.get(editionId)?.get(user)?.state ?? null;
+  }
+
   readMark(editionId, user) {
     return this.reads.get(editionId)?.get(user) ?? null;
   }
@@ -527,6 +535,25 @@ export class Catalog {
    *  unknown      : rien dans la copie locale
    */
   /** Intégrales connues de la série, pas possédées, qui contiennent au moins un tome en attente. */
+  /**
+   * Au scan d'un tome manquant : les intégrales connues (pas possédées) qui le contiennent avec d'autres tomes
+   * manquants, la plus utile d'abord. { ed, entries, missing } (missing : tomes manquants qu'elle couvre).
+   */
+  integralesCovering(seriesId, entryId) {
+    const state = new Map(this.grid(seriesId).map((t) => [t.entry.id, t.state]));
+    const out = [];
+    for (const e of this.entriesBySeries.get(seriesId) ?? []) {
+      for (const id of this.linksByEntry.get(e.id) ?? []) {
+        if (out.some((o) => o.ed.id === id) || this.copiesOf(id).length) continue;
+        const entries = this.entriesOf(id).filter((x) => x?.series_id === seriesId && !x.out_of_numbering);
+        if (entries.length < 2 || !entries.some((x) => x.id === entryId)) continue;
+        const missing = entries.filter((x) => state.get(x.id) === 'manquant').length;
+        if (missing >= 2) out.push({ ed: this.editions.get(id), entries, missing });
+      }
+    }
+    return out.sort((a, b) => b.missing - a.missing);
+  }
+
   integralesFor(seriesId) {
     const waiting = new Set(this.grid(seriesId).filter((t) => t.state === 'attente').map((t) => t.entry.id));
     const out = new Map();
