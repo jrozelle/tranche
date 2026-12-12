@@ -294,6 +294,10 @@ pub async fn refresh(database: &db::Db, http: &reqwest::Client, series_id: &str)
     for t in resolve::with_db(database, |c| resolve::attach_lone(c)).await.unwrap_or_default() {
         tracing::info!("« {t} » rangé par son titre");
     }
+    // Les livres arrivés de la BnF au type deviné (« ill. » d'un coffret de poches) prennent celui de leur série.
+    if let Err(e) = resolve::with_db(database, |c| resolve::align_all_types(c)).await {
+        tracing::warn!("types alignés après mise à jour : {e:#}");
+    }
     let series = resolve::with_db(database, {
         let sid = series_id.to_string();
         move |c| Ok(c.query_row("SELECT name FROM series WHERE id = ?1", [&sid], |r| r.get::<_, String>(0))?)

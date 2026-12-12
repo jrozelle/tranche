@@ -310,10 +310,13 @@ pub fn align_type(conn: &Connection, edition_id: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Au démarrage : chaque livre possédé au type deviné s'aligne sur sa série. Renvoie les titres changés.
+/// Au démarrage et après chaque mise à jour de série : chaque livre rangé au type deviné s'aligne sur sa série. Renvoie les titres changés.
 pub fn align_all_types(conn: &Connection) -> Result<Vec<String>> {
     let eds: Vec<(String, String)> = conn
-        .prepare("SELECT DISTINCT e.id, e.title FROM edition e JOIN copy k ON k.edition_id = e.id AND k.deleted_at IS NULL WHERE e.deleted_at IS NULL")?
+        .prepare(
+            "SELECT DISTINCT e.id, e.title FROM edition e JOIN series_entry_edition l ON l.edition_id = e.id AND l.deleted_at IS NULL
+              WHERE e.deleted_at IS NULL",
+        )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut done = Vec::new();
@@ -350,9 +353,120 @@ pub fn attach_series(conn: &Connection, edition_id: &str, s: &bnf::SeriesRef) ->
         return Ok(());
     }
     let title: String = conn.query_row("SELECT title FROM edition WHERE id = ?1", [edition_id], |r| r.get(0))?;
-    let oon = s.number.as_deref().is_none_or(|n| !db::is_regular_number(n));
-    let entry = db::ensure_entry(conn, &series_id, s.number.as_deref(), Some(&title), oon)?;
-    db::link_entry_edition(conn, &entry, edition_id)
+    for entry in entries_for(conn, &series_id, s.number.as_deref(), &title)? {
+        db::link_entry_edition(conn, &entry, edition_id)?;
+    }
+    Ok(())
+}
+
+/// Tomes d'une série où ranger un livre que la BnF numérote `number` (voir `moved_by_title` pour quand le titre
+/// l'emporte). Une plage « 1-3 » couvre les tomes 1 à 3 (coffret, intégrale), comme quand on la saisit à la main.
+/// Sinon le numéro donne le tome, ou un tome hors numérotation (« HS », « Intégrale 2 »…).
+fn entries_for(conn: &Connection, series_id: &str, number: Option<&str>, title: &str) -> Result<Vec<String>> {
+    if let Some(v) = placed_by_title(conn, series_id, number, title)? {
+        return Ok(v);
+    }
+    if let Some((a, b)) = number.and_then(range) {
+        return (a..=b).map(|n| db::ensure_entry(conn, series_id, Some(&n.to_string()), None, false)).collect();
+    }
+    let oon = number.is_none_or(|n| !db::is_regular_number(n));
+    Ok(vec![db::ensure_entry(conn, series_id, number, Some(title), oon)?])
+}
+
+fn range(n: &str) -> Option<(u32, u32)> {
+    let (a, b) = n.split_once('-')?;
+    let (a, b) = (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?);
+    (a >= 1 && a < b && b - a < 50).then_some((a, b))
+}
+
+/// Le titre l'emporte sur le numéro quand la BnF suit un autre découpage que la série (six volumes pour trois
+/// tomes, « 3-4 », ou une réédition numérotée à part), à condition que ce soit sans ambiguïté :
+/// - un seul tome porte ce titre, qui n'est pas le nom de la série ni contenu dans le titre d'un autre tome
+///   (« L'énigme (1re partie) » et « L'énigme » : un diptyque, on ne tranche pas) ;
+/// - pour une plage, ce tome est hors de la plage (une plage nommée d'après son premier tome est un diptyque) ;
+/// - pour un numéro, le tome de ce numéro porte un autre titre connu (titre absent : le numéro fait foi).
+fn placed_by_title(conn: &Connection, series_id: &str, number: Option<&str>, title: &str) -> Result<Option<Vec<String>>> {
+    let key = db::name_key(title);
+    if key.len() < 6 {
+        return Ok(None);
+    }
+    let series_key: String = conn.query_row("SELECT name_key FROM series WHERE id = ?1", [series_id], |r| r.get(0))?;
+    if key == series_key {
+        return Ok(None);
+    }
+    let tomes: Vec<(String, String, String)> = conn
+        .prepare("SELECT id, number, title FROM series_entry WHERE series_id = ?1 AND out_of_numbering = 0 AND deleted_at IS NULL AND title IS NOT NULL")?
+        .query_map([series_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let contains = |big: &str, small: &str| format!(" {big} ").contains(&format!(" {small} "));
+    let same: Vec<&(String, String, String)> = tomes.iter().filter(|(_, _, t)| db::name_key(t) == key).collect();
+    let [(target, target_n, _)] = same.as_slice() else { return Ok(None) };
+    if tomes.iter().any(|(id, _, t)| id != target && contains(&db::name_key(t), &key)) {
+        return Ok(None);
+    }
+    let Some(number) = number else { return Ok(None) };
+    if let Some((a, b)) = range(number) {
+        let inside = target_n.parse::<u32>().is_ok_and(|n| (a..=b).contains(&n));
+        return Ok((!inside).then(|| vec![target.clone()]));
+    }
+    let current = tomes.iter().find(|(_, n, _)| n == number);
+    Ok(match current {
+        Some((id, _, t)) if id != target => {
+            let k = db::name_key(t);
+            (!contains(&k, &key) && !contains(&key, &k)).then(|| vec![target.clone()])
+        }
+        _ => None,
+    })
+}
+
+/// Réparation des rangements faits avant ces règles : un livre rangé seul sur un tome, ou sur un tome hors
+/// numérotation « 1-3 », est replacé selon `entries_for`. Un tome hors numérotation vidé est supprimé.
+/// Renvoie les titres déplacés.
+pub fn relink_by_title(conn: &Connection) -> Result<Vec<String>> {
+    let rows: Vec<(String, String, String, String, String, bool, String)> = conn
+        .prepare(
+            "SELECT l.id, ed.id, en.id, en.series_id, en.number, en.out_of_numbering, ed.title
+               FROM series_entry_edition l
+               JOIN series_entry en ON en.id = l.entry_id AND en.deleted_at IS NULL AND en.number IS NOT NULL
+               JOIN edition ed ON ed.id = l.edition_id AND ed.deleted_at IS NULL
+              WHERE l.deleted_at IS NULL
+                AND (SELECT count(*) FROM series_entry_edition l2 JOIN series_entry e2 ON e2.id = l2.entry_id
+                      WHERE l2.edition_id = ed.id AND l2.deleted_at IS NULL AND e2.series_id = en.series_id AND e2.deleted_at IS NULL) = 1",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? == 1, r.get(6)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut moved = Vec::new();
+    for (link, ed, entry, sid, number, oon, title) in rows {
+        let is_range = oon && range(&number).is_some();
+        if oon && !is_range {
+            continue; // HS, « Intégrale 2 » : rien à revoir
+        }
+        let target = match placed_by_title(conn, &sid, Some(&number), &title)? {
+            Some(v) => v,
+            None if is_range => entries_for(conn, &sid, Some(&number), &title)?,
+            None => continue,
+        };
+        if target == [entry.clone()] {
+            continue;
+        }
+        let now = db::now_ms();
+        conn.execute("UPDATE series_entry_edition SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", rusqlite::params![link, now])?;
+        for e in &target {
+            db::link_entry_edition(conn, e, &ed)?;
+            conn.execute(
+                "UPDATE series_entry_edition SET deleted_at = NULL, updated_at = ?3 WHERE entry_id = ?1 AND edition_id = ?2 AND deleted_at IS NOT NULL",
+                rusqlite::params![e, ed, now],
+            )?;
+        }
+        conn.execute(
+            "UPDATE series_entry SET deleted_at = ?2, updated_at = ?2
+              WHERE id = ?1 AND out_of_numbering = 1 AND deleted_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM series_entry_edition l WHERE l.entry_id = series_entry.id AND l.deleted_at IS NULL)",
+            rusqlite::params![entry, now],
+        )?;
+        moved.push(title);
+    }
+    Ok(moved)
 }
 
 impl Resolver {
@@ -732,6 +846,69 @@ mod tests {
         assert_eq!(n, 3);
         let dit = ed("9780000000125", "Contes perdus - Intégrale", None);
         assert!(attach_by_title(&c, &dit).unwrap().is_some(), "le mot intégrale suffit sans pages");
+    }
+
+    /// Édition découpée en six volumes numérotés 1 à 6 (ou « 1-2 ») pour une série de trois tomes : le titre range.
+    /// Un coffret « 1-3 » couvre les trois tomes.
+    #[test]
+    fn title_beats_number_and_range_covers() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let s = db::ensure_series(&c, "La saga", "roman").unwrap();
+        let t1 = db::ensure_entry(&c, &s, Some("1"), Some("La première partie"), false).unwrap();
+        let t2 = db::ensure_entry(&c, &s, Some("2"), Some("Les deux autres"), false).unwrap();
+        let t3 = db::ensure_entry(&c, &s, Some("3"), Some("Le dernier livre"), false).unwrap();
+        let ed = |isbn: &str, title: &str| {
+            let id = db::new_id();
+            c.execute("INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, ?2, ?3, 0, 0)", rusqlite::params![id, isbn, title]).unwrap();
+            id
+        };
+        let links = |id: &str| -> Vec<String> {
+            c.prepare("SELECT entry_id FROM series_entry_edition WHERE edition_id = ?1 AND deleted_at IS NULL ORDER BY entry_id").unwrap()
+                .query_map([id], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        let sref = |n: &str| bnf::SeriesRef { title: "La saga".into(), number: Some(n.into()), bnf_id: None };
+        let a = ed("9780000000200", "La première partie");
+        attach_series(&c, &a, &sref("2")).unwrap();
+        assert_eq!(links(&a), vec![t1.clone()], "numéro 2 mais titre du T.1");
+        let b = ed("9780000000217", "La première partie");
+        attach_series(&c, &b, &sref("2-3")).unwrap();
+        assert_eq!(links(&b), vec![t1.clone()], "plage d'un autre découpage : le titre range");
+        let coffret = ed("9780000000224", "La saga");
+        attach_series(&c, &coffret, &sref("1-3")).unwrap();
+        let mut all = vec![t1.clone(), t2.clone(), t3.clone()];
+        all.sort();
+        assert_eq!(links(&coffret), all);
+        // Réparation d'un rangement d'avant : sur le T.2 alors qu'il porte le titre du T.1, et sur un tome « 1-3 ».
+        let vieux = ed("9780000000231", "La première partie");
+        db::link_entry_edition(&c, &t2, &vieux).unwrap();
+        let plage = db::ensure_entry(&c, &s, Some("1-3"), Some("La saga"), true).unwrap();
+        let vieux_coffret = ed("9780000000248", "La saga");
+        db::link_entry_edition(&c, &plage, &vieux_coffret).unwrap();
+        let bon = ed("9780000000255", "Les deux autres");
+        db::link_entry_edition(&c, &t2, &bon).unwrap();
+        assert_eq!(relink_by_title(&c).unwrap().len(), 2);
+        assert_eq!(links(&vieux), vec![t1.clone()]);
+        assert_eq!(links(&vieux_coffret), all);
+        assert_eq!(links(&bon), vec![t2.clone()]);
+        let gone: Option<i64> = c.query_row("SELECT deleted_at FROM series_entry WHERE id = ?1", [&plage], |r| r.get(0)).unwrap();
+        assert!(gone.is_some(), "tome « 1-3 » vidé : supprimé");
+        assert!(relink_by_title(&c).unwrap().is_empty(), "stable");
+        // Ambigus : on ne touche à rien.
+        let d = db::ensure_series(&c, "Autre saga", "bd").unwrap();
+        let d1 = db::ensure_entry(&c, &d, Some("1"), Some("L'énigme du lac (1re partie)"), false).unwrap();
+        db::ensure_entry(&c, &d, Some("2"), Some("L'énigme du lac"), false).unwrap();
+        let diptyque = ed("9780000000262", "L'énigme du lac");
+        db::link_entry_edition(&c, &d1, &diptyque).unwrap();
+        let e1 = db::ensure_entry(&c, &d, Some("4"), None, false).unwrap();
+        db::ensure_entry(&c, &d, Some("5"), Some("Aventures de bureau"), false).unwrap();
+        let sous_titre = ed("9780000000279", "Aventures de bureau");
+        db::link_entry_edition(&c, &e1, &sous_titre).unwrap();
+        let diptyque_plage = ed("9780000000286", "La première partie");
+        attach_series(&c, &diptyque_plage, &sref("1-2")).unwrap();
+        assert_eq!(links(&diptyque_plage).len(), 2, "plage nommée d'après son premier tome : un diptyque");
+        assert!(relink_by_title(&c).unwrap().is_empty());
+        assert_eq!(links(&diptyque), vec![d1.clone()]);
+        assert_eq!(links(&sous_titre), vec![e1.clone()]);
     }
 
     #[test]

@@ -251,6 +251,11 @@ fn first_year(s: &str) -> Option<String> {
 
 fn parse_pages(s: &str) -> Option<i64> {
     let s = s.trim_start_matches("1 vol.").trim();
+    // « 3 vol. » : un coffret de plusieurs volumes, pas un livre de 3 pages.
+    let lead: String = s.chars().take_while(char::is_ascii_digit).collect();
+    if !lead.is_empty() && s[lead.len()..].trim_start().starts_with("vol") {
+        return None;
+    }
     let digits: String = s.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
     digits.parse().ok().filter(|p| *p > 0)
 }
@@ -328,6 +333,8 @@ mod tests {
     #[test]
     fn helpers() {
         assert_eq!(parse_pages("1 vol. (45-7 p.)"), Some(45));
+        assert_eq!(parse_pages("3 vol. (481, 465, 503 p.)"), None);
+        assert_eq!(parse_pages("2 vol."), None);
         assert_eq!(parse_price("18 EUR"), Some(1800));
         assert_eq!(parse_price("95 F"), None);
     }
