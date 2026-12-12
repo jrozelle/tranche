@@ -115,7 +115,7 @@ Règles générales appliquées à toutes les séries (au démarrage du serveur 
 - **Le titre l'emporte sur le numéro** quand la BnF suit un autre découpage que la série (six volumes pour trois tomes, réédition numérotée à part), seulement sans ambiguïté : un seul tome porte ce titre, ce n'est ni le nom de la série ni une partie du titre d'un autre tome (diptyques).
 - **Tomes manquants à la BnF.** Les trous de numérotation des séries suivies sont cherchés tome par tome chez Google Books : ISBN français, même éditeur, numéro dans le titre.
 - **Premier tome sans numéro.** Dans une série qui commence au T.2, le seul livre sans numéro paru avant le T.2 est le T.1.
-- **Types.** Un type seulement deviné (« ill. » dans la notice d'un poche) prend celui de la majorité des livres possédés de sa série. « Jeunesse » est deviné pour un livre illustré d'au plus 80 pages d'un éditeur jeunesse, ou pour un public de 0 à 5 ans selon la BnF.
+- **Types.** Un type seulement deviné (« ill. » dans la notice d'un poche) prend celui de la majorité des livres possédés de sa série. « Jeunesse » est deviné pour un livre illustré d'au plus 80 pages d'un éditeur jeunesse, ou pour un public jeunesse selon la BnF.
 - **Collections d'éditeur** (poches, numéros au-delà de 500) : ce ne sont pas des séries.
 
 Le serveur passe en tâche de fond les séries jamais mises à jour, puis chaque série suivie tous les 30 jours ; un tome découvert ainsi alimente l'alerte « nouveau tome ».

@@ -107,7 +107,7 @@ fn youth_publisher(p: &str) -> bool {
     YOUTH.iter().any(|y| p.contains(y))
 }
 
-fn guess_type(n: &bnf::Notice) -> &'static str {
+pub fn guess_type(n: &bnf::Notice) -> &'static str {
     let publisher = n.publisher.as_deref().unwrap_or("").to_lowercase();
     const MANGA: &[&str] = &["kana", "ki-oon", "pika", "kurokawa", "glénat manga", "akata", "kazé", "doki-doki", "naban"];
     const COMICS: &[&str] = &["urban", "panini", "delcourt comics", "hicomics", "komics initiative"];
@@ -115,8 +115,9 @@ fn guess_type(n: &bnf::Notice) -> &'static str {
         "manga"
     } else if COMICS.iter().any(|m| publisher.contains(m)) {
         "comics"
-    } else if n.illustrated && n.pages.is_none_or(|p| p <= 80) && (youth_publisher(&publisher) || n.audience.as_deref().is_some_and(|a| a.contains('b'))) {
-        // Album pour enfants : éditeur jeunesse, ou public « 0-5 ans » selon la BnF. Pas les romans illustrés
+    } else if n.illustrated && n.pages.is_none_or(|p| p <= 80) && (youth_publisher(&publisher) || n.audience.as_deref().is_some_and(|a| a.contains(['a', 'b', 'c']))) {
+        // Album pour enfants : éditeur jeunesse, ou public jeunesse selon la BnF (« a » jeunesse, « b » 0-5 ans,
+        // « c » 5-10 ans ; les BD y sont « m », adultes). Pas les romans illustrés
         // d'une collection jeunesse (plus de 80 pages), ni une BD d'un éditeur de BD.
         "jeunesse"
     } else if n.illustrated && n.pages.is_none_or(|p| p <= 120) {
@@ -296,7 +297,9 @@ pub fn attach_lone(conn: &Connection) -> Result<Vec<String>> {
 pub fn align_type(conn: &Connection, edition_id: &str) -> Result<bool> {
     let (current, sources, locked): (String, String, String) =
         conn.query_row("SELECT book_type, sources, locked FROM edition WHERE id = ?1", [edition_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    let guessed = serde_json::from_str::<Map<String, Value>>(&sources).unwrap_or_default().get("book_type").and_then(Value::as_str) == Some("devine");
+    // Deviné, ou jamais renseigné (« autre » par défaut, fiche venue d'ailleurs que la BnF) : la série décide.
+    let src = serde_json::from_str::<Map<String, Value>>(&sources).unwrap_or_default().get("book_type").and_then(Value::as_str).map(str::to_string);
+    let guessed = src.as_deref() == Some("devine") || (src.is_none() && current == "autre");
     if !guessed || serde_json::from_str::<Vec<String>>(&locked).unwrap_or_default().iter().any(|f| f == "book_type") {
         return Ok(false);
     }
@@ -366,7 +369,8 @@ pub fn attach_series(conn: &Connection, edition_id: &str, s: &bnf::SeriesRef) ->
         return Ok(());
     }
     let title: String = conn.query_row("SELECT title FROM edition WHERE id = ?1", [edition_id], |r| r.get(0))?;
-    for entry in entries_for(conn, &series_id, s.number.as_deref(), &title)? {
+    let pages: Option<i64> = conn.query_row("SELECT pages FROM edition WHERE id = ?1", [edition_id], |r| r.get(0))?;
+    for entry in entries_for(conn, &series_id, s.number.as_deref(), &title, pages)? {
         db::link_entry_edition(conn, &entry, edition_id)?;
     }
     Ok(())
@@ -375,8 +379,8 @@ pub fn attach_series(conn: &Connection, edition_id: &str, s: &bnf::SeriesRef) ->
 /// Tomes d'une série où ranger un livre que la BnF numérote `number` (voir `moved_by_title` pour quand le titre
 /// l'emporte). Une plage « 1-3 » couvre les tomes 1 à 3 (coffret, intégrale), comme quand on la saisit à la main.
 /// Sinon le numéro donne le tome, ou un tome hors numérotation (« HS », « Intégrale 2 »…).
-fn entries_for(conn: &Connection, series_id: &str, number: Option<&str>, title: &str) -> Result<Vec<String>> {
-    if let Some(v) = placed_by_title(conn, series_id, number, title)? {
+fn entries_for(conn: &Connection, series_id: &str, number: Option<&str>, title: &str, pages: Option<i64>) -> Result<Vec<String>> {
+    if let Some(v) = placed_by_title(conn, series_id, number, title, pages)? {
         return Ok(v);
     }
     if let Some((a, b)) = number.and_then(range) {
@@ -398,7 +402,7 @@ fn range(n: &str) -> Option<(u32, u32)> {
 ///   (« L'énigme (1re partie) » et « L'énigme » : un diptyque, on ne tranche pas) ;
 /// - pour une plage, ce tome est hors de la plage (une plage nommée d'après son premier tome est un diptyque) ;
 /// - pour un numéro, le tome de ce numéro porte un autre titre connu (titre absent : le numéro fait foi).
-fn placed_by_title(conn: &Connection, series_id: &str, number: Option<&str>, title: &str) -> Result<Option<Vec<String>>> {
+fn placed_by_title(conn: &Connection, series_id: &str, number: Option<&str>, title: &str, pages: Option<i64>) -> Result<Option<Vec<String>>> {
     let key = db::name_key(title);
     if key.len() < 6 {
         return Ok(None);
@@ -420,7 +424,17 @@ fn placed_by_title(conn: &Connection, series_id: &str, number: Option<&str>, tit
     let Some(number) = number else { return Ok(None) };
     if let Some((a, b)) = range(number) {
         let inside = target_n.parse::<u32>().is_ok_and(|n| (a..=b).contains(&n));
-        return Ok((!inside).then(|| vec![target.clone()]));
+        // Nommée d'après son premier tome : un diptyque… sauf si elle n'est pas plus épaisse que ce tome seul
+        // (édition découpée autrement, « 1-2 » = deux parties d'un même tome). Référence : son édition la plus
+        // mince (une réédition en diptyque déjà rangée là ne doit pas servir d'étalon).
+        let thinnest: Option<i64> = conn.query_row(
+            "SELECT min(o.pages) FROM series_entry_edition l JOIN edition o ON o.id = l.edition_id
+              WHERE l.entry_id = ?1 AND l.deleted_at IS NULL AND o.deleted_at IS NULL AND o.pages > 0",
+            [target],
+            |r| r.get(0),
+        )?;
+        let thin = matches!((pages, thinnest), (Some(p), Some(t)) if p * 10 < t * 15);
+        return Ok((!inside || thin).then(|| vec![target.clone()]));
     }
     let current = tomes.iter().find(|(_, n, _)| n == number);
     Ok(match current {
@@ -430,6 +444,77 @@ fn placed_by_title(conn: &Connection, series_id: &str, number: Option<&str>, tit
         }
         _ => None,
     })
+}
+
+/// Livre rangé sur plusieurs tomes (plage « 1-2 » développée) qui porte le titre de l'un d'eux sans être plus épais
+/// que l'édition la plus mince de ce tome : c'est ce tome, dans une édition découpée autrement. Les autres liens sont retirés.
+pub fn collapse_thin_ranges(conn: &Connection) -> Result<Vec<String>> {
+    let multi: Vec<(String, String, String, Option<i64>)> = conn
+        .prepare(
+            "SELECT ed.id, en.series_id, ed.title, ed.pages FROM edition ed
+               JOIN series_entry_edition l ON l.edition_id = ed.id AND l.deleted_at IS NULL
+               JOIN series_entry en ON en.id = l.entry_id AND en.deleted_at IS NULL AND en.out_of_numbering = 0
+              WHERE ed.deleted_at IS NULL AND ed.pages > 0
+              GROUP BY ed.id, en.series_id HAVING count(*) > 1",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = Vec::new();
+    for (ed, sid, title, pages) in multi {
+        let key = db::name_key(&title);
+        let linked: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT en.id, COALESCE(en.title, '') FROM series_entry_edition l JOIN series_entry en ON en.id = l.entry_id
+                  WHERE l.edition_id = ?1 AND l.deleted_at IS NULL AND en.series_id = ?2 AND en.deleted_at IS NULL AND en.out_of_numbering = 0",
+            )?
+            .query_map([&ed, &sid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let same: Vec<&String> = linked.iter().filter(|(_, t)| db::name_key(t) == key).map(|(id, _)| id).collect();
+        let [target] = same.as_slice() else { continue };
+        let thinnest: Option<i64> = conn.query_row(
+            "SELECT min(o.pages) FROM series_entry_edition l JOIN edition o ON o.id = l.edition_id
+              WHERE l.entry_id = ?1 AND l.deleted_at IS NULL AND o.deleted_at IS NULL AND o.pages > 0 AND o.id <> ?2",
+            [target.as_str(), ed.as_str()],
+            |r| r.get(0),
+        )?;
+        if !matches!((pages, thinnest), (Some(p), Some(t)) if p * 10 < t * 15) {
+            continue;
+        }
+        let now = db::now_ms();
+        for (entry, _) in linked.iter().filter(|(id, _)| id != *target) {
+            conn.execute(
+                "UPDATE series_entry_edition SET deleted_at = ?3, updated_at = ?3 WHERE entry_id = ?1 AND edition_id = ?2 AND deleted_at IS NULL",
+                rusqlite::params![entry, ed, now],
+            )?;
+        }
+        done.push(title);
+    }
+    Ok(done)
+}
+
+/// Collections d'éditeur rangées comme séries avant que la règle les reconnaisse (« Hugo poche », « HarperCollins
+/// Poche ») : leurs livres redeviennent des livres seuls, la fausse série disparaît. Renvoie les noms retirés.
+pub fn drop_publisher_collections(conn: &Connection) -> Result<Vec<String>> {
+    let all: Vec<(String, String)> = conn
+        .prepare("SELECT id, name FROM series WHERE deleted_at IS NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = Vec::new();
+    for (sid, name) in all {
+        if !crate::bnf::publisher_collection(&name, "1") {
+            continue;
+        }
+        let now = db::now_ms();
+        conn.execute(
+            "UPDATE series_entry_edition SET deleted_at = ?2, updated_at = ?2
+              WHERE deleted_at IS NULL AND entry_id IN (SELECT id FROM series_entry WHERE series_id = ?1)",
+            rusqlite::params![sid, now],
+        )?;
+        conn.execute("UPDATE series_entry SET deleted_at = ?2, updated_at = ?2 WHERE series_id = ?1 AND deleted_at IS NULL", rusqlite::params![sid, now])?;
+        conn.execute("UPDATE series SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", rusqlite::params![sid, now])?;
+        done.push(name);
+    }
+    Ok(done)
 }
 
 /// Série qui commence au T.2 : la BnF ne numérote souvent pas le premier volume, publié avant qu'on sache qu'il
@@ -502,9 +587,10 @@ pub fn relink_by_title(conn: &Connection) -> Result<Vec<String>> {
         if oon && !is_range {
             continue; // HS, « Intégrale 2 » : rien à revoir
         }
-        let target = match placed_by_title(conn, &sid, Some(&number), &title)? {
+        let pages: Option<i64> = conn.query_row("SELECT pages FROM edition WHERE id = ?1", [&ed], |r| r.get(0))?;
+        let target = match placed_by_title(conn, &sid, Some(&number), &title, pages)? {
             Some(v) => v,
-            None if is_range => entries_for(conn, &sid, Some(&number), &title)?,
+            None if is_range => entries_for(conn, &sid, Some(&number), &title, pages)?,
             None => continue,
         };
         if target == [entry.clone()] {
@@ -928,6 +1014,18 @@ mod tests {
             eds.push(ed);
         }
         assert!(!align_type(&c, &eds[0]).unwrap());
+        // Type jamais renseigné (fiche hors BnF) : suit la série aussi.
+        let s3 = db::ensure_series(&c, "Une série BD", "bd").unwrap();
+        let mut last = String::new();
+        for (n, ty, src) in [("1", "bd", "{\"book_type\":\"bnf\"}"), ("2", "bd", "{\"book_type\":\"bnf\"}"), ("3", "autre", "{}")] {
+            let e = db::ensure_entry(&c, &s3, Some(n), None, false).unwrap();
+            let ed = db::new_id();
+            c.execute("INSERT INTO edition (id, title, book_type, sources, created_at, updated_at) VALUES (?1, 'y', ?2, ?3, 0, 0)", rusqlite::params![ed, ty, src]).unwrap();
+            db::link_entry_edition(&c, &e, &ed).unwrap();
+            c.execute("INSERT INTO copy (id, edition_id, owner, status, created_at, updated_at) VALUES (?1, ?2, 'alice', 'possede', 0, 0)", [db::new_id(), ed.clone()]).unwrap();
+            last = ed;
+        }
+        assert!(align_type(&c, &last).unwrap(), "autre sans source : prend bd");
     }
 
     use super::*;
@@ -1045,6 +1143,25 @@ mod tests {
         assert_eq!(links(&diptyque_plage).len(), 2, "plage nommée d'après son premier tome : un diptyque");
         assert!(relink_by_title(&c).unwrap().is_empty());
         assert_eq!(links(&diptyque), vec![d1.clone()]);
+        // « 1-2 » pas plus épaisse que le T.1 seul : c'est le T.1 ; un vrai diptyque épais reste sur deux tomes.
+        let epais = ed("9780000000293", "La première partie");
+        c.execute("UPDATE edition SET pages = 680 WHERE id = ?1", [&epais]).unwrap();
+        db::link_entry_edition(&c, &t1, &epais).unwrap();
+        let mince = ed("9780000000309", "La première partie");
+        c.execute("UPDATE edition SET pages = 370 WHERE id = ?1", [&mince]).unwrap();
+        attach_series(&c, &mince, &sref("1-2")).unwrap();
+        assert_eq!(links(&mince), vec![t1.clone()], "plage mince à l'arrivée");
+        let mince2 = ed("9780000000316", "La première partie");
+        c.execute("UPDATE edition SET pages = 370 WHERE id = ?1", [&mince2]).unwrap();
+        db::link_entry_edition(&c, &t1, &mince2).unwrap();
+        db::link_entry_edition(&c, &t2, &mince2).unwrap();
+        let gros_diptyque = ed("9780000000323", "La première partie");
+        c.execute("UPDATE edition SET pages = 1300 WHERE id = ?1", [&gros_diptyque]).unwrap();
+        db::link_entry_edition(&c, &t1, &gros_diptyque).unwrap();
+        db::link_entry_edition(&c, &t2, &gros_diptyque).unwrap();
+        assert_eq!(collapse_thin_ranges(&c).unwrap().len(), 1);
+        assert_eq!(links(&mince2), vec![t1.clone()]);
+        assert_eq!(links(&gros_diptyque).len(), 2);
         assert_eq!(links(&sous_titre), vec![e1.clone()]);
     }
 

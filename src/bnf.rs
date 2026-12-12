@@ -278,7 +278,7 @@ fn parse_price(s: &str) -> Option<i64> {
 
 /// Collection d'éditeur (« Le Livre de poche ; 37711 ») plutôt que série : un poche n'est pas le tome 37711
 /// d'une série. Reconnue à son nom, ou à un numéro qu'aucune série n'atteint.
-fn publisher_collection(title: &str, number: &str) -> bool {
+pub fn publisher_collection(title: &str, number: &str) -> bool {
     const NAMES: &[&str] = &[
         "le livre de poche", "livre de poche", "le livre de poche jeunesse", "pocket", "pocket jeunesse", "presses pocket",
         "folio", "folio sf", "folio policier", "folio junior", "folio cadet", "j ai lu", "points", "10 18", "babel",
@@ -286,7 +286,9 @@ fn publisher_collection(title: &str, number: &str) -> bool {
     ];
     let key = crate::db::name_key(title);
     let big = number.trim().split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n > 500);
-    big || NAMES.contains(&key.as_str())
+    // Un mot de collection de poche dans le nom (« Hugo poche », « Babel noir ») suffit.
+    const WORDS: &[&str] = &["poche", "pocket", "folio", "babel"];
+    big || NAMES.contains(&key.as_str()) || key.split(' ').any(|w| WORDS.contains(&w))
 }
 
 #[cfg(test)]
@@ -298,6 +300,10 @@ mod tests {
         assert!(super::publisher_collection("Collection quelconque", "1802"));
         assert!(!super::publisher_collection("Lanfeust de Troy", "1"));
         assert!(!super::publisher_collection("Thorgal", "38"));
+        assert!(super::publisher_collection("Hugo poche", "142"));
+        assert!(super::publisher_collection("Babel noir", "12"));
+        assert!(super::publisher_collection("HarperCollins Poche", "437"));
+        assert!(!super::publisher_collection("Blake et Mortimer", "12"), "l'éditeur porte le nom de la série");
     }
 
     use super::*;

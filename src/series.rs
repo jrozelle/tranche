@@ -249,11 +249,12 @@ pub async fn refresh(database: &db::Db, http: &reqwest::Client, series_id: &str)
                 let oon = s.number.as_deref().is_none_or(|n| !db::is_regular_number(n));
                 db::ensure_entry(&tx, &sid, s.number.as_deref(), Some(&n.title), oon)?;
             }
-            // Date de parution du tome : la plus ancienne édition connue.
+            // Date de parution du tome : la plus ancienne édition connue. Une date précise (tome annoncé saisi à la
+            // main) n'est pas remplacée par la seule année de la même parution.
             if let (Some(num), Some(year)) = (&s.number, &n.year) {
                 tx.execute(
                     "UPDATE series_entry SET published = ?3, updated_at = ?4
-                     WHERE series_id = ?1 AND number = ?2 AND out_of_numbering = 0 AND (published IS NULL OR published > ?3)",
+                     WHERE series_id = ?1 AND number = ?2 AND out_of_numbering = 0 AND (published IS NULL OR substr(published, 1, 4) > ?3)",
                     rusqlite::params![sid, num, year, db::now_ms()],
                 )?;
             }

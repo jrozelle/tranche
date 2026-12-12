@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=43';
-import * as sync from './sync.js?v=43';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=43';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=43';
+import * as store from './store.js?v=44';
+import * as sync from './sync.js?v=44';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=44';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=44';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1890,8 +1890,10 @@ function renderLibraryResults() {
   const fresh = !filtered() ? freshForMe() : [];
   const recentShelf = (fresh.length
     ? shelfOf('<h2>Le nouveau tome de ta série est sorti</h2>', fresh.map(({ entry, ed, s, integ }) => card({
-      attrs: `data-edition="${h(ed.id)}"`, cls: 'fresh', cov: cover(ed), pills: '<span class="pill new">Nouveau</span>',
-      title: integ ? displayTitle(ed) : entryTitle(entry, s) || ed.title,
+      attrs: ed ? `data-edition="${h(ed.id)}"` : `data-series="${h(s.id)}" data-entry="${h(entry.id)}"`, cls: 'fresh',
+      cov: ed ? cover(ed) : placeholder(entryTitle(entry, s) || `Tome ${entry.number}`, s.name, entry.number, entry.id),
+      pills: '<span class="pill new">Nouveau</span>',
+      title: integ ? displayTitle(ed) : entryTitle(entry, s) || ed?.title || `Tome ${entry.number}`,
       sub: h(integ ? `${s.name} · Intégrale${numbersIn(ed.id, s.id) ? ` ${numbersIn(ed.id, s.id)}` : ''}` : `${s.name} · T.${entry.number}`),
     })).join(''))
     : '') + (recent.length >= 4 && !filtered() && ui.sort !== 'recent'
@@ -2324,6 +2326,7 @@ function renderSeriesPage(seriesId) {
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
       ${unverified.length ? `<button role="menuitem" data-a="assoc">Confirmer les codes-barres (${unverified.length})</button>` : ''}
       ${missing.length ? `<button role="menuitem" data-a="check">Cocher des tomes que j’ai</button>` : ''}
+      <button role="menuitem" data-a="announce">Ajouter un tome annoncé…</button>
       ${holder ? `<button role="menuitem" data-place-first>Préciser les tomes de « ${h(holder.ed.title)} »</button>` : ''}
       <button role="menuitem" data-a="settings">Réglages de la série</button>
       <button role="menuitem" data-a="merge">Fusionner avec une autre série…</button>
@@ -2403,6 +2406,7 @@ function renderSeriesPage(seriesId) {
     }
     if (a === 'assoc') return startAssoc(unverified.map((c) => c.id), `serie:${seriesId}`);
     if (a === 'merge') return openMergeSheet(s);
+    if (a === 'announce') return openAnnounceSheet(s);
     if (a === 'delete') {
       if (!confirm(`Supprimer la série « ${s.name} » ? Aucun livre de la bibliothèque n’y est rangé.`)) return;
       await sync.queue({ kind: 'delete_series', series_id: s.id });
@@ -2535,7 +2539,8 @@ function openMergeSheet(s) {
 async function addTiles(entryIds, owner = me, editionId = null) {
   const added = [];
   for (const id of entryIds) {
-    const ed = editionId ? cat.editions.get(editionId) : cat.displayEdition(id);
+    // « ed:<id> » : une intégrale du panier, l'édition elle-même.
+    const ed = String(id).startsWith('ed:') ? cat.editions.get(id.slice(3)) : editionId ? cat.editions.get(editionId) : cat.displayEdition(id);
     if (!ed) continue;
     const copyId = crypto.randomUUID();
     await store.putPending('copy', { id: copyId, edition_id: ed.id, owner, status: 'possede', edition_verified: 0, created_at: Date.now(), updated_at: Date.now() });
@@ -2750,12 +2755,15 @@ function renderBookPage(editionId) {
   // Lu : pour soi. Un album lu dans son intégrale l'est aussi (pas de bouton à cocher en double).
   const rm = readOf(ed.id);
   const ownRead = me && cat.readMark(ed.id, me);
+  const alsoRead = users.map((u) => u.name).filter((u) => u !== me && u !== 'commun' && cat.readOf(ed.id, u));
+  const readBy = alsoRead.length ? `<span class="read-note">Lu par ${alsoRead.map((u) => h(ownerName(u))).join(', ')}</span>` : '';
   const readBtn = !me ? '' : rm && !ownRead
     ? `<span class="read-note">✓ Lu dans ${h(displayTitle(cat.editions.get(rm.edition_id)))}</span>`
     : `<button class="btn${rm ? ' is-read' : ''}" data-act="read" aria-pressed="${!!rm}" title="${rm ? 'Lu le ' + readDate(rm) + ' : toucher pour marquer pas lu' : 'Marquer comme lu'}">${rm ? '✓ Lu' : 'Marquer lu'}</button>`;
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
       ${copies.map((c, i) => `<button role="menuitem" data-edit-copy="${h(c.id)}">${h(copyLabel(c, i, copies))}</button>`).join('')}
       <button role="menuitem" data-act="edit">Corriger la fiche</button>
+      ${me && users.length > 1 ? '<button role="menuitem" data-act="read-by">Lu par…</button>' : ''}
       <button role="menuitem" data-act="cover">Changer la couverture</button>
       ${entry ? `<button role="menuitem" data-act="editions">Autres éditions de ce tome (${others})</button>` : ''}
       ${mineUnverified && ed.isbn13 ? `<button role="menuitem" data-act="confirm-ed" title="À comparer au dos du livre">C’est bien celle-ci : ${h([publisher, year].filter(Boolean).join(' '))}${publisher || year ? ', ' : ''}EAN …${h(ed.isbn13.slice(-4))}</button>` : ''}
@@ -2819,7 +2827,7 @@ function renderBookPage(editionId) {
         ${editionLine}
         ${copiesHtml}
         ${!mine ? `<p class="price-line${oldOnly ? ' wrap' : ''}">${oldOnly ? h(oldEditionNote(ed)) : priceLine(ed, { ean: false })}</p>${ean && !oldOnly ? `<p class="ean-line">EAN <button class="ean" data-act="copy-ean" title="Copier l’EAN">${h(ean)}</button></p>` : ''}<p class="shop-line"><a class="link" href="${h(bookshopUrl(ed, entry, s))}" target="_blank" rel="noopener">Voir chez un libraire ↗</a></p>` : ''}
-        <div class="actions book-actions">${buyActions}${readBtn}${manage}</div>
+        <div class="actions book-actions">${buyActions}${readBtn}${readBy}${manage}</div>
         ${!mine && others ? `<p class="others-line"><button class="link" data-act="editions">Autres éditions de ce tome (${others})</button></p>` : ''}
         <div class="meta">${chips}</div>
         ${techline}
@@ -2836,6 +2844,7 @@ function renderBookPage(editionId) {
     if (item) $('details.manage', page).open = false;
     if (e.target.closest('[data-act=edit]')) return openEditBook(ed.id);
     if (e.target.closest('[data-act=cover]')) return openCoverSheet(ed);
+    if (e.target.closest('[data-act=read-by]')) return openReadBySheet(ed);
     if (e.target.closest('[data-act=bought]')) return openBoughtSheet(ed, entry, s);
     if (e.target.closest('[data-act=place-doubt]')) return openPlaceSheet(doubt.ed, s.id);
     if (e.target.closest('[data-act=place]')) return openPlaceSheet(ed, entries[0].series_id);
@@ -2913,7 +2922,7 @@ async function confirmEdition(c, ed) {
 
 /** Pastille de l'onglet À acheter : le nombre de tomes dans le panier. */
 function updateBasketBadge() {
-  const n = [...basket].filter((id) => cat.entries.get(id) && !cat.copiesOfEntry(id).length).length;
+  const n = basketLive().length;
   for (const b of $$('.tabbar [data-tab=buy]')) {
     let badge = $('.badge', b);
     if (!badge) {
@@ -3278,12 +3287,22 @@ function buyGroups() {
     const ints = waiting.length ? cat.integralesFor(s.id) : [];
     const unknown = st.unknownPub;
     const pubs = new Set([...holes, ...after].map((t) => cat.publisherOf(t.edition)).filter(Boolean));
-    const budgets = [...holes, ...after].map((t) => tomeBudget(t.edition, s.id));
-    const budget = { cents: budgets.reduce((a, b) => a + (b?.cents ?? 0), 0), n: holes.length + after.length, est: budgets.filter((b) => b?.est).length, none: budgets.filter((b) => !b).length };
+    const budgets = [...holes, ...after].map((t) => tomeBudget(t.edition, s.id)).concat(ints.map(({ ed }) => intBudget(ed)));
+    const budget = { cents: budgets.reduce((a, b) => a + (b?.cents ?? 0), 0), n: holes.length + after.length + ints.length, est: budgets.filter((b) => b?.est).length, none: budgets.filter((b) => !b).length };
     if (holes.length || after.length || soon.length || verify.length || unknown.length || ints.length) groups.push({ s, st, holes, after, soon, verify, unknown, ints, waiting, budget, publisher: pubs.size === 1 ? [...pubs][0] : null });
   }
   groups.sort((a, b) => normalize(cat.universeOf(a.s) + a.s.name).localeCompare(normalize(cat.universeOf(b.s) + b.s.name)));
   return { groups, ignored };
+}
+
+/** Prix d'une intégrale proposée : son prix actuel ou son prix éditeur (pas d'estimation d'après les albums). */
+const intBudget = (ed) => (ed?.current_price_cents > 0 ? { cents: ed.current_price_cents, est: false } : ed?.price_cents > 0 ? { cents: ed.price_cents, est: false } : null);
+
+/** Panier : tomes (id de tome) et intégrales (« ed:<édition> ») pas encore possédés. */
+function basketLive() {
+  return [...basket].filter((id) => (id.startsWith('ed:')
+    ? cat.editions.get(id.slice(3)) && !cat.copiesOf(id.slice(3)).length
+    : cat.entries.get(id) && !cat.copiesOfEntry(id).length));
 }
 
 /** « 25, 31, 34–36 » : des numéros en plages (aussi pour la carte d'une série). */
@@ -3327,6 +3346,14 @@ function buyText(groups, { only = null } = {}) {
       });
       (byPub.get(head) ?? byPub.set(head, []).get(head)).push(...lines);
     }
+    for (const { ed } of g.ints ?? []) {
+      if (only && !only.has(`ed:${ed.id}`)) continue;
+      const b = intBudget(ed);
+      n++;
+      total += b?.cents ?? 0;
+      const head = cat.publisherOf(ed) ?? g.publisher ?? 'Éditeur inconnu';
+      (byPub.get(head) ?? byPub.set(head, []).get(head)).push([ed.isbn13 ?? 'EAN inconnu', displayTitle(ed), b && euros(b.cents)].filter(Boolean).join(' · '));
+    }
     if (only) continue;
     if (g.unknown.length) extra.push(`${g.s.name} : T${numRanges(g.unknown).join(', ')} (titres à identifier)`);
     if (g.verify.length) {
@@ -3338,7 +3365,7 @@ function buyText(groups, { only = null } = {}) {
   const out = [];
   for (const [pub, lines] of [...byPub].sort((a, b) => a[0].localeCompare(b[0]))) out.push(pub, ...lines, '');
   if (extra.length) out.push('À demander ou vérifier', ...extra, '');
-  out.push(`${n} album${n > 1 ? 's' : ''} · ${anyEst ? '≈ ' : ''}${euros(total)}`);
+  out.push(`${n} livre${n > 1 ? 's' : ''} · ${anyEst ? '≈ ' : ''}${euros(total)}`);
   return out.join('\n');
 }
 
@@ -3391,7 +3418,7 @@ function renderBuy() {
     const old = !soon && onlyOldEdition(ed);
     const b = soon ? null : tomeBudget(ed, g.s.id);
     const estTxt = b?.est ? `<span class="est-price" title="Estimation d’après le prix actuel des autres tomes de la série${ed?.price_cents ? ` (prix connu : ${euros(ed.price_cents)} en ${yearOf(ed) || '?'})` : ''}">≈ ${euros(b.cents)} (estimé)</span>` : '';
-    const sub = soon ? `Annoncé${t.entry.published ? ` · dépôt légal ${h(t.entry.published)}` : ''}` : old ? `<span class="wrap">${h(oldEditionNote(ed))}</span>${estTxt ? ` · ${estTxt}` : ''}` : b?.est ? [!g.publisher && ed && cat.publisherOf(ed) && h(cat.publisherOf(ed)), estTxt].filter(Boolean).join(' · ') : priceLine(ed, { ean: false, publisher: !g.publisher });
+    const sub = soon ? `Annoncé${/^\d{4}-\d{2}-\d{2}/.test(t.entry.published ?? '') ? ` · sortie le ${new Date(t.entry.published.slice(0, 10)).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' })}` : t.entry.published ? ` · dépôt légal ${h(t.entry.published)}` : ''}` : old ? `<span class="wrap">${h(oldEditionNote(ed))}</span>${estTxt ? ` · ${estTxt}` : ''}` : b?.est ? [!g.publisher && ed && cat.publisherOf(ed) && h(cat.publisherOf(ed)), estTxt].filter(Boolean).join(' · ') : priceLine(ed, { ean: false, publisher: !g.publisher });
     const inB = basket.has(t.entry.id);
     return `<li class="${soon ? 'soon' : ''}${inB ? ' in-basket' : ''}">${soon ? '' : `<label class="basket-chk" title="${inB ? 'Retirer du panier' : 'Mettre au panier'}">${BASKET_ICON}<input type="checkbox" data-basket="${h(t.entry.id)}" ${inB ? 'checked' : ''} aria-label="Au panier : ${h(g.s.name)} tome ${h(t.entry.number)}"></label>`}
       <div class="buy-main"><button class="buy-item" ${ed ? `data-edition="${h(ed.id)}"` : `data-series="${h(t.entry.series_id)}" data-entry="${h(t.entry.id)}"`}>${cover(ed, 'small')}<span><b>T.${h(t.entry.number)}${tt ? ` · ${h(tt)}` : ''}</b>${inB ? '<span class="basket-tag">Dans le panier</span>' : ''}${sub ? `<span class="sub">${sub}</span>` : ''}${!soon && !old && ed?.isbn13 ? `<span class="ean" data-ean="${h(ed.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(ed.isbn13)}</span>` : ''}</span></button></div></li>`;
@@ -3411,14 +3438,20 @@ function renderBuy() {
       ${first ? `<h4>Pour continuer : T.${h(first.entry.number)}${nextTitle ? ` ${h(nextTitle)}` : ''}${rest.length ? `, puis T.${h(rest[0].entry.number)}${rest.length > 1 ? ` à T.${h(rest[rest.length - 1].entry.number)}` : ''} (${rest.length})` : ''}</h4><ul class="list">${line(first, g)}${rest.length ? `<li class="more-li"><button class="link" data-unfold>${rest.length > 1 ? `voir les ${rest.length} suivants` : 'voir le suivant'}</button></li>${rest.map((t) => line(t, g).replace('<li class="', '<li hidden class="extra ')).join('')}` : ''}</ul>` : ''}
       ${g.unknown.length ? `<h4>Titres à identifier (${g.unknown.length})</h4><p class="sub unknown-line">T.${h(numRanges(g.unknown).join(', '))} : titres non référencés ici · à demander au libraire</p>` : ''}
       ${g.verify.length ? `<h4 class="tone-doute">À vérifier : ${may} dans ${dv?.probable ? 'l’intégrale' : 'un livre sans numéro'} (${g.verify.length})</h4><p class="sub verify-line">${doubtEd ? `« ${h(doubtEd.title)} » contient ${may} ${g.verify.length > 1 ? `les T.${g.verify.length > 8 ? `${h(g.verify[0].entry.number)} à ${h(g.verify[g.verify.length - 1].entry.number)}` : g.verify.map((t) => h(t.entry.number)).join(', ')}` : `le T.${h(g.verify[0].entry.number)}`} : hors du total. ` : 'Hors du total. '}<button class="btn small" data-place="${h(g.s.id)}">Préciser ses tomes</button></p>` : ''}
-      ${g.ints?.length ? `<h4>Intégrale disponible</h4><ul class="list">${g.ints.map(({ ed }) => `<li data-edition="${h(ed.id)}">${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${numbersIn(ed.id, g.s.id) ? `tomes ${h(numbersIn(ed.id, g.s.id))} · ` : ''}${priceLine(ed, { ean: false })}</div></div></li>`).join('')}</ul>` : ''}
+      ${g.ints?.length ? `<h4>Intégrale disponible</h4><ul class="list">${g.ints.map(({ ed }) => {
+        const key = `ed:${ed.id}`;
+        const inB = basket.has(key);
+        return `<li class="${inB ? 'in-basket' : ''}"><label class="basket-chk" title="${inB ? 'Retirer du panier' : 'Mettre au panier'}">${BASKET_ICON}<input type="checkbox" data-basket="${h(key)}" ${inB ? 'checked' : ''} aria-label="Au panier : ${h(displayTitle(ed))}"></label>
+          <div class="buy-main"><button class="buy-item" data-edition="${h(ed.id)}">${cover(ed, 'small')}<span><b>${h(displayTitle(ed))}</b>${inB ? '<span class="basket-tag">Dans le panier</span>' : ''}<span class="sub">${numbersIn(ed.id, g.s.id) ? `tomes ${h(numbersIn(ed.id, g.s.id))} · ` : ''}${priceLine(ed, { ean: false })}</span>${ed.isbn13 ? `<span class="ean" data-ean="${h(ed.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(ed.isbn13)}</span>` : ''}</span></button></div></li>`;
+      }).join('')}</ul>` : ''}
       ${g.soon.length ? `<h4>À paraître</h4><ul class="list">${g.soon.slice(0, 2).map((t) => line(t, g, true)).join('')}</ul>` : ''}</section>`;
   };
   // Le panier : tomes encore manquants, avec leur prix (le même qu'à l'écran).
   const basketTiles = allGroups.flatMap((g) => [...g.holes, ...g.after].map((t) => ({ t, g }))).filter(({ t }) => basket.has(t.entry.id));
-  const inBasket = [...basket].filter((id) => cat.entries.get(id) && !cat.copiesOfEntry(id).length);
-  const basketCents = basketTiles.reduce((a, { t, g }) => a + (tomeBudget(t.edition, g.s.id)?.cents ?? 0), 0);
-  const n = toBuy.length;
+  const inBasket = basketLive();
+  const basketCents = basketTiles.reduce((a, { t, g }) => a + (tomeBudget(t.edition, g.s.id)?.cents ?? 0), 0)
+    + inBasket.filter((id) => id.startsWith('ed:')).reduce((a, id) => a + (intBudget(cat.editions.get(id.slice(3)))?.cents ?? 0), 0);
+  const n = toBuy.length + groups.reduce((a, g) => a + (g.ints?.length ?? 0), 0);
   const sumLine = n || nUnknown
     ? `<p class="buy-sum"><b>${n}</b> album${n > 1 ? 's' : ''} à acheter${q ? ` pour « ${h(q)} »` : ''}${nUnknown ? ` · ${nUnknown} à identifier` : ''}${nVerify ? ` · <span class="tone-doute">${nVerify} à vérifier</span>` : ''}</p>`
     : '';
@@ -3435,7 +3468,7 @@ function renderBuy() {
     ${groups.length ? `<div class="buy-cols">${groups.map(group).join('')}</div>` : allGroups.length ? `<p class="empty">Rien à acheter${q ? ` pour « ${h(q)} »` : ''} dans cette vue.${q ? ' <button class="link" data-a="unfilter">Voir toute la liste</button>' : ''}</p>` : '<p class="empty">Rien à acheter : toutes les séries suivies sont à jour.</p>'}
     ${totalLine}
     ${ignored ? `<p class="sub" style="margin-top:1.5rem">${ignored} série${ignored > 1 ? 's' : ''} que vous ne complétez pas ${ignored > 1 ? 'sont ignorées' : 'est ignorée'} (réglage dans la page de la série).</p>` : ''}
-    ${inBasket.length ? `<div class="basket-bar"><span><span><b>${inBasket.length}</b> album${inBasket.length > 1 ? 's' : ''}${basketCents ? ` · ≈ ${euros(basketCents)}` : ''}</span><span class="sub basket-note">Panier de cet appareil</span></span><button class="btn primary" data-a="bought">J’ai acheté ${inBasket.length > 1 ? `ces ${inBasket.length} tomes` : 'ce tome'}</button></div>` : ''}
+    ${inBasket.length ? `<div class="basket-bar"><span><span><b>${inBasket.length}</b> livre${inBasket.length > 1 ? 's' : ''}${basketCents ? ` · ≈ ${euros(basketCents)}` : ''}</span><span class="sub basket-note">Panier de cet appareil</span></span><button class="btn primary" data-a="bought">J’ai acheté ${inBasket.length > 1 ? `ces ${inBasket.length} livres` : 'ce livre'}</button></div>` : ''}
   </div>`;
   el.classList.toggle('with-bar', inBasket.length > 0);
   el.onchange = (e) => {
@@ -3519,13 +3552,19 @@ function valueBy(dim, copies) {
   for (const c of copies) {
     const k = VAL_KEYS[dim](c);
     const r = m.get(k) ?? m.set(k, { cents: 0, n: 0, none: 0 }).get(k);
-    const p = cat.editions.get(c.edition_id)?.price_cents;
+    const p = newPrice(c.edition_id);
     r.n++;
     if (p == null) r.none++;
     else r.cents += p;
   }
   return [...m].sort((a, b) => b[1].cents - a[1].cents);
 }
+
+/** Prix à neuf d'un livre : le prix éditeur, à défaut le prix actuel en librairie. */
+const newPrice = (edId) => {
+  const ed = cat.editions.get(edId);
+  return ed?.price_cents ?? (ed?.current_price_cents > 0 ? ed.current_price_cents : null);
+};
 
 /** Prix moyen des livres dont on connaît le prix. */
 const avgOf = (r) => (r && r.n > r.none ? Math.round(r.cents / (r.n - r.none)) : 0);
@@ -3554,6 +3593,115 @@ function openValueSheet(key) {
   $('#sheet').onclick = (e) => e.target.closest('[data-act=close]') && closeSheet();
 }
 
+/** Tome annoncé (aucune source fiable des sorties à venir) : « à paraître » jusqu'à sa date, puis l'alerte
+ *  « nouveau tome » pour qui a lu toute la série. */
+function openAnnounceSheet(s) {
+  const nums = (cat.entriesBySeries.get(s.id) ?? []).filter((e) => !e.out_of_numbering && /^\d+$/.test(e.number ?? '')).map((e) => Number(e.number));
+  const next = nums.length ? Math.max(...nums) + 1 : 1;
+  openSheet(`<h2>Tome annoncé</h2><p class="sub">${h(s.name)} : il apparaîtra « à paraître », puis comme nouveau tome à sa sortie.</p>
+    <form id="announce-form" class="form">
+      <div class="row"><label>Tome n°<input name="number" inputmode="numeric" required value="${next}"></label>
+        <label>Sortie<input name="published" type="date" required></label></div>
+      <label>Titre <span class="sub">(facultatif)</span><input name="title" autocomplete="off"></label>
+      <div class="actions"><button type="button" class="btn" data-act="close">Annuler</button><button class="btn primary">Ajouter</button></div></form>`);
+  $('#sheet').onclick = (e) => e.target.closest('[data-act=close]') && closeSheet();
+  $('#announce-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const number = f.number.value.trim();
+    if (!/^\d+$/.test(number) || !f.published.value) return;
+    closeSheet();
+    await sync.queue({ kind: 'announce_entry', series_id: s.id, number, title: f.title.value.trim(), published: f.published.value });
+    await sync.sync();
+    await reload();
+    toast(`T.${h(number)} annoncé pour le ${new Date(f.published.value).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' })}`);
+  };
+}
+
+// --- Notifications « nouveau tome » (Web Push) ---
+
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+async function pushSubscription() {
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+
+/** État de cet appareil : abonné (essai, désactiver) ou non (activer). */
+async function renderPushState() {
+  const el = $('#push-state');
+  if (!el) return;
+  let sub = null;
+  try {
+    sub = await pushSubscription();
+  } catch {
+    /* service worker absent (développement) */
+  }
+  const denied = Notification.permission === 'denied';
+  el.innerHTML = sub
+    ? `<p>Activées sur cet appareil : un nouveau tome d’une série que vous avez lue en entier vous est signalé.</p><div class="actions"><button class="btn" id="push-test">Envoyer un essai</button><button class="link" id="push-off">Désactiver</button></div>`
+    : denied
+      ? '<p class="sub">Refusées pour Tranche dans les réglages de l’appareil : les réactiver là, puis revenir ici.</p>'
+      : `<p class="sub">Être prévenu quand le nouveau tome d’une série que vous avez lue en entier sort.</p><div class="actions"><button class="btn" id="push-on">Activer les notifications</button></div>`;
+  $('#push-on')?.addEventListener('click', pushOn);
+  $('#push-off')?.addEventListener('click', pushOff);
+  $('#push-test')?.addEventListener('click', async () => {
+    try {
+      const r = await (await sync.api('/api/push/test', { method: 'POST', body: '{}' })).json();
+      toast(r.sent ? 'Essai envoyé' : 'Aucun appareil abonné ne répond');
+    } catch (e) {
+      toast(`Essai impossible : ${h(e.message)}`);
+    }
+  });
+}
+
+async function pushOn() {
+  try {
+    // Demandé au toucher (iOS l'exige), avant tout appel réseau.
+    if ((await Notification.requestPermission()) !== 'granted') return renderPushState();
+    const { key } = await (await sync.api('/api/push')).json();
+    const raw = Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: raw });
+    await sync.api('/api/push', { method: 'POST', body: JSON.stringify(sub.toJSON()) });
+    toast('Notifications activées');
+  } catch (e) {
+    toast(`Notifications non activées : ${h(e.message)}`);
+  }
+  renderPushState();
+}
+
+async function pushOff() {
+  try {
+    const sub = await pushSubscription();
+    if (sub) {
+      await sync.api('/api/push', { method: 'DELETE', body: JSON.stringify({ endpoint: sub.endpoint }) }).catch(() => {});
+      await sub.unsubscribe();
+    }
+    toast('Notifications désactivées');
+  } catch (e) {
+    toast(h(e.message));
+  }
+  renderPushState();
+}
+
+/** Membre du foyer sans compte : il peut posséder des livres et avoir ses lectures (« Lu par… »). */
+function openAddMember() {
+  openSheet(`<h2>Ajouter un membre du foyer</h2>
+    <p class="sub">Pour quelqu’un qui ne se connecte pas (un enfant) : il pourra posséder des livres, et vous marquerez ses lectures avec « Lu par… ».</p>
+    <form id="member-form" class="form"><label>Prénom<input name="display" required maxlength="40" autocomplete="off"></label>
+      <div class="actions"><button type="button" class="btn" data-act="close">Annuler</button><button class="btn primary">Ajouter</button></div></form>`);
+  $('#sheet').onclick = (e) => e.target.closest('[data-act=close]') && closeSheet();
+  $('#member-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const display = e.target.display.value.trim();
+    if (!display) return;
+    closeSheet();
+    await sync.queue({ kind: 'add_member', display });
+    toast(`${h(display)} fait partie du foyer`);
+  };
+}
+
 // --- Collection (résumé, à faire, valeurs, export, synchro) ---
 
 function renderCollection() {
@@ -3562,7 +3710,8 @@ function renderCollection() {
   const books = new Set(cat.copies.map((c) => c.edition_id)).size;
   const owned = cat.ownedSeries();
   const ajour = owned.filter((s) => cat.seriesState(s.id).tone === 'ok').length;
-  const byOwner = {};
+  // Tout le foyer, même sans livre encore (un membre qu'on vient d'ajouter) ; « commun » seulement s'il sert.
+  const byOwner = Object.fromEntries(users.map((u) => [u.name, 0]));
   for (const c of cat.copies) byOwner[c.owner] = (byOwner[c.owner] ?? 0) + 1;
   const byType = {};
   for (const c of cat.copies) {
@@ -3570,9 +3719,9 @@ function renderCollection() {
     byType[t] = (byType[t] ?? 0) + 1;
   }
   // Valeur à neuf : l'édition de référence de chaque tome (pas un tirage de luxe d'une autre édition).
-  const value = cat.copies.reduce((a, c) => a + (cat.editions.get(c.edition_id)?.price_cents ?? 0), 0);
+  const value = cat.copies.reduce((a, c) => a + (newPrice(c.edition_id) ?? 0), 0);
   const VAL_ALL = valueBy('all', cat.copies)[0]?.[1];
-  const noPrice = cat.copies.filter((c) => cat.editions.get(c.edition_id)?.price_cents == null).length;
+  const noPrice = cat.copies.filter((c) => newPrice(c.edition_id) == null).length;
   const spent = cat.copies.reduce((a, c) => a + (c.purchase_price_cents ?? 0), 0);
   const estimated = cat.copies.reduce((a, c) => a + (c.estimated_value_cents ?? 0), 0);
   // Les tâches de la personne connectée ; celles des autres membres du foyer tiennent en une ligne grise.
@@ -3585,7 +3734,8 @@ function renderCollection() {
   el.innerHTML = `<div class="panels">
     <section class="panel summary">
       <p class="big-line"><span class="big-num">${books}</span> livres${cat.copies.length !== books ? ` <span class="sub" title="Un livre possédé en double compte pour deux exemplaires">(${cat.copies.length} exemplaires, doublons compris)</span>` : ''} · <b>${owned.length}</b> séries · <b>${ajour}</b> à jour</p>
-      <p>${Object.entries(byOwner).map(([o, n]) => `${ownerBadge(o)} ${h(ownerName(o))} <b>${n}</b>`).join(' · ')}${cat.copies.length !== books ? ' <span class="sub">exemplaires</span>' : ''}</p>
+      <p>${Object.entries(byOwner).map(([o, n]) => `<span class="nowrap">${ownerBadge(o)} ${h(ownerName(o))} <b>${n}</b></span>`).join(' · ')}${cat.copies.length !== books ? ' <span class="sub">exemplaires</span>' : ''}</p>
+      ${sync.state.online ? '<p><button class="link" id="add-member">Ajouter un membre sans compte (un enfant)</button></p>' : ''}
       <p class="sub">${Object.entries(byType).sort((x, y) => y[1] - x[1]).map(([t, n]) => `${h(TYPES[t] ?? t)} : ${n}`).join(' · ')}</p>
     </section>
     <section class="panel">
@@ -3598,7 +3748,7 @@ function renderCollection() {
     </section>
     <section class="panel">
       <h3>Valeurs</h3>
-      <p>Valeur à neuf <span class="sub">(prix éditeur)</span> <b>${euros(value)}</b>${noPrice ? ` <span class="sub">· ${noPrice} livre${noPrice > 1 ? 's' : ''} sans prix connu</span>` : ''}</p>
+      <p>Valeur à neuf <span class="sub" title="Prix éditeur, à défaut le prix actuel en librairie">(prix éditeur)</span> <b>${euros(value)}</b>${noPrice ? ` <span class="sub">· ${noPrice} livre${noPrice > 1 ? 's' : ''} sans prix connu</span>` : ''}</p>
       ${avgOf(VAL_ALL) ? `<p>Prix moyen <b>${euros(avgOf(VAL_ALL))}</b></p>` : ''}
       ${valueTable('Par personne', 'owner', cat.copies)}
       ${valueTable('Par type', 'type', cat.copies)}
@@ -3611,6 +3761,8 @@ function renderCollection() {
       <h4 class="cap">Couvertures</h4>
       ${'caches' in window ? `<p><button class="link" id="keep-covers">Garder les couvertures hors ligne</button> <span class="sub" id="keep-covers-state">${coversKept != null ? `${coversKept} couvertures gardées` : ''}</span></p>` : ''}
       ${noCover ? `<p class="sub">${noCover} livre${noCover > 1 ? 's' : ''} sans couverture pour l’instant : le serveur les cherche en continu.</p>` : ''}
+      <h4 class="cap">Notifications</h4>
+      <div id="push-state">${pushSupported() ? '<p class="sub">…</p>' : `<p class="sub">${/iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone ? 'Sur iPhone, ajoutez Tranche à l’écran d’accueil (Partager → Sur l’écran d’accueil) pour recevoir les nouveaux tomes.' : 'Ce navigateur ne reçoit pas de notifications.'}</p>`}</div>
       </div><div class="dev-sec">
       <h4 class="cap">Synchronisation</h4>
       <p>${me ? `Connecté : <b>${h(ownerName(me))}</b>` : 'Pas encore connecté'}</p>
@@ -3631,6 +3783,8 @@ function renderCollection() {
     </section>
     </div>`;
   $('#go-assoc')?.addEventListener('click', openConfirmSheet);
+  $('#add-member')?.addEventListener('click', openAddMember);
+  if (pushSupported()) renderPushState();
   for (const tr of $$('.vals [data-val]', el)) tr.addEventListener('click', () => openValueSheet(tr.dataset.val));
   for (const tr of $$('.vals [data-val]', el)) tr.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), openValueSheet(tr.dataset.val)));
   $('#go-journal')?.addEventListener('click', () => openJournal());
@@ -3730,32 +3884,68 @@ function freshForMe() {
     const tiles = cat.grid(s.id);
     const news = s.collect === 'integrales'
       ? cat.integralesFor(s.id).filter(({ entries }) => entries.some((e) => e.discovered_at > since)).map(({ ed, entries }) => ({ entry: entries[0], state: 'manquant', ed }))
-      : tiles.filter((t) => t.entry.discovered_at > since && t.state === 'manquant');
+      : tiles.filter((t) => t.state === 'manquant' && (t.entry.discovered_at > since || releasedSince(t.entry, since)));
     if (!news.length) continue;
     const mine = tiles.filter((t) => t.state === 'possede' && t.copies.some((c) => c.owner === me));
     if (!mine.length || !mine.every((t) => entryReadByMe(t.entry))) continue;
     for (const t of news) {
       const ed = t.ed ?? (cat.linksByEntry.get(t.entry.id) ?? []).map((id) => cat.editions.get(id)).find(Boolean);
-      if (ed) out.push({ entry: t.entry, ed, s, integ: !!t.ed });
+      // Un tome annoncé à la main n'a pas encore d'édition : la carte mène à la série.
+      out.push({ entry: t.entry, ed: ed ?? null, s, integ: !!t.ed });
     }
   }
-  return out.sort((a, b) => b.entry.discovered_at - a.entry.discovered_at);
+  const when = (x) => Math.max(x.entry.discovered_at ?? 0, Date.parse(x.entry.published ?? '') || 0);
+  return out.sort((a, b) => when(b) - when(a));
+}
+
+/** Sorti (date précise connue, passée) depuis `since` : un tome annoncé arrive en librairie. */
+function releasedSince(entry, since) {
+  const p = entry.published ?? '';
+  if (!/^\d{4}-\d{2}-\d{2}/.test(p)) return false;
+  const t = Date.parse(p.slice(0, 10));
+  return t >= since && t <= Date.now();
 }
 
 /** Lu par la personne connectée (l'édition, ou tous ses tomes lus ailleurs) : la marque, ou null. */
 const readOf = (edId) => (me ? cat.readOf(edId, me) : null);
 const readDate = (m) => new Date(m.read_at).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
 
-/** Lu / pas lu pour la personne connectée, tout de suite à l'écran (hors ligne compris), puis envoyé. */
-async function setRead(ed, read) {
+/** Lu / pas lu pour la personne connectée (ou, « Lu par… », un autre membre du foyer), tout de suite à l'écran
+ *  (hors ligne compris), puis envoyé. */
+async function setRead(ed, read, who = me, quiet = false) {
   const now = Date.now();
-  const cur = cat.readMark(ed.id, me);
+  const cur = cat.readMark(ed.id, who);
+  if (!read && !cur) return;
   await store.putPending('read_mark', read
-    ? { id: cur?.id ?? `local-${me}-${ed.id}`, user: me, edition_id: ed.id, read_at: now, created_at: now, updated_at: now }
+    ? { id: cur?.id ?? `local-${who}-${ed.id}`, user: who, edition_id: ed.id, read_at: now, created_at: now, updated_at: now }
     : { ...cur, deleted_at: now, updated_at: now });
-  await sync.queue({ kind: 'set_read', edition_id: ed.id, read, read_at: now });
+  await sync.queue({ kind: 'set_read', edition_id: ed.id, read, read_at: now, ...(who !== me ? { for: who } : {}) });
   await reload();
-  toast(read ? `« ${h(displayTitle(ed))} » : lu` : `« ${h(displayTitle(ed))} » : pas lu`, { label: 'Annuler', run: () => setRead(ed, !read) });
+  if (quiet) return;
+  const by = who !== me ? ` par ${h(ownerName(who))}` : '';
+  toast(read ? `« ${h(displayTitle(ed))} » : lu${by}` : `« ${h(displayTitle(ed))} » : pas lu${by}`, { label: 'Annuler', run: () => setRead(ed, !read, who) });
+}
+
+/** « Lu par… » : chaque membre du foyer, coché s'il l'a lu (lui-même ou dans une intégrale). */
+function openReadBySheet(ed) {
+  const render = () => {
+    const people = users.map((u) => u.name).filter((u) => u !== 'commun');
+    $('#read-by').innerHTML = people.map((u) => {
+      const m = cat.readOf(ed.id, u);
+      const own = cat.readMark(ed.id, u);
+      return `<li><button class="btn${m ? ' is-read' : ''}" data-who="${h(u)}" aria-pressed="${!!m}" ${m && !own ? 'disabled title="Lu dans une autre édition"' : ''}>${ownerBadge(u)} ${h(ownerName(u))}<span class="sub">${m ? ` · lu${m.read_at ? ` le ${readDate(m)}` : ''}` : ''}</span></button></li>`;
+    }).join('');
+  };
+  openSheet(`<h2>Lu par…</h2><p class="sub">${h(displayTitle(ed))}</p><ul class="read-by" id="read-by"></ul>
+    <div class="actions"><button class="btn" data-act="close">Fermer</button></div>`);
+  render();
+  $('#sheet').onclick = async (e) => {
+    if (e.target.closest('[data-act=close]')) return closeSheet();
+    const b = e.target.closest('[data-who]');
+    if (!b || b.disabled) return;
+    await setRead(ed, !cat.readMark(ed.id, b.dataset.who), b.dataset.who, true);
+    render();
+  };
 }
 
 /** Livres possédés rangés dans une série sans numéro (intégrales, hors-séries, import incomplet). */

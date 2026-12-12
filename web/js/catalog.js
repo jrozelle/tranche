@@ -69,6 +69,7 @@ const push = (map, k, v) => (map.get(k) ?? map.set(k, []).get(k)).push(v);
 export class Catalog {
   constructor(data, currentYear = new Date().getFullYear()) {
     this.year = currentYear;
+    this.today = currentYear === new Date().getFullYear() ? new Date().toISOString().slice(0, 10) : `${currentYear}-12-31`;
     this.editions = new Map();
     this.byIsbn = new Map();
     this.series = new Map();
@@ -320,7 +321,10 @@ export class Catalog {
   }
 
   isPublished(entry) {
-    const y = parseInt(entry.published ?? '', 10);
+    const p = entry.published ?? '';
+    // Date précise (tome annoncé) : paru à partir de ce jour ; sinon l'année suffit.
+    if (/^\d{4}-\d{2}-\d{2}/.test(p)) return p.slice(0, 10) <= this.today;
+    const y = parseInt(p, 10);
     return !y || y <= this.year;
   }
 

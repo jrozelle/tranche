@@ -1,19 +1,19 @@
 // Service worker : l'application et le lecteur de codes-barres sont gardés en cache pour marcher sans réseau.
 // L'API n'est jamais mise en cache (la copie du catalogue vit dans IndexedDB) ; les couvertures le sont.
 
-const VERSION = 'tranche-v43';
+const VERSION = 'tranche-v44';
 const SHELL = [
   '/',
   '/index.html',
-  '/style.css?v=43',
+  '/style.css?v=44',
   '/manifest.webmanifest',
-  // Modules versionnés (app.js les importe avec ?v=43) : jamais un app.js neuf avec un catalog.js ancien.
-  '/js/app.js?v=43',
-  '/js/store.js?v=43',
-  '/js/sync.js?v=43',
-  '/js/catalog.js?v=43',
-  '/js/scanner.js?v=43',
-  '/js/ean.js?v=43',
+  // Modules versionnés (app.js les importe avec ?v=44) : jamais un app.js neuf avec un catalog.js ancien.
+  '/js/app.js?v=44',
+  '/js/store.js?v=44',
+  '/js/sync.js?v=44',
+  '/js/catalog.js?v=44',
+  '/js/scanner.js?v=44',
+  '/js/ean.js?v=44',
   '/vendor/barcode-detector-ponyfill.js',
   '/vendor/zxing_reader.wasm',
   '/icons/icon.svg',
@@ -85,4 +85,34 @@ self.addEventListener('fetch', (e) => {
       }
     }),
   );
+});
+
+// Notification « nouveau tome » (Web Push) : le serveur envoie { title, body, url, tag }.
+self.addEventListener('push', (e) => {
+  let d = {};
+  try {
+    d = e.data ? e.data.json() : {};
+  } catch {
+    d = { body: e.data?.text() };
+  }
+  e.waitUntil(self.registration.showNotification(d.title ?? 'Tranche', {
+    body: d.body ?? '', tag: d.tag, data: { url: d.url ?? '/' }, icon: '/icons/icon-180.png', badge: '/icons/icon-180.png',
+  }));
+});
+
+// Toucher la notification : l'application déjà ouverte va à l'adresse, sinon elle s'ouvre dessus.
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const url = new URL(e.notification.data?.url ?? '/', self.location.origin).href;
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const w of wins) {
+      if ('focus' in w) {
+        await w.focus();
+        if ('navigate' in w) return w.navigate(url);
+        return;
+      }
+    }
+    return self.clients.openWindow(url);
+  })());
 });

@@ -1363,3 +1363,9 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .vals tr[data-val] { cursor: pointer; }
 .vals tr[data-val]:hover th, .vals tr[data-val]:focus-visible th { color: var(--accent); }
 .vals .chev { color: var(--muted); }
+
+/* Lu par… */
+.read-by { list-style: none; margin: 1rem 0 0; padding: 0; display: grid; gap: .5rem; }
+.read-by .btn { width: 100%; justify-content: flex-start; gap: .5rem; }
+
+.nowrap { white-space: nowrap; }

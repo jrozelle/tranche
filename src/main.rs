@@ -6,6 +6,7 @@ mod db;
 mod import;
 mod isbn;
 mod libraires;
+mod push;
 mod resolve;
 mod series;
 mod sources;
@@ -207,8 +208,8 @@ async fn main() -> Result<()> {
             let publishers: Vec<String> = option("--publisher").map(|p| p.split(' ').map(str::to_string).collect()).unwrap_or_default();
             for n in bnf::Client::new(resolver.http.clone()).by_title(&words.join(" "), &publishers, 50).await? {
                 println!(
-                    "{:?} | {} | {:?} | {:?} {:?} | ill={} lang={:?} p={:?} | série={:?}",
-                    n.isbns, n.title, n.publisher, n.year, n.price_cents, n.illustrated, n.language, n.pages,
+                    "{:?} | {} | {:?} | {:?} {:?} | ill={} lang={:?} p={:?} public={:?} type={} | série={:?}",
+                    n.isbns, n.title, n.publisher, n.year, n.price_cents, n.illustrated, n.language, n.pages, n.audience, resolve::guess_type(&n),
                     n.series.as_ref().map(|s| (&s.title, &s.number, db::name_key(&s.title)))
                 );
             }
@@ -238,6 +239,14 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : rangé sur le tome dont il porte le titre")),
         Err(e) => tracing::warn!("rangements par titre : {e:#}"),
     }
+    match resolve::with_db(&database, |c| resolve::drop_publisher_collections(c)).await {
+        Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : collection d'éditeur, plus une série")),
+        Err(e) => tracing::warn!("collections d'éditeur : {e:#}"),
+    }
+    match resolve::with_db(&database, |c| resolve::collapse_thin_ranges(c)).await {
+        Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : un seul tome, pas une intégrale")),
+        Err(e) => tracing::warn!("plages minces : {e:#}"),
+    }
     match resolve::with_db(&database, |c| resolve::number_first_volume(c)).await {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : premier tome d'une série qui commençait au T.2")),
         Err(e) => tracing::warn!("premiers tomes sans numéro : {e:#}"),
@@ -250,7 +259,23 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : type aligné sur sa série")),
         Err(e) => tracing::warn!("types alignés sur les séries : {e:#}"),
     }
-    let app = api::router(api::AppState { db: database, resolver })
+    // Notifications « nouveau tome » : clé du serveur gardée dans les données ; un passage toutes les 10 minutes.
+    let vapid = std::sync::Arc::new(push::Vapid::load_or_create(&data_dir())?);
+    if pace > 0 {
+        let (db, http, v) = (database.clone(), resolver.http.clone(), vapid.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                match push::notify_new_tomes(&db, &http, &v).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!("{n} notification(s) de nouveau tome envoyée(s)"),
+                    Err(e) => tracing::warn!("notifications : {e:#}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(480)).await;
+            }
+        });
+    }
+    let app = api::router(api::AppState { db: database, resolver, vapid })
         .nest_service("/covers", ServeDir::new(covers))
         .fallback_service(ServeDir::new(web))
         // gzip : la synchro complète (2 Mo de JSON) en pèse dix fois moins ; les images ne sont pas recompressées.

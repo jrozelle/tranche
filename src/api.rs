@@ -1,6 +1,6 @@
 //! API HTTP : authentification par Authelia, synchronisation, opérations, recherche en ligne, export.
 
-use crate::{db, isbn, resolve, series};
+use crate::{db, isbn, push, resolve, series};
 use anyhow::{anyhow, bail, Result};
 use axum::{
     extract::{FromRequestParts, Path, Query, State},
@@ -17,6 +17,7 @@ use serde_json::{json, Map, Value};
 pub struct AppState {
     pub db: db::Db,
     pub resolver: resolve::Resolver,
+    pub vapid: std::sync::Arc<push::Vapid>,
 }
 
 pub struct AppError(anyhow::Error);
@@ -87,6 +88,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ops", post(ops))
         .route("/api/lookup/{code}", get(lookup))
         .route("/api/scans", get(scans))
+        .route("/api/push", get(push_key).post(push_subscribe).delete(push_unsubscribe))
+        .route("/api/push/test", post(push_test))
         .route(
             "/api/covers/{id}",
             get(cover_candidates).post(cover_from_url).put(cover_upload).layer(axum::extract::DefaultBodyLimit::max(12 << 20)),
@@ -253,6 +256,8 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
             "place_edition" => place_edition(&tx, &op)?,
             "scan" => record_scan(&tx, &op, &device, &user)?,
             "set_read" => set_read(&tx, &op, &user)?,
+            "add_member" => add_member(&tx, &op)?,
+            "announce_entry" => announce_entry(&tx, &op)?,
             other => bail!("opération inconnue « {other} »"),
         };
         tx.execute(
@@ -478,8 +483,50 @@ pub fn merge_imported(c: &Connection, copy_id: &str) -> Result<Option<String>> {
 }
 
 /// Lu / pas lu, pour la personne connectée. Pas lu efface la marque (supprimée, pour que la synchro la propage).
-fn set_read(c: &Connection, op: &Value, user: &str) -> Result<Value> {
+/// Tome annoncé, saisi à la main (aucune source fiable des sorties à venir) : numéro, titre facultatif, date de
+/// sortie (AAAA, AAAA-MM ou AAAA-MM-JJ). Il est « à paraître » jusqu'à cette date, puis « manquant », et l'alerte
+/// « nouveau tome » se déclenche à sa sortie pour qui a tout lu.
+fn announce_entry(c: &Connection, op: &Value) -> Result<Value> {
+    let series_id = op["series_id"].as_str().ok_or_else(|| anyhow!("series_id manquant"))?;
+    let number = op["number"].as_str().map(str::trim).unwrap_or("");
+    anyhow::ensure!(db::is_regular_number(number), "numéro de tome invalide");
+    let published = op["published"].as_str().map(str::trim).unwrap_or("");
+    let ok_date = |d: &str| {
+        let parts: Vec<&str> = d.split('-').collect();
+        (1..=3).contains(&parts.len()) && parts[0].len() == 4 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    };
+    anyhow::ensure!(ok_date(published), "date de sortie invalide");
+    let title = op["title"].as_str().map(str::trim).filter(|t| !t.is_empty());
+    let entry = db::ensure_entry(c, series_id, Some(number), title, false)?;
+    let now = db::now_ms();
+    c.execute(
+        "UPDATE series_entry SET published = ?2, title = COALESCE(?3, title), updated_at = ?4 WHERE id = ?1",
+        rusqlite::params![entry, published, title, now],
+    )?;
+    Ok(json!({ "entry_id": entry }))
+}
+
+/// Membre du foyer sans compte (un enfant) : il peut posséder des livres et avoir ses lectures. Son identifiant
+/// est tiré du prénom (« Aloïs » → « alois ») ; un compte Authelia du même identifiant le reprendrait.
+fn add_member(c: &Connection, op: &Value) -> Result<Value> {
+    let display = op["display"].as_str().map(str::trim).filter(|d| !d.is_empty()).ok_or_else(|| anyhow!("prénom manquant"))?;
+    anyhow::ensure!(display.chars().count() <= 40, "prénom trop long");
+    let name: String = db::name_key(display).chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    anyhow::ensure!(!name.is_empty() && name != "commun", "prénom invalide");
+    let exists: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM user WHERE name = ?1)", [&name], |r| r.get(0))?;
+    anyhow::ensure!(!exists, "« {display} » fait déjà partie du foyer");
+    db::declare_user(c, &name, display)?;
+    Ok(json!({ "name": name, "display": display }))
+}
+
+fn set_read(c: &Connection, op: &Value, me: &str) -> Result<Value> {
     let edition_id = op["edition_id"].as_str().ok_or_else(|| anyhow!("edition_id manquant"))?;
+    // « Lu par… » : un parent marque la lecture d'un enfant (membre du foyer, avec ou sans compte).
+    let user = op["for"].as_str().unwrap_or(me);
+    if user != me {
+        anyhow::ensure!(user != "commun", "« commun » ne lit pas");
+        check_owner(c, user)?;
+    }
     let read = op["read"].as_bool().unwrap_or(true);
     let now = db::now_ms();
     if read {
@@ -495,7 +542,7 @@ fn set_read(c: &Connection, op: &Value, user: &str) -> Result<Value> {
             rusqlite::params![user, edition_id, now],
         )?;
     }
-    Ok(json!({ "edition_id": edition_id, "read": read }))
+    Ok(json!({ "edition_id": edition_id, "read": read, "user": user }))
 }
 
 fn update_copy(c: &Connection, op: &Value) -> Result<Value> {
@@ -894,6 +941,64 @@ async fn lookup(_auth: Auth, State(st): State<AppState>, Path(code): Path<String
     Ok(Json(json!({ "isbn13": isbn13, "edition_id": id })).into_response())
 }
 
+async fn push_key(_auth: Auth, State(st): State<AppState>) -> Json<Value> {
+    Json(json!({ "key": st.vapid.public_key() }))
+}
+
+#[derive(Deserialize)]
+struct PushKeys {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Deserialize)]
+struct PushSub {
+    endpoint: String,
+    keys: PushKeys,
+}
+
+/// Abonnement de ce navigateur. L'adresse du site (en-tête Origin) sert d'identité VAPID auprès du service de push.
+async fn push_subscribe(auth: Auth, State(st): State<AppState>, headers: axum::http::HeaderMap, Json(b): Json<PushSub>) -> ApiResult<Json<Value>> {
+    let origin = headers
+        .get("Origin")
+        .and_then(|v| v.to_str().ok())
+        .filter(|o| o.starts_with("https://"))
+        .map(str::to_string)
+        .or_else(|| headers.get("Host").and_then(|v| v.to_str().ok()).map(|h| format!("https://{h}")))
+        .ok_or_else(|| anyhow!("origine inconnue"))?;
+    let user = auth.user.clone();
+    resolve::with_db(&st.db, move |c| push::subscribe(c, &user, &b.endpoint, &b.keys.p256dh, &b.keys.auth, &origin)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct PushEndpoint {
+    endpoint: String,
+}
+
+async fn push_unsubscribe(_auth: Auth, State(st): State<AppState>, Json(b): Json<PushEndpoint>) -> ApiResult<Json<Value>> {
+    resolve::with_db(&st.db, move |c| push::unsubscribe(c, &b.endpoint)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Notification d'essai vers les appareils abonnés de la personne connectée.
+async fn push_test(auth: Auth, State(st): State<AppState>) -> ApiResult<Json<Value>> {
+    let user = auth.user.clone();
+    let subs = resolve::with_db(&st.db, move |c| push::subscriptions(c, Some(&user))).await?;
+    let payload = json!({ "title": "Tranche", "body": "Les notifications marchent : vous serez prévenu des nouveaux tomes.", "url": "/#/collection", "tag": "essai" });
+    let mut ok = 0;
+    for sub in &subs {
+        match push::send(&st.resolver.http, &st.vapid, sub, &payload).await? {
+            push::Sent::Ok => ok += 1,
+            push::Sent::Gone => {
+                let e = sub.endpoint.clone();
+                resolve::with_db(&st.db, move |c| push::unsubscribe(c, &e)).await?;
+            }
+        }
+    }
+    Ok(Json(json!({ "sent": ok, "devices": subs.len() })))
+}
+
 async fn cover_candidates(_auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let list = st.resolver.cover_candidates(&st.db, &id).await?;
     Ok(Json(json!({ "candidates": list.into_iter().map(|(source, url)| json!({ "source": source, "url": url })).collect::<Vec<_>>() })))
@@ -1089,6 +1194,32 @@ mod tests {
         set_read(&c, &json!({ "edition_id": ed, "read_at": 9 }), "alice").unwrap();
         let (n, at): (i64, i64) = c.query_row("SELECT count(*), max(read_at) FROM read_mark WHERE user = 'alice'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((n, at), (1, 9));
+        // Pour un enfant du foyer ; jamais pour un inconnu ni pour « commun ».
+        set_read(&c, &json!({ "edition_id": ed, "for": "bob" }), "alice").unwrap();
+        assert!(set_read(&c, &json!({ "edition_id": ed, "for": "inconnu" }), "alice").is_err());
+        assert!(set_read(&c, &json!({ "edition_id": ed, "for": "commun" }), "alice").is_err());
+    }
+
+    #[test]
+    fn announced_tome() {
+        let c = base();
+        let s = db::ensure_series(&c, "Série A", "bd").unwrap();
+        let r = announce_entry(&c, &json!({ "series_id": s, "number": "7", "title": "Le retour", "published": "2027-03-15" })).unwrap();
+        let (n, p, t): (String, String, String) = c
+            .query_row("SELECT number, published, title FROM series_entry WHERE id = ?1", [r["entry_id"].as_str().unwrap()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!((n.as_str(), p.as_str(), t.as_str()), ("7", "2027-03-15", "Le retour"));
+        assert!(announce_entry(&c, &json!({ "series_id": s, "number": "8", "published": "mars" })).is_err());
+        assert!(announce_entry(&c, &json!({ "series_id": s, "number": "HS", "published": "2027" })).is_err());
+    }
+
+    #[test]
+    fn member_without_account() {
+        let c = base();
+        assert_eq!(add_member(&c, &json!({ "display": "Aloïs" })).unwrap()["name"], "alois");
+        assert!(add_member(&c, &json!({ "display": "aloïs" })).is_err(), "déjà là");
+        assert!(add_member(&c, &json!({ "display": "  " })).is_err());
+        check_owner(&c, "alois").unwrap();
     }
 
     /// Un livre lu puis confirmé par son code-barre (autre édition) reste lu.
