@@ -1543,3 +1543,98 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .wish-chk.on { color: #e24d8b; }
 .wish-chk.on .ic { fill: currentColor; }
 .buy .list li.soon, .buy .more-li { padding-left: 82px !important; }
+
+/* ======================================================================================
+   Finition (audit visuel v63) : règles de cohérence appliquées partout, en dernier pour
+   l'emporter sur les réglages dispersés plus haut.
+   ====================================================================================== */
+:root { --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px; accent-color: var(--accent); }
+
+/* Typographie : rien d'orphelin, des titres équilibrés */
+h1, h2, h3, .v-word, .v-info h2 { text-wrap: balance; }
+p, .sub, .state-big, .by, .buy-sum { text-wrap: pretty; }
+
+/* Un seul style de lien en ligne : accent, graisse 600, taille du texte voisin, soulignement au survol */
+.link { font-size: inherit; font-weight: 600; text-decoration: none; }
+.link:hover, .link:focus-visible { text-decoration: underline; }
+.read-date { color: var(--muted); font-weight: 500; }
+.read-date:hover { color: var(--fg); }
+
+/* Statut d'une série : taille du texte courant, pas une affiche */
+.state-big { font-size: 1rem; font-weight: 600; }
+
+/* Fiche : le bloc titre ne s'étire pas sur la hauteur de la couverture */
+@media (max-width: 699px) {
+  .book-page .hero { grid-template-rows: repeat(4, min-content) 1fr; align-content: start; }
+  .book-page .hero-cv { grid-row: 1 / span 5; }
+}
+/* Bloc « La série » sous une fiche : le lien reste un lien, pas un titre géant */
+.in-series .shelf-h .more { font-size: .9rem; min-height: 0; padding: .3rem 0; }
+.in-series .more-t { display: inline; }
+.in-series { margin-top: var(--s5); }
+.card .pill.int { max-width: 70%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* À acheter et manquants d'une série : texte à gauche, panier puis cœur empilés à droite, en une paire
+   centrée dans une colonne de largeur fixe (un emplacement vide la garde quand un des deux manque) */
+.buy .list li:has(> .line-acts), .buy-next li:has(> .line-acts), .list li[data-tile]:has(> .line-acts) { display: flex; align-items: center; gap: var(--s3); }
+.buy .list li > .buy-main, .buy-next li > .buy-main { flex: 1; min-width: 0; }
+.line-acts { order: 2; flex: none; width: 44px; display: flex; flex-direction: column; align-items: center; }
+.line-acts .basket-chk, .line-acts .wish-chk { margin: 0; }
+.list li[data-tile] > div { flex: 1; min-width: 0; }
+.buy .list li.soon, .buy .more-li { padding-left: 0 !important; }
+.wish-chk.empty, .basket-chk.empty { visibility: hidden; pointer-events: none; }
+/* Listes dans une section déjà marginée : pas de second retrait */
+.miss-fold .list, .series-page .list.cols { padding-left: 0; padding-right: 0; }
+/* EAN : petit et gris partout (une donnée, pas un titre) */
+.buy-item .ean, .buy-next .ean { font-size: .8rem; color: var(--muted); }
+/* Séparateurs droits, de bord à bord du texte */
+.buy-next li { border-radius: 0; }
+
+/* À acheter : les vues en haut, fixes ; le résumé et « Copier » dessous, sur une ligne */
+.buy-head { flex-direction: column; align-items: stretch; gap: var(--s3); }
+.buy-head .buy-tools .buy-seg { align-self: flex-start; }
+.buy-sumrow { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s1) var(--s4); }
+.buy-sumrow .buy-actions { gap: var(--s4); }
+.buy-sumrow .buy-actions .link { font-size: .9rem; }
+.buy-next { margin-top: var(--s3); }
+@media (max-width: 699px) { .buy-head .buy-tools, .buy-head .buy-tools .buy-seg { width: 100%; } }
+
+/* Pastille « vous » : anneau intérieur (l'encombrement ne change pas) */
+.owner.me { box-shadow: inset 0 0 0 2px var(--fg); }
+.owner { margin-right: var(--s1); }
+
+/* Barre d'outils de la bibliothèque sur téléphone : une taille de texte pour toute la rangée */
+@media (pointer: coarse) {
+  .tools .seg button, .tools .fbtn, .tools select { font-size: 15px; }
+}
+
+/* Verdict : la bande de tomes remplit la largeur ; le tome courant marqué de l'intérieur */
+.mini { display: grid; grid-template-columns: repeat(auto-fill, minmax(30px, 1fr)); gap: 4px; }
+.mini .t.cur { outline: none; box-shadow: inset 0 0 0 2px #111, 0 0 0 2px rgb(255 255 255 / .9); }
+.verdict .old-price, .verdict .sub b { color: inherit; }
+
+/* Feuilles : champs groupés sans bordure, une seule forme d'étiquette */
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+legend { padding: 0; font-size: .83rem; color: var(--muted); font-weight: 400; margin-bottom: var(--s2); }
+.re-src legend { font-weight: 400; }
+#sheet .photo-line .btn { width: 100%; justify-content: center; }
+.sheet-top + h2, #sheet > h2:first-of-type { margin-right: 56px; }
+
+/* Rayons : 8 px pour boutons et champs, pastilles arrondies */
+.btn, .search input, input, select, textarea { border-radius: 8px; }
+.fchip, .pill, .chip, .seg, .fbtn, .tools select { border-radius: 999px; }
+
+/* Collection : une seule étiquette de section */
+.panel h3, h3.cap, h4.cap, .panel .cap { font-size: .75rem; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.dev-sec h4.cap { margin: 0 0 var(--s2); }
+
+/* Couverture de remplacement : texte coupé proprement */
+.cover.ph .ph-t { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+/* Couvertures plus étroites que leur colonne : bord gauche aligné sur celui du titre */
+.card .cv { justify-content: flex-start; }
+
+/* Ordinateur : un seul bord gauche dans la barre latérale */
+@media (min-width: 1024px) {
+  .tabbar::before { padding-left: .8rem; }
+  .side-search { padding-left: 0; padding-right: 0; }
+}

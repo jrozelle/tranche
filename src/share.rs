@@ -376,9 +376,9 @@ pub fn page_for(c: &Connection, token: &str, giver: Option<&Giver>, message: Opt
                     r#"<form method="post" class="giver">Vous êtes <b>{}</b> · <button name="a" value="forget" class="lnk">Ce n’est pas moi</button></form>"#,
                     esc(&g.name)
                 ),
-                None => r#"<form method="post" class="giver ask"><label>Vous voulez offrir un livre ? Votre prénom <input name="name" maxlength="40" autocomplete="given-name" required></label><button name="a" value="giver" class="btn">Continuer</button><span class="m">Vous verrez ce que d’autres ont déjà réservé et pourrez réserver à votre tour. La personne qui reçoit ne voit rien.</span></form>"#.to_string(),
+                None => r#"<form method="post" class="giver ask"><p class="q">Vous voulez offrir un livre ?</p><label>Votre prénom <input name="name" maxlength="40" autocomplete="given-name" required></label><button name="a" value="giver" class="btn">Continuer</button><span class="m">Vous verrez ce que d’autres ont déjà réservé et pourrez réserver à votre tour. La personne qui reçoit ne voit rien.</span></form>"#.to_string(),
             };
-            let check = r#"<form method="post" class="check"><label>En librairie, vous hésitez ? Code-barre du livre <input name="code" inputmode="numeric" autocomplete="off" placeholder="978…" required></label><button name="a" value="check" class="btn">L’ont-ils déjà ?</button></form>"#;
+            let check = r#"<form method="post" class="check"><p class="q">En librairie, vous hésitez ?</p><label>Code-barre du livre <input name="code" inputmode="numeric" autocomplete="off" placeholder="978…" required></label><button name="a" value="check" class="btn">L’ont-ils déjà ?</button></form>"#;
             let flash = message.map(|m| format!(r#"<p class="flash" role="status">{}</p>"#, esc(m))).unwrap_or_default();
             let title = if family { "Envies de la famille".to_string() } else { format!("Envies {}", de(&people.first().map(|p| p.1.clone()).unwrap_or_default())) };
             let count = if family && sections.is_empty() { "<p class=\"m\">Pas d’envie notée pour l’instant.</p>".to_string() } else { format!("<p class=\"m\">{total} livre{}</p>", if total > 1 { "s" } else { "" }) };
@@ -452,7 +452,7 @@ const CSS: &str = "
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif}
 main{max-width:760px;margin:0 auto;padding:1.5rem 1rem 3rem}h1{font-size:1.5rem;margin:.2rem 0 .4rem}
 .m{color:var(--mut);margin:.2rem 0 1rem}.l{list-style:none;padding:0;margin:0;display:grid;gap:.6rem}
-.l li{display:flex;gap:.8rem;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.6rem}
+.l li{display:flex;gap:.8rem;align-items:flex-start;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.6rem}
 .l li div{display:flex;flex-direction:column;min-width:0}.l li span{color:var(--mut);font-size:.88rem}
 .c{width:48px;height:72px;object-fit:cover;border-radius:4px;flex:none;background:var(--line)}
 .big{width:180px;max-width:40vw;border-radius:6px;flex:none;background:var(--line);aspect-ratio:2/3;object-fit:cover}
@@ -468,7 +468,8 @@ h2{font-size:1.1rem;margin:1.6rem 0 .6rem}.note{font-style:italic}
 .giver .m{flex-basis:100%;margin:0;font-size:.88rem}.flash{background:var(--card);border-left:4px solid var(--ok);padding:.7rem .9rem;border-radius:6px}
 .buy{display:flex;flex-wrap:wrap;gap:.8rem;align-items:baseline;font-size:.88rem;margin-top:.3rem}.buy a{color:var(--miss)}
 .buy a,.buy summary{display:inline-flex;align-items:center;min-height:44px;padding:0 .2rem}
-.buy summary{cursor:pointer;color:var(--mut)}.ean{display:block;width:min(260px,70vw);height:auto;margin-top:.4rem;border-radius:4px}
+.buy summary{cursor:pointer;color:var(--miss)}.buy a,.buy summary{font-weight:600;text-decoration:none}
+.q{flex-basis:100%;margin:0;font-weight:600}.giver input::placeholder,.check input::placeholder{font-weight:400}.ean{display:block;width:min(260px,70vw);height:auto;margin-top:.4rem;border-radius:4px}
 ";
 
 #[cfg(test)]
