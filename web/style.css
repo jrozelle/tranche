@@ -38,9 +38,9 @@
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 body { overscroll-behavior: none; -webkit-font-smoothing: antialiased; }
 main { height: 100%; }
-/* Écran d'accueil d'iOS 26 (barre d'état translucide) : 100 % ne compte pas la barre d'état, la page s'arrête
-   trop haut et une bande vide reste sous les onglets. On rend la hauteur perdue (contournement connu, bugs
-   WebKit 297779 et suivants). */
+/* Écran d'accueil d'iOS 26 : 100 % peut ne pas compter la barre d'état (bande vide sous les onglets, bugs WebKit
+   297779 et suivants). La barre d'état est opaque (index.html : sous une barre translucide, iOS 26 floute le
+   haut de la page) ; si elle redevenait translucide, cette règle rend la hauteur perdue, sinon elle ne fait rien. */
 @media (display-mode: standalone) {
   html { height: calc(100% + env(safe-area-inset-top, 0px)); }
 }
@@ -659,9 +659,9 @@ main { flex: 1; min-height: 0; height: auto; }
 .skip:focus { left: .5rem; }
 body[data-view=scan] #apptop { display: none; }
 body[data-view=scan] main { height: 100%; }
-/* Écran d'accueil d'iOS 26 (barre d'état translucide) : 100 % ne compte pas la barre d'état, la page s'arrête
-   trop haut et une bande vide reste sous les onglets. On rend la hauteur perdue (contournement connu, bugs
-   WebKit 297779 et suivants). */
+/* Écran d'accueil d'iOS 26 : 100 % peut ne pas compter la barre d'état (bande vide sous les onglets, bugs WebKit
+   297779 et suivants). La barre d'état est opaque (index.html : sous une barre translucide, iOS 26 floute le
+   haut de la page) ; si elle redevenait translucide, cette règle rend la hauteur perdue, sinon elle ne fait rien. */
 @media (display-mode: standalone) {
   html { height: calc(100% + env(safe-area-inset-top, 0px)); }
 }
