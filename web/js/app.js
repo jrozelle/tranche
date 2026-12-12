@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=61';
-import * as sync from './sync.js?v=61';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=61';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=61';
+import * as store from './store.js?v=62';
+import * as sync from './sync.js?v=62';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=62';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=62';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -2349,7 +2349,7 @@ function renderSearchResults(out, count) {
     : '';
   // Hors de la bibliothèque : chercher en ligne, pour ajouter un livre ou le mettre en envie.
   const onlineHtml = !code && !badHtml && raw.length >= 3 && sync.state.online
-    ? `<p class="pad online-line"><button class="link" data-a="online">Chercher « ${h(raw.length > 40 ? `${raw.slice(0, 40)}…` : raw)} » en ligne</button> <span class="sub">pour l’ajouter ou en avoir envie</span></p><div id="lib-online" class="pad"></div>`
+    ? `<div id="lib-online" class="pad"></div>`
     : '';
   const nothing = !mine.length && !missing.length && !a.near.length && !a.series.length && !vc && !badHtml;
   const notHere = !vc && !a.mine.length && a.missing.length ? verdictCard({ kind: 'unknown_known' }) : '';
@@ -2358,7 +2358,7 @@ function renderSearchResults(out, count) {
     (nothing ? `<div class="empty"><p>Aucun livre ni tome connu pour « ${h(ui.search.trim())} ».<br>Essayez le nom de la série et le numéro (Largo 23), ou l’ISBN.</p>
       <div class="actions" style="justify-content:center"><button class="btn" data-a="in-series">Chercher dans les séries</button><button class="btn" data-a="scan">${SCAN_ICON} Scanner le code-barre</button></div></div>` : '');
   afterShelves();
-  if (onlineHtml) searchOnlineInto($('#lib-online'), raw, { cachedOnly: true });
+  if (onlineHtml) autoOnline($('#lib-online'), raw);
 }
 
 /** « T.3 dans 4 séries du même nom » : une ligne par série, sans trancher au hasard. */
@@ -4366,13 +4366,41 @@ function openOnlineInfo(isbn, back = null) {
   };
 }
 
+let onlineTimer = null;
+const onlinePending = new Map();
+/**
+ * En plus de la recherche locale, la recherche en ligne part seule : 0,7 s après la dernière frappe (pas à chaque
+ * lettre), à partir de 3 caractères, une fois par recherche (cache). Déjà en cache : affichée tout de suite.
+ */
+function autoOnline(out, q) {
+  if (!out) return;
+  clearTimeout(onlineTimer);
+  out.dataset.q = q;
+  if (onlineCache.has(q)) return searchOnlineInto(out, q);
+  out.innerHTML = '<p class="sub">Recherche en ligne…</p>';
+  onlineTimer = setTimeout(() => {
+    // La recherche a changé ou la vue a été remplacée entre-temps : rien à faire.
+    const live = out.isConnected ? out : $(`#${out.id}`);
+    if (live && live.dataset.q === q) searchOnlineInto(live, q);
+  }, 700);
+}
+
 async function searchOnlineInto(out, q, { cachedOnly = false } = {}) {
   if (!out) return;
   if (cachedOnly && !onlineCache.has(q)) return;
+  out.dataset.q = q;
   if (!onlineCache.has(q)) out.innerHTML = '<p class="sub">Recherche en ligne…</p>';
   try {
-    const results = onlineCache.get(q) ?? (await (await sync.api(`/api/search?q=${encodeURIComponent(q)}`, { timeout: 20000 })).json()).results;
+    // Une seule requête par recherche, même si la vue se redessine pendant qu'elle est en cours.
+    if (!onlineCache.has(q) && !onlinePending.has(q)) {
+      onlinePending.set(q, sync.api(`/api/search?q=${encodeURIComponent(q)}`, { timeout: 20000 }).then((r) => r.json()).then((j) => j.results).finally(() => onlinePending.delete(q)));
+    }
+    const results = onlineCache.get(q) ?? (await onlinePending.get(q));
     onlineCache.set(q, results);
+    // Vue redessinée entre-temps (frappe, synchro) : on écrit dans la zone actuelle, et seulement si c'est encore
+    // cette recherche (une réponse ancienne n'écrase pas la plus récente).
+    if (!out.isConnected) out = $(`#${out.id}`) ?? out;
+    if (out.dataset.q !== q) return;
     out.innerHTML = results.length
       ? `<h3 class="cap">En ligne</h3><ul class="list online">${results.map((r) => {
         const ed = cat.byIsbn.get(r.isbn13);
@@ -4383,7 +4411,7 @@ async function searchOnlineInto(out, q, { cachedOnly = false } = {}) {
       }).join('')}</ul>`
       : '<p class="sub">Rien trouvé en ligne.</p>';
   } catch (err) {
-    out.innerHTML = `<p class="sub">${h(err.message)}</p>`;
+    if (out.dataset.q === q) out.innerHTML = `<p class="sub">Recherche en ligne impossible : ${h(err.message)}</p>`;
   }
 }
 
@@ -5251,6 +5279,8 @@ function openManual() {
       results.innerHTML = '<p class="warn">Ce code n’est pas un ISBN valide : un chiffre est sans doute faux, vérifiez-le au dos du livre.</p>';
       return;
     }
+    if (!isbn && q.length >= 3 && sync.state.online) autoOnline($('#online-results'), q);
+    else $('#online-results').innerHTML = '';
     const row = (d) => `<li data-edition="${h(d.edition.id)}">${cover(d.edition, 'small')}<div><b>${h(d.edition.title)}</b><div class="sub">${h(seriesLabel(d.entry, d.edition))}</div></div>${stateTag(d)}</li>`;
     const v = a.verdict;
     const same = (d) => v && ((v.entry && d.entry?.id === v.entry.id) || d.edition.id === v.edition?.id);
@@ -5258,7 +5288,7 @@ function openManual() {
     results.innerHTML = `${verdictCard(a.verdict, a)}
       ${list.length ? `<ul class="list">${list.map(row).join('')}</ul>` : a.verdict ? '' : '<p class="empty">Aucun livre de ce nom chez nous.</p>'}
       ${a.near.length ? `<h3 class="cap">Résultats proches</h3><ul class="list near">${a.near.slice(0, 6).map(row).join('')}</ul>` : ''}
-      ${!isbn && q.length >= 3 && sync.state.online ? `<p><button class="link" data-online="${h(q)}">Chercher « ${h(q.length > 40 ? `${q.slice(0, 40)}…` : q)} » en ligne</button></p>` : ''}
+
       ${isbn && a.verdict.kind === 'unknown' ? `<h3 class="cap">${a.verdict.noIsbn ? 'Code-barre sans ISBN' : 'Ajouter un livre par son ISBN'}</h3><ul class="list"><li data-isbn="${isbn}"><b>${a.verdict.noIsbn ? `Ajouter le livre au code-barre ${isbn}` : `Ajouter ce livre (ISBN ${isbn})`}</b></li></ul>` : ''}
       ${isbn && a.verdict.kind !== 'unknown' && mode === 'ajouter' ? `<ul class="list"><li data-add-known="${isbn}"><b>Ajouter mon exemplaire</b><div class="sub">Pour l’enregistrer à votre nom, même si le foyer l’a déjà</div></li></ul>` : ''}`;
   };
