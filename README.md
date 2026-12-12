@@ -56,17 +56,46 @@ En local, sans Authelia : `TRANCHE_DEV_USER=alice target/release/tranche serve` 
 
 Sur le téléphone : ouvrir l'adresse dans Safari, se connecter sur la page d'Authelia en cochant **Se souvenir de moi**, puis **Partager → Sur l'écran d'accueil**. Installée sur l'écran d'accueil, l'application garde sa copie locale ; dans un simple onglet Safari, iOS peut l'effacer au bout de quelques jours sans visite. L'application de l'écran d'accueil a ses propres cookies : on s'y connecte une fois de plus. La barre d'état y est opaque : sous une barre translucide, iOS 26 floute le haut de la page.
 
-### Comptes : Authelia
+### Comptes et rôles
 
-Tranche n'a pas de mots de passe. Traefik fait passer chaque requête par le middleware forward-auth d'Authelia, qui ajoute `Remote-User`, `Remote-Name` et `Remote-Groups` :
+Trois façons de se connecter, choisies par `TRANCHE_AUTH` :
 
-- chaque compte est créé à sa première visite ; son identifiant Authelia sert de propriétaire (`alice`, `bob`) ;
-- un membre du foyer sans compte (un enfant) s'ajoute depuis la Collection, ou avec `tranche user-add` : il peut posséder des livres et avoir ses lectures, sans se connecter ;
-- le groupe `admins` donne le rôle d'administrateur ;
-- **Tranche fait confiance à ces en-têtes** : le conteneur ne doit être joignable que par Traefik, sans port publié ;
-- seules les pages `/partage/…` se passent de connexion (voir Partage).
+| Mode | Pour qui | Comment |
+|---|---|---|
+| `proxy` (défaut) | Derrière un mandataire d'authentification (Authelia en forward-auth) | Le mandataire ajoute `Remote-User`, `Remote-Name` et `Remote-Groups` ; **Tranche leur fait confiance** : le conteneur ne doit être joignable que par lui, sans port publié |
+| `local` | Une installation seule, sans fournisseur d'identité | Comptes intégrés (mot de passe Argon2id). Au premier passage, `/login` crée l'administrateur ; les autres arrivent par un lien d'invitation (Collection → Membres du foyer), valable 7 jours, une seule fois |
+| `oidc` | Avec un fournisseur OpenID Connect (Authelia, Authentik, Keycloak…) | Code d'autorisation avec PKCE (S256), secret client en `client_secret_basic`, identité lue à l'endpoint userinfo. Adresse de retour : `<TRANCHE_PUBLIC_URL>/auth/callback` |
 
-Session expirée : le verdict, la recherche et les ajouts continuent hors ligne ; l'application propose **Se reconnecter** (`/api/login`, qui passe par la page d'Authelia et revient à l'accueil) et envoie ensuite ce qui attendait. Avec une session courte (inactivité de 5 minutes), cocher « Se souvenir de moi » évite de se reconnecter à chaque passage.
+Dans les modes `local` et `oidc`, la session est un cookie `HttpOnly`, `SameSite=Lax`, `Secure`, valable 90 jours et prolongé à l'usage ; seule son empreinte SHA-256 est gardée en base. Une requête qui modifie doit porter `X-Requested-With` (l'application l'ajoute ; un formulaire d'un autre site ne le peut pas), et les couvertures demandent une session.
+
+Rôles :
+
+- **admin** : tout, dont les membres du foyer (rôles, noms, invitations, membres sans compte) ;
+- **member** : le catalogue et ses livres ;
+- **lecteur** : consulter, marquer ses lectures et ses envies ; ni achat, ni prêt, ni correction de fiche.
+
+En mode `proxy`, le rôle suit les groupes du mandataire (`TRANCHE_ADMIN_GROUP`, défaut `admins` ; `TRANCHE_READER_GROUP`, défaut `lecteurs`). En `oidc`, le groupe admin donne le rôle admin, et `TRANCHE_OIDC_ALLOWED_GROUPS` peut restreindre l'accès ; les autres rôles se règlent dans Tranche. Chaque compte est créé à sa première connexion ; son identifiant (`preferred_username` en OIDC) sert de propriétaire (`alice`, `bob`). Un membre sans compte du même identifiant devient ce compte : ses livres et ses lectures restent les siens. Un membre du foyer sans compte (un enfant) s'ajoute depuis la Collection, ou avec `tranche user-add`. Seules les pages `/partage/…` se passent de connexion (voir Partage).
+
+Passer d'Authelia en forward-auth à Authelia en OIDC : déclarer un client (exemple ci-dessous), mettre les variables `TRANCHE_AUTH=oidc` et `TRANCHE_OIDC_*`, garder les mêmes identifiants. Le middleware forward-auth peut rester devant (double barrière) : il doit alors laisser passer `/auth/callback` comme le reste.
+
+```yaml
+identity_providers:
+  oidc:
+    clients:
+      - client_id: tranche
+        client_name: Tranche
+        client_secret: '$pbkdf2-sha512$…'          # authelia crypto hash generate
+        authorization_policy: two_factor
+        consent_mode: implicit
+        require_pkce: true
+        pkce_challenge_method: S256
+        redirect_uris: ['https://tranche.example.org/auth/callback']
+        scopes: [openid, profile, email, groups]
+        token_endpoint_auth_method: client_secret_basic
+        userinfo_signed_response_alg: none
+```
+
+Session expirée : le verdict, la recherche et les ajouts continuent hors ligne ; l'application propose **Se reconnecter** (`/api/login`, qui passe par la page de connexion et revient à l'accueil) et envoie ensuite ce qui attendait. Avec une session courte (inactivité de 5 minutes), cocher « Se souvenir de moi » évite de se reconnecter à chaque passage.
 
 ### Variables
 
@@ -78,6 +107,14 @@ Session expirée : le verdict, la recherche et les ajouts continuent hors ligne 
 | `TRANCHE_GOOGLE_KEY` | aucune | Clé Google Books. Sans clé, Google refuse vite (erreur 429). Elle sert à compléter les fiches, à reconnaître les intégrales et à combler les tomes que la BnF ne connaît pas |
 | `TRANCHE_COVER_PACE` | `30` | Secondes entre deux appels à la BnF pour les couvertures. `0` coupe toutes les tâches de fond (couvertures, fiches des libraires, mise à jour des séries). La BnF bloque toute l'adresse IP, prod comprise, au-delà d'une trentaine d'appels rapprochés |
 | `TRANCHE_DEV_USER` | aucune | Développement seulement : remplace Authelia. Ne jamais la définir en production |
+| `TRANCHE_AUTH` | `proxy` | `proxy`, `local` ou `oidc` (voir Comptes et rôles) |
+| `TRANCHE_ADMIN_GROUP` | `admins` | Groupe qui donne le rôle admin (modes `proxy` et `oidc`) |
+| `TRANCHE_READER_GROUP` | `lecteurs` | Groupe qui donne le rôle lecteur (mode `proxy`) |
+| `TRANCHE_OIDC_ISSUER` | aucune | Adresse du fournisseur (sa découverte est à `/.well-known/openid-configuration`) |
+| `TRANCHE_OIDC_CLIENT_ID`, `TRANCHE_OIDC_CLIENT_SECRET` | aucune | Client déclaré chez le fournisseur |
+| `TRANCHE_OIDC_ALLOWED_GROUPS` | tous | Groupes autorisés, séparés par des virgules |
+| `TRANCHE_PUBLIC_URL` | aucune | Adresse publique de Tranche (`https://tranche.example.org`), pour l'adresse de retour OIDC |
+| `TRANCHE_COOKIE_SECURE` | `1` | `0` seulement pour un essai en HTTP local |
 
 ### Déploiement
 

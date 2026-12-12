@@ -5,7 +5,7 @@
 // Quand elle expire, Traefik répond par une redirection vers cette page (ou un 401) : l'application continue
 // hors ligne et propose de se reconnecter, sans jamais perdre les opérations en attente.
 
-import * as store from './store.js?v=49'; // même version que app.js : un seul module en mémoire
+import * as store from './store.js?v=50'; // même version que app.js : un seul module en mémoire
 
 let running = null;
 const listeners = new Set();
@@ -23,10 +23,27 @@ function emit() {
 export async function init() {
   state.user = (await store.getMeta('user')) ?? null;
   state.lastSync = (await store.getMeta('lastSync')) ?? null;
-  state.pending = (await store.outbox()).length;
+  state.pending = (await store.outbox()).filter((o) => o.kind !== 'scan').length;
+  const session = await store.getMeta('session');
+  state.authMode = session?.auth ?? null;
+  state.role = session?.role ?? null;
 }
 
-/** Ouvre la page de connexion d'Authelia, qui ramène à l'accueil une fois connecté. */
+/** Déconnexion : vide l'appareil (rien ne reste pour la personne suivante), puis ferme la session. */
+export async function logout() {
+  const pending = (await store.outbox()).filter((o) => o.kind !== 'scan').length;
+  if (pending && !confirm(`${pending} modification${pending > 1 ? 's' : ''} pas encore envoyée${pending > 1 ? 's' : ''} : elle${pending > 1 ? 's' : ''} sera perdue${pending > 1 ? 's' : ''}. Se déconnecter quand même ?`)) return;
+  await store.wipe();
+  try {
+    localStorage.clear();
+    sessionStorage.clear();
+  } catch {
+    // stockage indisponible
+  }
+  location.href = '/logout';
+}
+
+/** Ouvre la page de connexion (Authelia, ou celle de Tranche), qui ramène à l'accueil une fois connecté. */
 export function login() {
   location.href = '/api/login';
 }
@@ -59,7 +76,8 @@ export async function api(path, opts = {}) {
 /** Met une opération en file et tente l'envoi tout de suite. */
 export async function queue(op) {
   await store.enqueue({ op_id: crypto.randomUUID(), ...op });
-  state.pending = (await store.outbox()).length;
+  state.attempted = true; // au moins une tentative terminée (premier lancement : afficher l'échec, pas attendre)
+  state.pending = (await store.outbox()).filter((o) => o.kind !== 'scan').length;
   emit();
   sync();
   // Livre ajouté ou confirmé par son code : le serveur cherche sa fiche (titre, couverture, série) après coup.
@@ -79,7 +97,8 @@ export async function unqueue(predicate) {
   const found = ops.filter(predicate);
   if (!found.length) return false;
   await store.dequeue(found.map((o) => o.op_id));
-  state.pending = (await store.outbox()).length;
+  state.attempted = true; // au moins une tentative terminée (premier lancement : afficher l'échec, pas attendre)
+  state.pending = (await store.outbox()).filter((o) => o.kind !== 'scan').length;
   emit();
   return true;
 }
@@ -102,12 +121,23 @@ async function doSync() {
       // Une opération refusée (données invalides) n'est pas renvoyée indéfiniment : on la retire et on le signale.
       const failed = res.results.filter((r) => !r.ok);
       await store.dequeue(res.results.map((r) => r.op_id));
-      if (failed.length) opError = `${failed.length} opération(s) refusée(s) : ${failed[0].error}`;
+      if (failed.length) {
+        opError = `${failed.length} opération(s) refusée(s) : ${failed[0].error}`;
+        // Refusée : la copie locale reprend l'état du serveur (envoi complet), et on le dit à l'écran.
+        await store.setMeta('since', 0);
+        state.refused = failed.length > 1 ? opError : `Refusé : ${failed[0].error}`;
+      }
     }
     const since = (await store.getMeta('since')) ?? 0;
     const payload = await (await api(`/api/sync?since=${since}`, { timeout: 30000 })).json();
     if (ops.length) await store.dropPending();
     await store.applyServerRows(payload);
+    // Mode de connexion (proxy, local, oidc) et rôle (admin, member, lecteur) : l'interface s'y adapte.
+    if (payload.auth) {
+      state.authMode = payload.auth;
+      state.role = payload.role;
+      await store.setMeta('session', { auth: payload.auth, role: payload.role });
+    }
     if (payload.me && payload.me !== state.user) {
       state.user = payload.me;
       await store.setMeta('user', payload.me);
@@ -124,7 +154,8 @@ async function doSync() {
     state.online = false;
     state.needLogin = !!e.auth;
   }
-  state.pending = (await store.outbox()).length;
+  state.attempted = true; // au moins une tentative terminée (premier lancement : afficher l'échec, pas attendre)
+  state.pending = (await store.outbox()).filter((o) => o.kind !== 'scan').length;
   emit();
   state.changed = false;
   return state.online;

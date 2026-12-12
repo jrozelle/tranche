@@ -18,6 +18,10 @@ pub struct Partial {
     pub description: Option<String>,
     pub cover_url: Option<String>,
     pub price_cents: Option<i64>,
+    /// Catégories Google (« Fiction », « Juvenile Fiction », « Comics & Graphic Novels »…), pour deviner le type.
+    pub categories: Vec<String>,
+    /// Livre numérique (Google Play) : ni son prix, ni lui-même dans une recherche de livres papier.
+    pub ebook: bool,
 }
 
 /// Google Books sans clé : quota réduit mais suffisant pour un foyer. Une clé se passe par TRANCHE_GOOGLE_KEY.
@@ -63,8 +67,11 @@ fn google_partial(item: &Value) -> Partial {
     let cover = info["imageLinks"]["thumbnail"]
         .as_str()
         .map(|u| u.replace("http://", "https://").replace("&edge=curl", "").replace("zoom=1", "zoom=0"));
+    let ebook = item["saleInfo"]["isEbook"].as_bool() == Some(true);
+    // Le prix vendu par Google est celui de l'ebook : jamais un prix éditeur de livre papier.
     let price = item["saleInfo"]["listPrice"]
         .as_object()
+        .filter(|_| !ebook)
         .filter(|p| p.get("currencyCode").and_then(Value::as_str) == Some("EUR"))
         .and_then(|p| p.get("amount")?.as_f64())
         .map(|a| (a * 100.0).round() as i64);
@@ -79,6 +86,8 @@ fn google_partial(item: &Value) -> Partial {
         description: s("description"),
         cover_url: cover,
         price_cents: price,
+        categories: info["categories"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+        ebook,
     }
 }
 

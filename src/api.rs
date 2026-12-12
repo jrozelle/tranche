@@ -1,6 +1,6 @@
 //! API HTTP : authentification par Authelia, synchronisation, opérations, recherche en ligne, export.
 
-use crate::{db, isbn, ocr, push, resolve, series, share, sources};
+use crate::{auth, db, isbn, ocr, push, resolve, series, share, sources};
 use anyhow::{anyhow, bail, Result};
 use axum::{
     extract::{FromRequestParts, Path, Query, State},
@@ -18,12 +18,19 @@ pub struct AppState {
     pub db: db::Db,
     pub resolver: resolve::Resolver,
     pub vapid: std::sync::Arc<push::Vapid>,
+    pub auth: std::sync::Arc<auth::Config>,
+    /// Points d'accès du fournisseur OIDC, découverts au premier besoin.
+    pub oidc: std::sync::Arc<tokio::sync::OnceCell<auth::Endpoints>>,
 }
 
 pub struct AppError(anyhow::Error);
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        if let Some(r) = self.0.downcast_ref::<auth::Refused>() {
+            tracing::info!("refusé : {r}");
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": r.0 }))).into_response();
+        }
         tracing::error!("{:#}", self.0);
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{:#}", self.0) }))).into_response()
     }
@@ -45,38 +52,67 @@ type ApiResult<T> = Result<T, AppError>;
 pub struct Auth {
     pub user: String,
     pub device_id: String,
+    /// admin, member ou lecteur (voir auth::op_allowed).
+    pub role: String,
+    /// Empreinte de la session par cookie (modes local et oidc).
+    pub session: Option<String>,
 }
 
 fn header_str(parts: &Parts, name: &str) -> Option<String> {
-    parts.headers.get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    // Le mandataire envoie les noms en UTF-8 brut (« Léa ») : to_str() n'accepte que l'ASCII.
+    parts.headers.get(name).and_then(|v| String::from_utf8(v.as_bytes().to_vec()).ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 impl FromRequestParts<AppState> for Auth {
     type Rejection = (StatusCode, Json<Value>);
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let unauthorized = || (StatusCode::UNAUTHORIZED, Json(json!({ "error": "session Authelia absente ou expirée", "login": "/api/login" })));
+        let unauthorized = || (StatusCode::UNAUTHORIZED, Json(json!({ "error": "session absente ou expirée", "login": "/api/login" })));
+        let agent = header_str(parts, "User-Agent").unwrap_or_default();
+        let device = |user: &str| format!("{user} · {}", agent.chars().take(80).collect::<String>());
+        if state.auth.mode != auth::Mode::Proxy {
+            // Session par cookie. Une requête qui modifie doit venir de l'application (en-tête ajouté par
+            // fetch, qu'un autre site ne peut pas envoyer) : pas de modification par un formulaire piégé.
+            if parts.method != axum::http::Method::GET && header_str(parts, "X-Requested-With").is_none() {
+                return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "requête refusée (origine inconnue)" }))));
+            }
+            let token = header_str(parts, "Cookie").and_then(|c| auth::cookie_value(&c)).ok_or_else(unauthorized)?;
+            let session = Some(auth::token_hash(&token));
+            let found = resolve::with_db(&state.db, move |c| auth::session_user(c, &token)).await.map_err(|_| unauthorized())?;
+            let (user, role) = found.ok_or_else(unauthorized)?;
+            return Ok(Auth { device_id: device(&user), user, role, session });
+        }
         let user = header_str(parts, "Remote-User")
             .or_else(|| std::env::var("TRANCHE_DEV_USER").ok())
             .ok_or_else(unauthorized)?
             .to_lowercase();
         let display = header_str(parts, "Remote-Name").unwrap_or_else(|| user.clone());
-        let admin = header_str(parts, "Remote-Groups")
-            .is_some_and(|g| g.split(',').any(|x| x.trim() == "admins"))
-            || std::env::var("TRANCHE_DEV_USER").is_ok();
+        let groups: Vec<String> = header_str(parts, "Remote-Groups").map(|g| g.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
+        // Rôle d'après les groupes du mandataire (la source de vérité dans ce mode).
+        let role = if groups.contains(&state.auth.admin_group) || std::env::var("TRANCHE_DEV_USER").is_ok() {
+            "admin"
+        } else if groups.contains(&state.auth.reader_group) {
+            "lecteur"
+        } else {
+            "member"
+        };
         let name = user.clone();
-        resolve::with_db(&state.db, move |c| db::ensure_user(c, &name, &display, admin))
+        resolve::with_db(&state.db, move |c| db::ensure_user(c, &name, &display, role))
             .await
             .map_err(|_| unauthorized())?;
-        let agent = header_str(parts, "User-Agent").unwrap_or_default();
-        Ok(Auth { device_id: format!("{user} · {}", agent.chars().take(80).collect::<String>()), user })
+        Ok(Auth { device_id: device(&user), user, role: role.into(), session: None })
     }
 }
 
 /// Après une session expirée, la PWA ouvre cette adresse en navigation complète : Traefik renvoie vers
 /// la page de connexion d'Authelia, qui ramène ici, puis à l'accueil. Le service worker ne l'intercepte pas.
-async fn login(_auth: Auth) -> Response {
-    (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response()
+async fn login(State(st): State<AppState>, parts: Parts) -> Response {
+    // Mode proxy : on n'arrive ici qu'authentifié (Authelia a fait le reste) ; sinon la page de connexion de Tranche.
+    if st.auth.mode == auth::Mode::Proxy {
+        return (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response();
+    }
+    let _ = parts;
+    (StatusCode::FOUND, [(header::LOCATION, "/login")]).into_response()
 }
 
 pub fn router(state: AppState) -> Router {
@@ -93,6 +129,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ocr", post(ocr_photo).layer(axum::extract::DefaultBodyLimit::max(12 << 20)))
         .route("/api/search", get(search_online))
         .route("/api/share", post(share_create).delete(share_revoke))
+        // Connexion sans Authelia (modes local et oidc) ; inertes en mode proxy.
+        .route("/login", get(crate::pages::login_page).post(crate::pages::login_post))
+        .route("/login/setup", post(crate::pages::setup_post))
+        .route("/logout", get(crate::pages::logout).post(crate::pages::logout))
+        .route("/invitation/{token}", get(crate::pages::invitation_page).post(crate::pages::invitation_post))
+        .route("/auth/callback", get(crate::pages::oidc_callback))
+        .route("/api/password", post(change_password))
+        .route("/api/invites", post(create_invite))
         // Seules adresses ouvertes sans connexion (exception dans Authelia) : pages partagées, en lecture seule.
         .route("/partage/{token}", get(share_page))
         .route("/partage/{token}/c/{name}", get(share_cover))
@@ -105,6 +149,21 @@ pub fn router(state: AppState) -> Router {
         .route("/api/export.csv", get(export_csv))
         .route("/vignettes/{name}", get(vignette))
         .with_state(state)
+}
+
+/// Modes local et oidc : les couvertures (/covers, /vignettes) demandent une session, comme le reste du catalogue.
+/// En mode proxy, Authelia protège déjà tout.
+pub async fn guard_media(State(st): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let path = req.uri().path();
+    if st.auth.mode == auth::Mode::Proxy || !(path.starts_with("/covers/") || path.starts_with("/vignettes/")) {
+        return next.run(req).await;
+    }
+    let token = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).and_then(auth::cookie_value);
+    let ok = match token {
+        Some(t) => resolve::with_db(&st.db, move |c| auth::session_user(c, &t)).await.ok().flatten().is_some(),
+        None => false,
+    };
+    if ok { next.run(req).await } else { StatusCode::UNAUTHORIZED.into_response() }
 }
 
 /// Miniature d'une couverture (cartes, listes) ; la couverture entière reste sous /covers/.
@@ -131,16 +190,19 @@ async fn healthz(State(st): State<AppState>) -> Response {
 
 async fn me(auth: Auth, State(st): State<AppState>) -> ApiResult<Json<Value>> {
     let users = resolve::with_db(&st.db, |c| users(c)).await?;
-    Ok(Json(json!({ "user": auth.user, "device": auth.device_id, "users": users })))
+    Ok(Json(json!({ "user": auth.user, "device": auth.device_id, "users": users, "auth": st.auth.mode_name(), "role": auth.role })))
 }
 
 fn users(c: &Connection) -> Result<Vec<Value>> {
     // « color » : rang d'arrivée dans le foyer ; la couleur d'une personne ne change pas quand on en ajoute une.
     let mut st = c.prepare(
-        "SELECT name, display, role, ROW_NUMBER() OVER (ORDER BY created_at, name) - 1 FROM user WHERE deleted_at IS NULL ORDER BY name",
+        "SELECT name, display, role, ROW_NUMBER() OVER (ORDER BY created_at, name) - 1,
+                password_hash IS NOT NULL OR oidc_sub IS NOT NULL OR last_login_at IS NOT NULL
+           FROM user WHERE deleted_at IS NULL ORDER BY name",
     )?;
+    // « account » : la personne se connecte (sinon c'est un membre sans compte, un enfant par exemple).
     let rows = st.query_map([], |r| {
-        Ok(json!({ "name": r.get::<_, String>(0)?, "display": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)?, "color": r.get::<_, i64>(3)? }))
+        Ok(json!({ "name": r.get::<_, String>(0)?, "display": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)?, "color": r.get::<_, i64>(3)?, "account": r.get::<_, bool>(4)? }))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -180,6 +242,7 @@ struct SyncQuery {
 async fn sync(auth: Auth, State(st): State<AppState>, Query(q): Query<SyncQuery>) -> ApiResult<Json<Value>> {
     let since = q.since.unwrap_or(0);
     let me = auth.user.clone();
+    let (mode, role) = (st.auth.mode_name(), auth.role.clone());
     let body = resolve::with_db(&st.db, move |c| {
         // L'heure est prise sous le verrou : aucune écriture ne peut se glisser entre elle et la lecture.
         let now = db::now_ms();
@@ -187,6 +250,8 @@ async fn sync(auth: Auth, State(st): State<AppState>, Query(q): Query<SyncQuery>
         out.insert("now".into(), now.into());
         out.insert("full".into(), (since == 0).into());
         out.insert("me".into(), me.into());
+        out.insert("auth".into(), mode.into());
+        out.insert("role".into(), role.into());
         for t in SYNCED {
             let rows = rows_as_json(c, &format!("SELECT * FROM {t} WHERE updated_at > ?1"), &[&since])?;
             out.insert(t.to_string(), rows.into());
@@ -225,6 +290,7 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
     if op_id.is_empty() {
         bail!("op_id manquant");
     }
+    auth::op_allowed(&auth.role, op["kind"].as_str().unwrap_or_default(), op, &auth.user)?;
     let oid = op_id.to_string();
     let done = resolve::with_db(&st.db, move |c| {
         Ok(c.query_row("SELECT result FROM applied_op WHERE op_id = ?1", [&oid], |r| r.get::<_, String>(0)).optional()?)
@@ -247,6 +313,7 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
 
     let is_add = kind == "add_copy";
     let op = op.clone();
+    let proxy = st.auth.mode == auth::Mode::Proxy;
     let user = auth.user.clone();
     let device = auth.device_id.clone();
     let oid = op_id.to_string();
@@ -266,6 +333,8 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
             "scan" => record_scan(&tx, &op, &device, &user)?,
             "set_read" => set_read(&tx, &op, &user)?,
             "add_member" => add_member(&tx, &op)?,
+            "set_role" => set_role(&tx, &op, &user, proxy)?,
+            "rename_member" => rename_member(&tx, &op, proxy)?,
             "announce_entry" => announce_entry(&tx, &op)?,
             "set_wish" => set_wish(&tx, &op, isbn.as_deref(), &user)?,
             "lend" => lend(&tx, &op, &user)?,
@@ -346,10 +415,11 @@ fn add_copy(c: &Connection, op: &Value, isbn13: Option<&str>, user: &str) -> Res
     if op["edition"].is_object() {
         apply_edition_fields(c, &edition_id, &op["edition"])?;
     }
-    // Un deuxième exemplaire d'une édition déjà possédée est un doublon.
+    // Un deuxième exemplaire de la même édition CHEZ LA MÊME PERSONNE est un doublon ; celui d'un autre membre
+    // du foyer est son exemplaire à lui.
     let owned: bool = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM copy WHERE edition_id = ?1 AND deleted_at IS NULL AND id <> ?2)",
-        [edition_id.as_str(), copy_id],
+        "SELECT EXISTS (SELECT 1 FROM copy WHERE edition_id = ?1 AND owner = ?3 AND deleted_at IS NULL AND id <> ?2)",
+        [edition_id.as_str(), copy_id, owner],
         |r| r.get(0),
     )?;
     let status = op["status"].as_str().unwrap_or(if owned { "doublon" } else { "possede" });
@@ -604,6 +674,28 @@ fn announce_entry(c: &Connection, op: &Value) -> Result<Value> {
         rusqlite::params![entry, published, title, now],
     )?;
     Ok(json!({ "entry_id": entry }))
+}
+
+/// Rôle d'un membre (admin seulement). En mode proxy, les rôles suivent les groupes du mandataire.
+fn set_role(c: &Connection, op: &Value, me: &str, proxy: bool) -> Result<Value> {
+    anyhow::ensure!(!proxy, "les rôles viennent des groupes d'Authelia");
+    let name = op["name"].as_str().ok_or_else(|| anyhow!("membre manquant"))?;
+    let role = op["role"].as_str().unwrap_or_default();
+    anyhow::ensure!(matches!(role, "admin" | "member" | "lecteur"), "rôle inconnu");
+    anyhow::ensure!(name != me || role == "admin", "on ne retire pas son propre rôle d'administrateur");
+    let n = c.execute("UPDATE user SET role = ?2, updated_at = ?3 WHERE name = ?1 AND deleted_at IS NULL", rusqlite::params![name, role, db::now_ms()])?;
+    anyhow::ensure!(n == 1, "membre inconnu");
+    Ok(json!({ "name": name, "role": role }))
+}
+
+fn rename_member(c: &Connection, op: &Value, proxy: bool) -> Result<Value> {
+    let name = op["name"].as_str().ok_or_else(|| anyhow!("membre manquant"))?;
+    // En mode proxy, le nom d'un compte vient du mandataire et serait réécrit à sa visite suivante.
+    let account: bool = c.query_row("SELECT last_login_at IS NOT NULL FROM user WHERE name = ?1", [name], |r| r.get(0)).optional()?.unwrap_or(false);
+    anyhow::ensure!(!(proxy && account), "ce nom vient d'Authelia : changez-le là-bas");
+    let display = op["display"].as_str().map(str::trim).filter(|d| !d.is_empty() && d.chars().count() <= 40).ok_or_else(|| anyhow!("nom invalide"))?;
+    c.execute("UPDATE user SET display = ?2, updated_at = ?3 WHERE name = ?1", rusqlite::params![name, display, db::now_ms()])?;
+    Ok(json!({ "name": name, "display": display }))
 }
 
 /// Membre du foyer sans compte (un enfant) : il peut posséder des livres et avoir ses lectures. Son identifiant
@@ -1041,12 +1133,51 @@ async fn lookup(_auth: Auth, State(st): State<AppState>, Path(code): Path<String
 }
 
 #[derive(Deserialize)]
+struct PasswordChange {
+    old: String,
+    new: String,
+}
+
+async fn change_password(auth: Auth, State(st): State<AppState>, Json(b): Json<PasswordChange>) -> ApiResult<Json<Value>> {
+    if st.auth.mode != auth::Mode::Local {
+        return Err(auth::refused("le mot de passe est géré par votre fournisseur d'identité").into());
+    }
+    let user = auth.user.clone();
+    let keep = auth.session.clone();
+    resolve::with_db(&st.db, move |c| auth::set_password(c, &user, &b.old, &b.new, keep.as_deref())).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct InviteReq {
+    role: String,
+    member: Option<String>,
+}
+
+/// Lien d'invitation (admin, mode local) : nouveau compte, ou compte d'un membre sans compte.
+async fn create_invite(auth: Auth, State(st): State<AppState>, Json(b): Json<InviteReq>) -> ApiResult<Json<Value>> {
+    if auth.role != "admin" {
+        return Err(auth::refused("réservé aux administrateurs du foyer").into());
+    }
+    if st.auth.mode != auth::Mode::Local {
+        return Err(auth::refused("les comptes viennent de votre fournisseur d'identité").into());
+    }
+    let by = auth.user.clone();
+    let token = resolve::with_db(&st.db, move |c| auth::create_invite(c, &b.role, b.member.as_deref(), &by).map_err(|e| auth::refused(&e.to_string()))).await?;
+    Ok(Json(json!({ "url": format!("/invitation/{token}") })))
+}
+
+#[derive(Deserialize)]
 struct ShareReq {
     kind: String,
     target: String,
 }
 
 async fn share_create(auth: Auth, State(st): State<AppState>, Json(b): Json<ShareReq>) -> ApiResult<Json<Value>> {
+    // Un lecteur ne partage que ses propres envies.
+    if auth.role == "lecteur" && !(b.kind == "envies" && b.target == auth.user) {
+        return Err(auth::refused("lecture seule : demandez à un membre du foyer").into());
+    }
     let user = auth.user.clone();
     let token = resolve::with_db(&st.db, move |c| share::create(c, &b.kind, &b.target, &user)).await?;
     Ok(Json(json!({ "token": token, "url": format!("/partage/{token}") })))
@@ -1057,8 +1188,19 @@ struct ShareToken {
     token: String,
 }
 
-async fn share_revoke(_auth: Auth, State(st): State<AppState>, Json(b): Json<ShareToken>) -> ApiResult<Json<Value>> {
-    resolve::with_db(&st.db, move |c| share::revoke(c, &b.token)).await?;
+async fn share_revoke(auth: Auth, State(st): State<AppState>, Json(b): Json<ShareToken>) -> ApiResult<Json<Value>> {
+    let lecteur = auth.role == "lecteur";
+    let user = auth.user.clone();
+    resolve::with_db(&st.db, move |c| {
+        if lecteur {
+            let own: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM share WHERE token = ?1 AND kind = 'envies' AND target = ?2)", rusqlite::params![b.token, user], |r| r.get(0))?;
+            if !own {
+                return Err(auth::refused("lecture seule : demandez à un membre du foyer"));
+            }
+        }
+        share::revoke(c, &b.token)
+    })
+    .await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1111,7 +1253,8 @@ async fn search_online(_auth: Auth, State(st): State<AppState>, Query(q): Query<
     let mut seen = std::collections::HashSet::new();
     let out: Vec<Value> = hits
         .into_iter()
-        .filter(|(i, _)| isbn::normalize(i).is_some() && seen.insert(i.clone()))
+        // Livres papier seulement (un ebook n'est ni un livre à ranger ni une envie à offrir).
+        .filter(|(i, p)| !p.ebook && isbn::normalize(i).is_some() && seen.insert(i.clone()))
         .take(15)
         .map(|(isbn13, p)| json!({
             "isbn13": isbn13, "title": p.title, "subtitle": p.subtitle, "authors": p.authors,
@@ -1179,7 +1322,8 @@ async fn push_test(auth: Auth, State(st): State<AppState>) -> ApiResult<Json<Val
     Ok(Json(json!({ "sent": ok, "devices": subs.len() })))
 }
 
-async fn cover_candidates(_auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+async fn cover_candidates(auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth::require_edit(&auth.role)?;
     let list = st.resolver.cover_candidates(&st.db, &id).await?;
     Ok(Json(json!({ "candidates": list.into_iter().map(|(source, url)| json!({ "source": source, "url": url })).collect::<Vec<_>>() })))
 }
@@ -1189,7 +1333,8 @@ struct CoverUrl {
     url: String,
 }
 
-async fn cover_from_url(_auth: Auth, State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<CoverUrl>) -> ApiResult<Response> {
+async fn cover_from_url(auth: Auth, State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<CoverUrl>) -> ApiResult<Response> {
+    auth::require_edit(&auth.role)?;
     if !resolve::cover_host_allowed(&b.url) {
         return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": "source d'image inconnue" }))).into_response());
     }
@@ -1198,12 +1343,14 @@ async fn cover_from_url(_auth: Auth, State(st): State<AppState>, Path(id): Path<
     Ok(Json(json!({ "cover_path": name })).into_response())
 }
 
-async fn cover_upload(_auth: Auth, State(st): State<AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+async fn cover_upload(auth: Auth, State(st): State<AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+    auth::require_edit(&auth.role)?;
     let name = st.resolver.save_cover(&st.db, &id, body.to_vec()).await?;
     Ok(Json(json!({ "cover_path": name })))
 }
 
-async fn refresh_series(_auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+async fn refresh_series(auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth::require_edit(&auth.role)?;
     let r = series::refresh(&st.db, &st.resolver.http, &id).await?;
     // Les tomes nouvellement connus permettent souvent de ranger des livres importés sans numéro.
     let placed = resolve::with_db(&st.db, |c| reconcile_titles(c)).await.unwrap_or_default();

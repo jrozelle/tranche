@@ -223,7 +223,7 @@ Un serveur Rust sur le lab sert l'API et une application web installable (PWA). 
 | Synchronisation | Opérations idempotentes envoyées par le téléphone (`op_id`), puis réception des changements depuis un horodatage ; suppressions marquées | Deux utilisateurs, peu de conflits : la dernière écriture gagne |
 | Sources externes | Module par source (BnF, Google Books, Open Library), appelées par le serveur seulement, délai maximal par source | Isole les API externes et leurs quotas |
 | Images | Couvertures copiées sur le serveur, mises en cache par le service worker | Grilles fluides hors ligne |
-| Authentification | SSO Authelia : Traefik (forward-auth) transmet `Remote-User`, `Remote-Name`, `Remote-Groups` ; compte créé à la première visite, groupe `admins` = administrateur | Pas de mot de passe ni de jeton à gérer ; même connexion que les autres services du lab |
+| Authentification | Trois modes (`TRANCHE_AUTH`) : `proxy` (forward-auth, en-têtes `Remote-*`), `local` (comptes Argon2id, invitations), `oidc` (code + PKCE, userinfo) ; sessions par cookie (empreinte SHA-256 en base). Rôles admin / member / lecteur | Le lab garde son SSO ; une installation sans fournisseur d'identité a ses propres comptes |
 | Déploiement | Une image Docker, un binaire unique qui sert l'API et l'interface | Cohérent avec le lab existant |
 
 **Contraintes de la PWA sur iPhone**
@@ -281,6 +281,7 @@ L'inventaire BD déjà fait (166 albums, dont un doublon) est importé tel quel 
 4. **Lot 3, V1** : en partie fait.
    - Fait : exemplaires multiples et doublons ; prix et valeur (valeur à neuf par personne et par type, prix moyens) ; suivi des sorties (tomes découverts à la BnF, trous comblés par Google Books, tomes annoncés saisis à la main) avec l'alerte « nouveau tome » dans la Bibliothèque et en notification Web Push (à la place de Ntfy) ; panier et budget d'achat, intégrales comprises.
    - Fait aussi : prêts (rappel de retard par notification), liste d'envies par personne, partagée en texte.
+   - Fait aussi : connexion sans Authelia (comptes locaux, OIDC) et rôles, profil par personne (« Mes livres / Tout le foyer », achats pour soi).
    - Fait aussi : liens publics en lecture seule pour une liste d'envies, une fiche ou une série (exception Authelia limitée à `/partage/<jeton>`).
    - Reste : supervision complète.
    - Écartés : emplacements, champs personnalisés (seules les marques EO, dédicace, tirage de tête et ex-libris existent, dans les notes).

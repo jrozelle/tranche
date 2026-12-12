@@ -203,3 +203,12 @@ export async function reset() {
   tx.objectStore('meta').delete('since');
   return done(tx);
 }
+
+/** Déconnexion : plus rien de la personne sur l'appareil (catalogue, file d'envoi, réglages de session). */
+export async function wipe() {
+  const db = await open();
+  const names = [...db.objectStoreNames];
+  const tx = db.transaction(names, 'readwrite');
+  for (const n of names) tx.objectStore(n).clear();
+  return done(tx);
+}

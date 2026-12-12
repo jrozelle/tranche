@@ -278,10 +278,19 @@ export class Catalog {
     const multi = (e) => (this.linksByEdition.get(e.id) ?? []).length > 1;
     const owned = eds.find((e) => this.copiesOf(e.id).length && !multi(e));
     if (owned) return owned;
-    const normal = eds.filter((e) => !this.isSpecial(e) && !multi(e));
+    // Une édition bien plus épaisse que la plus mince du même tome est un luxe ou un recueil, pas l'album courant.
+    const plain = eds.filter((e) => !this.isSpecial(e) && !multi(e));
+    const thinnest = Math.min(...plain.map((e) => e.pages).filter((p) => p > 4));
+    const normal = Number.isFinite(thinnest) ? plain.filter((e) => !(e.pages > 1.6 * thinnest)) : plain;
     const year = (e) => parseInt(e.published ?? '', 10) || 0;
     const best = [...normal].sort((a, b) => year(b) - year(a) || !!b.cover_path - !!a.cover_path)[0];
     return best ?? eds.find((e) => this.copiesOf(e.id).length) ?? eds[0] ?? null;
+  }
+
+  /** Intégrale, coffret ou édition de luxe : jamais le prix ni l'EAN d'un album à l'unité. */
+  isBundle(ed) {
+    if (!ed) return false;
+    return (this.linksByEdition.get(ed.id) ?? []).length > 1 || this.isSpecial(ed);
   }
 
   /**
@@ -558,7 +567,19 @@ export class Catalog {
         };
       }
     }
-    if (entries.length) return { ...base, kind: 'missing', doubt: series ? this.doubt(series.id, entries[0]) : null };
+    if (entries.length) {
+      // Une intégrale (plusieurs tomes) : le plus petit tome en tête, et on dit lesquels elle contient.
+      const regular = entries.filter((e) => !e.out_of_numbering && /^\d/.test(e.number ?? '')).sort((a, b) => (a.sort_key ?? 0) - (b.sort_key ?? 0));
+      const first = regular[0] ?? entries[0];
+      const s = this.series.get(first.series_id);
+      const integrale = regular.length > 1 || this.kindOf(first, edition) === 'integrale';
+      const at = { ...base, entry: first, series: s, next: s ? this.nextMissing(s.id) : null, integrale };
+      // Album à l'unité d'une série qu'on collectionne en intégrales : on attend l'intégrale, on ne l'achète pas.
+      if (!integrale && s?.collect === 'integrales' && !first.out_of_numbering && this.isPublished(first)) {
+        return { ...at, kind: 'waiting', copies: [], integrales: this.integralesFor(s.id).filter(({ entries: es }) => es.some((e) => e.id === first.id)) };
+      }
+      return { ...at, kind: 'missing', doubt: s && !integrale ? this.doubt(s.id, first) : null };
+    }
     return { ...base, kind: 'unknown_known', copies: [] }; // fiche connue (déjà recherchée), ni possédée ni en série
   }
 
@@ -638,20 +659,27 @@ export class Catalog {
       if (nums.some((n) => !doc.numbers.includes(n))) continue;
       let score = 0;
       let found = 0;
+      let fuzzy = false;
       for (const t of terms) {
         let best = 0;
+        let seriesTypo = false;
         for (const w of doc.words) {
           if (w === t) best = Math.max(best, 3);
           else if (w.startsWith(t)) best = Math.max(best, 2);
-          else if (t.length >= 4 && Math.abs(w.length - t.length) <= 1 && within1(w, t)) best = Math.max(best, 1);
-          else if (t.length >= 4 && w.length > t.length && within1(w.slice(0, t.length), t)) best = Math.max(best, 1);
+          else if (t.length >= 4 && ((Math.abs(w.length - t.length) <= 1 && within1(w, t)) || (w.length > t.length && within1(w.slice(0, t.length), t)))) {
+            best = Math.max(best, 1);
+            if (` ${doc.seriesName} `.includes(` ${w} `)) seriesTypo = true;
+          }
         }
         if (best) found++;
+        // Une faute sur le nom de la série reste une réponse sûre (« asterxi ») ; sur un auteur ou un titre, non.
+        if (best === 1 && !seriesTypo) fuzzy = true;
         score += best;
       }
       if (!terms.length) score = nums.length ? 1 : 0;
       if (!score) continue;
-      const partial = found < terms.length;
+      // Trouvé seulement à une faute près (« bussi » → « Jussi ») : un résultat proche, pas une réponse sûre.
+      const partial = found < terms.length || fuzzy;
       if (partial && found < (terms.length * 2) / 3) continue;
       scored.push({ doc: partial ? { ...doc, partial: true } : doc, score });
     }

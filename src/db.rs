@@ -22,6 +22,8 @@ const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql"), includ
     include_str!("../migrations/016_envies.sql"),
     include_str!("../migrations/017_partages.sql"),
     include_str!("../migrations/018_prix_francs.sql"),
+    include_str!("../migrations/019_role_lecteur.sql"),
+    include_str!("../migrations/020_comptes.sql"),
 ];
 
 /// Connexion partagée. SQLite n'accepte qu'un écrivain : un verrou suffit à l'échelle d'un foyer.
@@ -127,13 +129,13 @@ pub fn is_regular_number(number: &str) -> bool {
 }
 
 /// Utilisateur connu d'Authelia : créé à sa première visite, nom affiché et rôle tenus à jour.
-pub fn ensure_user(conn: &Connection, name: &str, display: &str, admin: bool) -> Result<()> {
-    let role = if admin { "admin" } else { "member" };
+pub fn ensure_user(conn: &Connection, name: &str, display: &str, role: &str) -> Result<()> {
     let now = now_ms();
     conn.execute(
-        "INSERT INTO user (id, name, display, role, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-         ON CONFLICT (name) DO UPDATE SET display = excluded.display, role = excluded.role, updated_at = excluded.updated_at
-         WHERE display <> excluded.display OR role <> excluded.role",
+        "INSERT INTO user (id, name, display, role, created_at, updated_at, last_login_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5)
+         ON CONFLICT (name) DO UPDATE SET display = excluded.display, role = excluded.role, updated_at = excluded.updated_at,
+           last_login_at = CASE WHEN user.last_login_at IS NULL OR user.last_login_at < excluded.updated_at - 86400000 THEN excluded.updated_at ELSE user.last_login_at END
+         WHERE display <> excluded.display OR role <> excluded.role OR user.last_login_at IS NULL OR user.last_login_at < excluded.updated_at - 86400000",
         rusqlite::params![new_id(), name, display, role, now],
     )?;
     Ok(())
@@ -294,9 +296,9 @@ mod tests {
     fn users_from_authelia() {
         let conn = open(Path::new(":memory:")).unwrap();
         declare_user(&conn, "bob", "Bob").unwrap();
-        ensure_user(&conn, "alice", "Alice Martin", true).unwrap();
+        ensure_user(&conn, "alice", "Alice Martin", "admin").unwrap();
         declare_user(&conn, "alice", "Alice").unwrap(); // ne rétrograde pas l'administrateur
-        ensure_user(&conn, "bob", "Bob M.", false).unwrap();
+        ensure_user(&conn, "bob", "Bob M.", "member").unwrap();
         let rows: Vec<(String, String, String)> = conn
             .prepare("SELECT name, display, role FROM user ORDER BY name").unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()

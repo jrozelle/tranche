@@ -1,12 +1,14 @@
 //! Tranche : le catalogue de la bibliothèque du foyer.
 
 mod api;
+mod auth;
 mod bnf;
 mod db;
 mod import;
 mod isbn;
 mod libraires;
 mod ocr;
+mod pages;
 mod push;
 mod resolve;
 mod series;
@@ -314,10 +316,14 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
             }
         });
     }
-    let app = api::router(api::AppState { db: database, resolver, vapid })
+    let auth_cfg = std::sync::Arc::new(auth::Config::from_env()?);
+    tracing::info!("connexion : mode {}", auth_cfg.mode_name());
+    let state = api::AppState { db: database, resolver, vapid, auth: auth_cfg, oidc: Default::default() };
+    let app = api::router(state.clone())
         .nest_service("/covers", ServeDir::new(covers))
         .fallback_service(ServeDir::new(web))
         // gzip : la synchro complète (2 Mo de JSON) en pèse dix fois moins ; les images ne sont pas recompressées.
+        .layer(axum::middleware::from_fn_with_state(state, api::guard_media))
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(tower_http::trace::TraceLayer::new_for_http());
     let addr = std::env::var("TRANCHE_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());

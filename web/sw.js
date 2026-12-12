@@ -1,19 +1,19 @@
 // Service worker : l'application et le lecteur de codes-barres sont gardés en cache pour marcher sans réseau.
 // L'API n'est jamais mise en cache (la copie du catalogue vit dans IndexedDB) ; les couvertures le sont.
 
-const VERSION = 'tranche-v49';
+const VERSION = 'tranche-v50';
 const SHELL = [
   '/',
   '/index.html',
-  '/style.css?v=49',
+  '/style.css?v=50',
   '/manifest.webmanifest',
-  // Modules versionnés (app.js les importe avec ?v=49) : jamais un app.js neuf avec un catalog.js ancien.
-  '/js/app.js?v=49',
-  '/js/store.js?v=49',
-  '/js/sync.js?v=49',
-  '/js/catalog.js?v=49',
-  '/js/scanner.js?v=49',
-  '/js/ean.js?v=49',
+  // Modules versionnés (app.js les importe avec ?v=50) : jamais un app.js neuf avec un catalog.js ancien.
+  '/js/app.js?v=50',
+  '/js/store.js?v=50',
+  '/js/sync.js?v=50',
+  '/js/catalog.js?v=50',
+  '/js/scanner.js?v=50',
+  '/js/ean.js?v=50',
   '/vendor/barcode-detector-ponyfill.js',
   '/vendor/zxing_reader.wasm',
   '/icons/icon.svg',
@@ -56,7 +56,9 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   // /partage/ : pages publiques servies par le serveur, jamais la coquille de l'application.
-  if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/') || url.pathname.startsWith('/partage/')) return;
+  // Pages servies par le serveur (connexion, invitation, retour OIDC, partage) : jamais la coquille de l'appli.
+  const server = ['/api/', '/partage/', '/login', '/logout', '/invitation/', '/auth/'];
+  if (e.request.method !== 'GET' || url.origin !== location.origin || server.some((p) => url.pathname.startsWith(p))) return;
 
   if (url.pathname.startsWith('/covers/') || url.pathname.startsWith('/vignettes/')) {
     e.respondWith(

@@ -73,6 +73,12 @@ pub fn merge(notice: Option<&bnf::Notice>, google: Option<&sources::Partial>, ol
             m.contributors = p.authors.iter().map(|a| (a.clone(), "auteur".to_string())).collect();
         }
     }
+    // Pas de notice BnF : le type se devine d'après Google (catégories, éditeur, pages), plutôt que « autre ».
+    if notice.is_none() {
+        if let Some(t) = google.and_then(type_from_google) {
+            m.put("book_type", Some(t.into()), "devine");
+        }
+    }
     // Une intégrale que la BnF décrit comme un tome (titre « Gideon Falls », n° 2) quand une autre source la nomme
     // « Intégrale Volume 2 » : ce n'est pas le tome 2. Rangée « Intégrale 2 », hors numérotation, sous le titre parlant.
     if let (Some(n), Some(s)) = (notice, m.series.as_mut()) {
@@ -97,6 +103,23 @@ pub fn merge(notice: Option<&bnf::Notice>, google: Option<&sources::Partial>, ol
 /// Le titre dit « intégrale » (accents et casse ignorés).
 pub fn says_integrale(t: &str) -> bool {
     db::name_key(t).split(' ').any(|w| w == "integrale")
+}
+
+/// Type d'après une fiche Google seule : album jeunesse (catégorie « Juvenile » ou éditeur jeunesse, mince),
+/// BD (« Comics & Graphic Novels »), roman (« Fiction »).
+pub fn type_from_google(g: &sources::Partial) -> Option<&'static str> {
+    let cats = g.categories.join(" ").to_lowercase();
+    let publisher = g.publisher.as_deref().unwrap_or("").to_lowercase();
+    let thin = g.pages.is_none_or(|p| p <= 80);
+    if thin && (cats.contains("juvenile") || youth_publisher(&publisher)) {
+        Some("jeunesse")
+    } else if cats.contains("comics") || cats.contains("graphic novel") {
+        Some("bd")
+    } else if cats.contains("fiction") && !cats.contains("nonfiction") {
+        Some("roman")
+    } else {
+        None
+    }
 }
 
 fn youth_publisher(p: &str) -> bool {
@@ -358,7 +381,9 @@ pub fn guess_unknown_types(conn: &Connection) -> Result<Vec<String>> {
         let publ = db::name_key(publisher.as_deref().unwrap_or(""));
         let has = |text: &str, list: &[&str]| list.iter().any(|w| format!(" {text} ").contains(&format!(" {w} ")));
         // Développement personnel, psychologie, vie pratique : un guide, pas un roman (le poche le faisait deviner).
-        let ty = if has(&col, SELF_HELP) || has(&publ, SELF_HELP_PUB) {
+        let ty = if current == "autre" && youth_publisher(publisher.as_deref().unwrap_or("").to_lowercase().as_str()) && pages.is_none_or(|p| p <= 80) {
+            "jeunesse"
+        } else if has(&col, SELF_HELP) || has(&publ, SELF_HELP_PUB) {
             "guide"
         } else if current == "roman" {
             continue; // un roman deviné ne change que pour un guide
@@ -1223,6 +1248,21 @@ mod tests {
         assert_eq!(guess_type(&n("Les Éditions Quelconques", 24, "b")), "jeunesse");
         assert_eq!(guess_type(&n("Gallimard-Jeunesse", 400, "c")), "livre_illustre");
         assert_eq!(guess_type(&n("Dargaud", 48, "m")), "bd");
+    }
+
+    #[test]
+    fn type_from_google_categories() {
+        let g = |cats: &[&str], publ: &str, pages: Option<i64>| sources::Partial {
+            categories: cats.iter().map(|c| c.to_string()).collect(),
+            publisher: Some(publ.into()),
+            pages,
+            ..Default::default()
+        };
+        assert_eq!(type_from_google(&g(&["Juvenile Fiction"], "Bayard", Some(18))), Some("jeunesse"));
+        assert_eq!(type_from_google(&g(&[], "Bayard Jeunesse", Some(24))), Some("jeunesse"));
+        assert_eq!(type_from_google(&g(&["Fiction"], "Pocket", Some(500))), Some("roman"));
+        assert_eq!(type_from_google(&g(&["Comics & Graphic Novels"], "Dargaud", Some(48))), Some("bd"));
+        assert_eq!(type_from_google(&g(&["Juvenile Nonfiction"], "Gallimard", Some(300))), None);
     }
 
     /// La BnF dit « Gideon Falls », tome 2 ; Google dit « Gideon Falls Intégrale Volume 2 » : c'est une intégrale.

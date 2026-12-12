@@ -1437,3 +1437,17 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 
 /* Carte d'un tome : la pastille « Lu » à droite, le numéro reste visible à gauche */
 .tile .pill.read { left: auto; right: 6px; }
+
+/* Profil : « Mes livres / Tout le foyer » */
+.who-seg button { white-space: nowrap; }
+.buy-who { margin: .2rem 0 .8rem; }
+
+/* Membres du foyer */
+.member-list { list-style: none; margin: .4rem 0 0; padding: 0; display: grid; gap: .5rem; }
+.member-list li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: .3rem .6rem; min-height: 44px; }
+.member-list .member-name { font-weight: 600; justify-self: start; text-align: left; }
+.member-list .member-role { justify-self: end; }
+.member-list .member-acct { grid-column: 2 / -1; font-size: .85rem; }
+.member-list .member-acct:empty { display: none; }
+.stats-who { margin: .2rem 0 .6rem; }
+.member-list select { font: inherit; padding: .3rem .4rem; border-radius: 8px; background: var(--surface); color: var(--fg); border: 1px solid var(--line); }

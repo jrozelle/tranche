@@ -119,7 +119,7 @@ pub fn page(c: &Connection, token: &str) -> Result<Option<(String, HashSet<Strin
         }
     };
     let line = |b: &Book, covers: &mut HashSet<String>| -> String {
-        let meta = [b.series.clone(), b.publisher.clone(), b.isbn.as_ref().map(|i| format!("EAN {i}")), b.price.map(euros)]
+        let meta = [b.series.clone(), b.publisher.clone(), b.isbn.as_ref().map(|i| format!("EAN\u{a0}{i}")), b.price.map(euros)]
             .into_iter()
             .flatten()
             .map(|x| esc(&x))

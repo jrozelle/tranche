@@ -198,7 +198,9 @@ fn parse_record(rec: roxmltree::Node) -> Notice {
     }
     if n.series.is_none() {
         if let (Some(t), Some(v)) = (sub(first("225"), 'a'), sub(first("225"), 'v')) {
-            if !publisher_collection(&t, &v) {
+            // Une collection (225) ne fait une série que si elle numérote vraiment ses livres (« 12 », pas « [3] »
+            // ni « coffret ») : sinon un simple livre d'une collection d'éditeur devenait une série suivie.
+            if !publisher_collection(&t, &v) && crate::db::is_regular_number(v.trim()) {
                 n.series = Some(SeriesRef { title: clean_title(t), number: Some(v), bnf_id: None });
             }
         }
