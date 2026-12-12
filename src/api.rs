@@ -1,6 +1,6 @@
 //! API HTTP : authentification par Authelia, synchronisation, opérations, recherche en ligne, export.
 
-use crate::{db, isbn, ocr, push, resolve, series, sources};
+use crate::{db, isbn, ocr, push, resolve, series, share, sources};
 use anyhow::{anyhow, bail, Result};
 use axum::{
     extract::{FromRequestParts, Path, Query, State},
@@ -92,6 +92,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/push/test", post(push_test))
         .route("/api/ocr", post(ocr_photo).layer(axum::extract::DefaultBodyLimit::max(12 << 20)))
         .route("/api/search", get(search_online))
+        .route("/api/share", post(share_create).delete(share_revoke))
+        // Seules adresses ouvertes sans connexion (exception dans Authelia) : pages partagées, en lecture seule.
+        .route("/partage/{token}", get(share_page))
+        .route("/partage/{token}/c/{name}", get(share_cover))
         .route(
             "/api/covers/{id}",
             get(cover_candidates).post(cover_from_url).put(cover_upload).layer(axum::extract::DefaultBodyLimit::max(12 << 20)),
@@ -1012,6 +1016,56 @@ async fn lookup(_auth: Auth, State(st): State<AppState>, Path(code): Path<String
         }
     }
     Ok(Json(json!({ "isbn13": isbn13, "edition_id": id })).into_response())
+}
+
+#[derive(Deserialize)]
+struct ShareReq {
+    kind: String,
+    target: String,
+}
+
+async fn share_create(auth: Auth, State(st): State<AppState>, Json(b): Json<ShareReq>) -> ApiResult<Json<Value>> {
+    let user = auth.user.clone();
+    let token = resolve::with_db(&st.db, move |c| share::create(c, &b.kind, &b.target, &user)).await?;
+    Ok(Json(json!({ "token": token, "url": format!("/partage/{token}") })))
+}
+
+#[derive(Deserialize)]
+struct ShareToken {
+    token: String,
+}
+
+async fn share_revoke(_auth: Auth, State(st): State<AppState>, Json(b): Json<ShareToken>) -> ApiResult<Json<Value>> {
+    resolve::with_db(&st.db, move |c| share::revoke(c, &b.token)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Page partagée : pas d'`Auth` ici, personne n'est connecté. Un lien inconnu ou retiré répond 404.
+async fn share_page(State(st): State<AppState>, Path(token): Path<String>) -> Response {
+    match resolve::with_db(&st.db, move |c| share::page(c, &token)).await {
+        Ok(Some((html, _))) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "<!DOCTYPE html><meta charset=utf-8><title>Lien retiré</title><p>Ce lien de partage n’existe pas ou a été retiré.").into_response(),
+        Err(e) => {
+            tracing::warn!("page partagée : {e:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Couverture d'une page partagée : seulement celles que la page affiche.
+async fn share_cover(State(st): State<AppState>, Path((token, name)): Path<(String, String)>) -> Response {
+    let allowed = match resolve::with_db(&st.db, move |c| share::page(c, &token)).await {
+        Ok(Some((_, covers))) => covers.contains(&name),
+        _ => false,
+    };
+    if !allowed {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let dir = st.resolver.covers_dir.clone();
+    match tokio::task::spawn_blocking(move || resolve::thumbnail(&dir, &name)).await {
+        Ok(Ok(Some(bytes))) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "public, max-age=86400")], bytes).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// Photo d'une couverture ou d'une tranche : le texte lu, à chercher ensuite (catalogue local, puis en ligne).

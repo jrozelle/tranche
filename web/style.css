@@ -1382,7 +1382,8 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .buy-wishes { margin: 0 0 1.4rem; }
 .buy-wishes h3 { margin-top: 0; }
 .wish-group h4 { display: flex; align-items: center; gap: .5rem; margin: .8rem 0 .4rem; }
-.wish-group h4 .link { margin-left: auto; font-size: .85rem; }
+.wish-group h4 .link { font-size: .85rem; }
+.wish-group h4 .link:first-of-type { margin-left: auto; }
 
 /* Statistiques : barres d'une seule série, valeurs écrites, grille et axes absents */
 .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem 2rem; }
@@ -1400,3 +1401,6 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .mc-b { display: block; width: 70%; margin: 0 auto; min-height: 0; border-radius: 4px 4px 0 0; background: var(--accent); align-self: end; }
 .mc-l { font-size: .68rem; color: var(--muted); padding-top: 3px; white-space: nowrap; }
 .mc:hover .mc-n, .mc:hover .mc-l { color: var(--fg); }
+
+.share-url input { width: 100%; font-size: .9rem; padding: .6rem; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+.link.danger { color: var(--missing); }

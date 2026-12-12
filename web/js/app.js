@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=45';
-import * as sync from './sync.js?v=45';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=45';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=45';
+import * as store from './store.js?v=46';
+import * as sync from './sync.js?v=46';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=46';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=46';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -2328,6 +2328,7 @@ function renderSeriesPage(seriesId) {
       ${unverified.length ? `<button role="menuitem" data-a="assoc">Confirmer les codes-barres (${unverified.length})</button>` : ''}
       ${missing.length ? `<button role="menuitem" data-a="check">Cocher des tomes que j’ai</button>` : ''}
       <button role="menuitem" data-a="announce">Ajouter un tome annoncé…</button>
+      <button role="menuitem" data-a="share">Partager la série…</button>
       ${holder ? `<button role="menuitem" data-place-first>Préciser les tomes de « ${h(holder.ed.title)} »</button>` : ''}
       <button role="menuitem" data-a="settings">Réglages de la série</button>
       <button role="menuitem" data-a="merge">Fusionner avec une autre série…</button>
@@ -2408,6 +2409,7 @@ function renderSeriesPage(seriesId) {
     if (a === 'assoc') return startAssoc(unverified.map((c) => c.id), `serie:${seriesId}`);
     if (a === 'merge') return openMergeSheet(s);
     if (a === 'announce') return openAnnounceSheet(s);
+    if (a === 'share') return openShareSheet('serie', s.id, s.name);
     if (a === 'delete') {
       if (!confirm(`Supprimer la série « ${s.name} » ? Aucun livre de la bibliothèque n’y est rangé.`)) return;
       await sync.queue({ kind: 'delete_series', series_id: s.id });
@@ -2777,6 +2779,7 @@ function renderBookPage(editionId) {
       ${me && !mine && users.length > 1 ? '<button role="menuitem" data-act="wish-for">Envie de…</button>' : ''}
       ${me && users.length > 1 ? '<button role="menuitem" data-act="read-by">Lu par…</button>' : ''}
       <button role="menuitem" data-act="cover">Changer la couverture</button>
+      <button role="menuitem" data-act="share">Partager la fiche…</button>
       ${entry ? `<button role="menuitem" data-act="editions">Autres éditions de ce tome (${others})</button>` : ''}
       ${mineUnverified && ed.isbn13 ? `<button role="menuitem" data-act="confirm-ed" title="À comparer au dos du livre">C’est bien celle-ci : ${h([publisher, year].filter(Boolean).join(' '))}${publisher || year ? ', ' : ''}EAN …${h(ed.isbn13.slice(-4))}</button>` : ''}
       ${mine && entries.length ? `<button role="menuitem" data-act="place">Changer le numéro de tome</button>` : ''}
@@ -2858,6 +2861,7 @@ function renderBookPage(editionId) {
     if (e.target.closest('[data-act=edit]')) return openEditBook(ed.id);
     if (e.target.closest('[data-act=cover]')) return openCoverSheet(ed);
     if (e.target.closest('[data-act=read-by]')) return openReadBySheet(ed);
+    if (e.target.closest('[data-act=share]')) return openShareSheet('livre', ed.id, displayTitle(ed));
     if (e.target.closest('[data-act=wish]')) return setWish(ed, !cat.wishByEdition.get(ed.id)?.has(me));
     if (e.target.closest('[data-act=wish-for]')) return openWishForSheet(ed);
     if (e.target.closest('[data-act=lend]')) return openLendSheet(ed, copies.filter((c) => !cat.loans.has(c.id)));
@@ -3482,7 +3486,7 @@ function renderBuy() {
     : `<button class="btn" data-a="copy">Copier la liste</button>${navigator.share ? '<button class="btn" data-a="share">Partager</button>' : ''}`;
   const wishes = openWishes();
   const wishHtml = wishes.size
-    ? `<section class="buy-wishes"><h3>Envies</h3>${[...wishes].map(([u, items]) => `<div class="wish-group"><h4>${ownerBadge(u)} ${h(ownerName(u))} <span class="sub">${items.length}</span><button class="link" data-share-wishes="${h(u)}">${navigator.share ? 'Envoyer' : 'Copier'} la liste</button></h4>
+    ? `<section class="buy-wishes"><h3>Envies</h3>${[...wishes].map(([u, items]) => `<div class="wish-group"><h4>${ownerBadge(u)} ${h(ownerName(u))} <span class="sub">${items.length}</span><button class="link" data-share-wishes="${h(u)}">${navigator.share ? 'Envoyer' : 'Copier'} en texte</button><button class="link" data-share-link="${h(u)}">Lien</button></h4>
         <ul class="list">${items.map(({ ed }) => `<li data-edition="${h(ed.id)}">${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${[cat.publisherOf(ed), ed.current_price_cents > 0 ? euros(ed.current_price_cents) : ed.price_cents > 0 ? euros(ed.price_cents) : ''].filter(Boolean).map(h).join(' · ')}</div></div></li>`).join('')}</ul></div>`).join('')}</section>`
     : '';
   el.innerHTML = `<div class="buy">
@@ -3547,6 +3551,8 @@ function renderBuy() {
       }
       return;
     }
+    const sl = e.target.closest('[data-share-link]')?.dataset.shareLink;
+    if (sl) return openShareSheet('envies', sl, `Envies de ${ownerName(sl)}`);
     const sw = e.target.closest('[data-share-wishes]')?.dataset.shareWishes;
     if (sw) {
       const text = wishText(sw, wishes.get(sw) ?? []);
@@ -3832,6 +3838,41 @@ function wishText(user, items) {
     return [displayTitle(ed), s && !displayTitle(ed).startsWith(s.name) && `${s.name}${/^\d/.test(en.number ?? '') ? ` T.${en.number}` : ''}`, cat.publisherOf(ed), ed.isbn13 && `EAN ${ed.isbn13}`, p > 0 && euros(p)].filter(Boolean).join(' · ');
   });
   return [`Envies de ${ownerName(user)}`, ...lines.map((l) => `- ${l}`)].join('\n');
+}
+
+// --- Liens de partage publics (lecture seule) ---
+
+/** Crée (ou retrouve) le lien public d'une liste d'envies, d'une fiche ou d'une série, et propose de l'envoyer. */
+async function openShareSheet(kind, target, label) {
+  if (!sync.state.online) return toast('Hors ligne : le lien se crée sur le serveur.');
+  let url;
+  try {
+    const r = await (await sync.api('/api/share', { method: 'POST', body: JSON.stringify({ kind, target }) })).json();
+    url = new URL(r.url, location.origin).href;
+    openSheet(`<h2>Partager</h2><p class="sub">${h(label)} : une page en lecture seule, ouverte à qui a le lien, sans connexion. Elle ne montre ni propriétaires ni prix payés.</p>
+      <p class="share-url"><input readonly value="${h(url)}" aria-label="Lien de partage"></p>
+      <div class="actions">${navigator.share ? '<button class="btn primary" data-act="send">Envoyer</button>' : ''}<button class="btn${navigator.share ? '' : ' primary'}" data-act="copy">Copier</button><a class="btn" href="${h(url)}" target="_blank" rel="noopener">Ouvrir</a></div>
+      <p><button class="link danger" data-act="revoke">Retirer ce lien</button> <span class="sub">(il cessera de marcher ; un nouveau partage en crée un autre)</span></p>`);
+    $('#sheet').onclick = async (e) => {
+      const a = e.target.closest('[data-act]')?.dataset.act;
+      try {
+        if (a === 'send') await navigator.share({ title: label, url });
+        if (a === 'copy') {
+          await navigator.clipboard.writeText(url);
+          toast('Lien copié');
+        }
+        if (a === 'revoke') {
+          await sync.api('/api/share', { method: 'DELETE', body: JSON.stringify({ token: r.token }) });
+          closeSheet();
+          toast('Lien retiré');
+        }
+      } catch {
+        /* partage annulé */
+      }
+    };
+  } catch (err) {
+    toast(`Partage impossible : ${h(err.message)}`);
+  }
 }
 
 // --- Prêts ---

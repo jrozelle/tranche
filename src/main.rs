@@ -10,6 +10,7 @@ mod ocr;
 mod push;
 mod resolve;
 mod series;
+mod share;
 mod sources;
 mod wikidata;
 
