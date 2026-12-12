@@ -1536,3 +1536,10 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .oinfo-desc p { white-space: pre-line; }
 .v-read-plain { color: var(--ok); font-weight: 600; }
 .back-link { margin: 0 0 .4rem; min-height: 44px; }
+
+/* À acheter : le cœur d'envie, à côté du panier */
+.wish-chk { display: grid; place-items: center; width: 44px; height: 44px; flex: none; border: 0; background: none; color: var(--faint); cursor: pointer; padding: 0; margin-left: -.4rem; }
+.wish-chk .ic { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; }
+.wish-chk.on { color: #e24d8b; }
+.wish-chk.on .ic { fill: currentColor; }
+.buy .list li.soon, .buy .more-li { padding-left: 82px !important; }
