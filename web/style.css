@@ -1342,7 +1342,12 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 /* Collection : détail des valeurs */
 .vals { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: .95rem; }
 .vals caption { text-align: left; padding-bottom: 4px; color: var(--muted); font-size: .75rem; text-transform: uppercase; letter-spacing: .08em; }
-.vals th { text-align: left; font-weight: normal; padding: 5px 0; white-space: nowrap; }
-.vals td.sub { white-space: normal; font-size: .85rem; }
+.vals th { text-align: left; font-weight: normal; padding: 6px 0; }
+.vals th .vl { display: block; white-space: nowrap; }
+.vals th .sub { display: block; font-size: .82rem; }
+.vals td { vertical-align: top; }
 .vals td { padding: 5px 0 5px 12px; text-align: right; white-space: nowrap; }
 .vals tr + tr :is(th, td) { border-top: 1px solid var(--line, rgb(255 255 255 / .08)); }
+.vals tr[data-val] { cursor: pointer; }
+.vals tr[data-val]:hover th, .vals tr[data-val]:focus-visible th { color: var(--accent); }
+.vals .chev { color: var(--muted); }

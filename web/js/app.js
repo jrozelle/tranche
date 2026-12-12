@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=39';
-import * as sync from './sync.js?v=39';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=39';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=39';
+import * as store from './store.js?v=40';
+import * as sync from './sync.js?v=40';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=40';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=40';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -3504,6 +3504,56 @@ function renderBuy() {
 }
 
 
+// --- Valeurs : valeur à neuf (prix éditeur) par personne, par type, et l'un dans l'autre ---
+
+const VAL_KEYS = {
+  all: () => 'all',
+  owner: (c) => c.owner,
+  type: (c) => cat.editions.get(c.edition_id)?.book_type ?? 'autre',
+};
+const valLabel = (dim, k) => (dim === 'owner' ? `${ownerBadge(k)} ${h(ownerName(k))}` : h(TYPES[k] ?? k));
+
+/** [clé, { cents, n, none }] triés par valeur ; les livres sans prix sont comptés à part (none). */
+function valueBy(dim, copies) {
+  const m = new Map();
+  for (const c of copies) {
+    const k = VAL_KEYS[dim](c);
+    const r = m.get(k) ?? m.set(k, { cents: 0, n: 0, none: 0 }).get(k);
+    const p = cat.editions.get(c.edition_id)?.price_cents;
+    r.n++;
+    if (p == null) r.none++;
+    else r.cents += p;
+  }
+  return [...m].sort((a, b) => b[1].cents - a[1].cents);
+}
+
+/** Prix moyen des livres dont on connaît le prix. */
+const avgOf = (r) => (r && r.n > r.none ? Math.round(r.cents / (r.n - r.none)) : 0);
+
+/** Tableau d'une dimension ; une ligne se touche pour le détail dans l'autre dimension (sauf `flat`). */
+function valueTable(title, dim, copies, flat = false) {
+  const rows = valueBy(dim, copies);
+  if (rows.length < 2 && !flat) return '';
+  return `<table class="vals"><caption class="cap">${title}</caption><tbody>${rows.map(([k, r]) => `<tr${flat ? '' : ` data-val="${dim}:${h(k)}" tabindex="0" role="button" aria-label="Détail : ${h(dim === 'owner' ? ownerName(k) : TYPES[k] ?? k)}"`}>
+      <th scope="row"><span class="vl">${valLabel(dim, k)}${flat ? '' : ' <span class="chev" aria-hidden="true">›</span>'}</span>
+        <span class="sub">${[`${r.n} livre${r.n > 1 ? 's' : ''}`, avgOf(r) && `moy. ${euros(avgOf(r))}`, r.none && `${r.none} sans prix`].filter(Boolean).join(' · ')}</span></th>
+      <td><b>${euros(r.cents)}</b></td></tr>`).join('')}</tbody></table>`;
+}
+
+/** Une personne : sa valeur par type ; un type : sa valeur par personne. */
+function openValueSheet(key) {
+  const [dim, k] = [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)];
+  const copies = cat.copies.filter((c) => VAL_KEYS[dim](c) === k);
+  const r = valueBy('all', copies)[0]?.[1];
+  const other = dim === 'owner' ? 'type' : 'owner';
+  openSheet(`<h2>${valLabel(dim, k)}</h2>
+    <p>Valeur à neuf <b>${euros(r?.cents ?? 0)}</b> <span class="sub">· ${r?.n ?? 0} livre${r?.n > 1 ? 's' : ''}${r?.none ? `, ${r.none} sans prix` : ''}</span></p>
+    ${avgOf(r) ? `<p>Prix moyen <b>${euros(avgOf(r))}</b></p>` : ''}
+    ${valueTable(other === 'type' ? 'Par type' : 'Par personne', other, copies, true)}
+    <div class="actions"><button class="btn" data-act="close">Fermer</button></div>`);
+  $('#sheet').onclick = (e) => e.target.closest('[data-act=close]') && closeSheet();
+}
+
 // --- Collection (résumé, à faire, valeurs, export, synchro) ---
 
 function renderCollection() {
@@ -3521,23 +3571,8 @@ function renderCollection() {
   }
   // Valeur à neuf : l'édition de référence de chaque tome (pas un tirage de luxe d'une autre édition).
   const value = cat.copies.reduce((a, c) => a + (cat.editions.get(c.edition_id)?.price_cents ?? 0), 0);
+  const VAL_ALL = valueBy('all', cat.copies)[0]?.[1];
   const noPrice = cat.copies.filter((c) => cat.editions.get(c.edition_id)?.price_cents == null).length;
-  // Détail de la valeur à neuf : par personne, par type ; les livres sans prix sont comptés à part.
-  const valueBy = (key) => {
-    const m = new Map();
-    for (const c of cat.copies) {
-      const k = key(c);
-      const r = m.get(k) ?? m.set(k, { cents: 0, n: 0, none: 0 }).get(k);
-      const p = cat.editions.get(c.edition_id)?.price_cents;
-      r.n++;
-      if (p == null) r.none++;
-      else r.cents += p;
-    }
-    return [...m].sort((a, b) => b[1].cents - a[1].cents);
-  };
-  const valueTable = (title, rows, label) => rows.length > 1
-    ? `<table class="vals"><caption class="cap">${title}</caption><tbody>${rows.map(([k, r]) => `<tr><th scope="row">${label(k)}</th><td class="sub">${r.n} livre${r.n > 1 ? 's' : ''}${r.none ? `, ${r.none} sans prix` : ''}</td><td><b>${euros(r.cents)}</b></td></tr>`).join('')}</tbody></table>`
-    : '';
   const spent = cat.copies.reduce((a, c) => a + (c.purchase_price_cents ?? 0), 0);
   const estimated = cat.copies.reduce((a, c) => a + (c.estimated_value_cents ?? 0), 0);
   // Les tâches de la personne connectée ; celles des autres membres du foyer tiennent en une ligne grise.
@@ -3564,8 +3599,9 @@ function renderCollection() {
     <section class="panel">
       <h3>Valeurs</h3>
       <p>Valeur à neuf <span class="sub">(prix éditeur)</span> <b>${euros(value)}</b>${noPrice ? ` <span class="sub">· ${noPrice} livre${noPrice > 1 ? 's' : ''} sans prix connu</span>` : ''}</p>
-      ${valueTable('Par personne', valueBy((c) => c.owner), (o) => `${ownerBadge(o)} ${h(ownerName(o))}`)}
-      ${valueTable('Par type', valueBy((c) => cat.editions.get(c.edition_id)?.book_type ?? 'autre'), (t) => h(TYPES[t] ?? t))}
+      ${avgOf(VAL_ALL) ? `<p>Prix moyen <b>${euros(avgOf(VAL_ALL))}</b></p>` : ''}
+      ${valueTable('Par personne', 'owner', cat.copies)}
+      ${valueTable('Par type', 'type', cat.copies)}
       ${spent ? `<p>Dépensé <b>${euros(spent)}</b></p>` : ''}
       ${estimated ? `<p>Valeur estimée <b>${euros(estimated)}</b></p>` : ''}
     </section>
@@ -3595,6 +3631,8 @@ function renderCollection() {
     </section>
     </div>`;
   $('#go-assoc')?.addEventListener('click', openConfirmSheet);
+  for (const tr of $$('.vals [data-val]', el)) tr.addEventListener('click', () => openValueSheet(tr.dataset.val));
+  for (const tr of $$('.vals [data-val]', el)) tr.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), openValueSheet(tr.dataset.val)));
   $('#go-journal')?.addEventListener('click', () => openJournal());
   $('#keep-covers')?.addEventListener('click', keepCoversOffline);
   $('#go-drafts')?.addEventListener('click', () => {
