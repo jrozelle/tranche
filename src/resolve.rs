@@ -342,6 +342,33 @@ pub fn align_type(conn: &Connection, edition_id: &str) -> Result<bool> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    // Les types sûrs de la série (corrigés à la main ou donnés par une source) font loi quand l'un domine : un seul
+    // tome corrigé à la main suffit si rien de sûr ne le contredit.
+    let trusted: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT o.book_type, count(DISTINCT o.id) FROM series_entry_edition l
+               JOIN series_entry e ON e.id = l.entry_id AND e.deleted_at IS NULL
+               JOIN series_entry e2 ON e2.series_id = e.series_id AND e2.deleted_at IS NULL
+               JOIN series_entry_edition l2 ON l2.entry_id = e2.id AND l2.deleted_at IS NULL
+               JOIN edition o ON o.id = l2.edition_id AND o.deleted_at IS NULL AND o.id <> ?1 AND o.book_type <> 'autre'
+              WHERE l.edition_id = ?1 AND l.deleted_at IS NULL
+                AND (COALESCE(json_extract(o.sources, '$.book_type'), 'devine') <> 'devine' OR EXISTS (SELECT 1 FROM json_each(o.locked) WHERE value = 'book_type'))
+              GROUP BY o.book_type ORDER BY 2 DESC",
+        )?
+        .query_map([edition_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let dominant = match trusted.as_slice() {
+        [(t, _)] => Some(t.clone()),
+        [(t, a), (_, b), ..] if a > b => Some(t.clone()),
+        _ => None,
+    };
+    if let Some(ty) = dominant {
+        if ty == current {
+            return Ok(false);
+        }
+        conn.execute("UPDATE edition SET book_type = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![edition_id, ty, db::now_ms()])?;
+        return Ok(true);
+    }
     let Some((ty, n, all)) = top else { return Ok(false) };
     if ty == current || n < 2 || n * 2 <= all {
         return Ok(false);
@@ -350,52 +377,126 @@ pub fn align_type(conn: &Connection, edition_id: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Livres de type inconnu (« autre », aucune source n'a donné de type) hors série : la collection ou l'éditeur
-/// le disent souvent. Une collection « roman », « policier », « thriller »… ou un poche d'au moins 150 pages est un
-/// roman ; un éditeur de beaux livres (Taschen, Rizzoli…) fait un beau livre, de photographie un livre photo ;
-/// une collection de développement personnel ou de psychologie un guide (aussi pour un roman seulement deviné).
-/// Renvoie les titres typés.
+/// Ce que disent d'un livre sa collection, son format, son éditeur et son résumé (fiches des libraires) :
+/// des signaux plus sûrs que la mention « ill. » de la BnF, qui marque aussi les romans à cartes et les manga.
+pub struct Signals<'a> {
+    pub title: &'a str,
+    pub collection: Option<&'a str>,
+    pub publisher: Option<&'a str>,
+    pub pages: Option<i64>,
+    pub dimensions: Option<&'a str>,
+    pub description: Option<&'a str>,
+}
+
+/// Hauteur en centimètres : le plus grand des deux premiers nombres des dimensions (« 18 x 11,5 x 1,5 cm » → 18 ;
+/// l'épaisseur arrive parfois en tête : « 2,8 x 21,7 x 2,2 cm » → 21,7).
+fn height_cm(d: &str) -> Option<f64> {
+    d.split(['x', '×'])
+        .take(2)
+        .filter_map(|part| part.trim().trim_end_matches("cm").trim().replace(',', ".").parse::<f64>().ok())
+        .filter(|h| *h > 5.0 && *h < 80.0)
+        .reduce(f64::max)
+}
+
+/// Type d'après ces signaux, du plus sûr au moins sûr ; None quand rien ne tranche.
+pub fn type_from_signals(s: &Signals) -> Option<&'static str> {
+    let key = |t: Option<&str>| format!(" {} ", db::name_key(t.unwrap_or("")));
+    let (col, publ, title, desc) = (key(s.collection), key(s.publisher), key(Some(s.title)), key(s.description));
+    let has = |text: &str, words: &[&str]| words.iter().any(|w| text.contains(&format!(" {w} ")));
+    let height = s.dimensions.and_then(height_cm);
+    const MANGA: &[&str] = &["manga", "mangas", "shonen", "shounen", "seinen", "shojo", "shoujo", "josei", "kodomo", "manhwa"];
+    const MANGA_PUB: &[&str] = &["kana", "ki oon", "pika", "kurokawa", "glenat manga", "akata", "kaze", "doki doki", "naban", "kioon"];
+    const COMICS: &[&str] = &["comics", "marvel", "dc", "contrebande", "urban", "panini"];
+    const BD: &[&str] = &["bd", "bande dessinee", "bandes dessinees", "roman graphique", "romans graphiques"];
+    const BD_HOUSE: &[&str] = &[
+        "dargaud", "dupuis", "lombard", "casterman", "delcourt", "glenat", "soleil", "ankama", "futuropolis", "bamboo", "vents d ouest",
+        "humanoides", "rue de sevres", "grand angle", "kennes", "fluide glacial", "le lombard", "dargaud benelux", "les arenes bd", "steinkis",
+    ];
+    const NOVEL: &[&str] = &["roman", "romans", "policier", "policiers", "thriller", "thrillers", "polar", "polars", "suspense", "science fiction", "fantasy"];
+    const GUIDE: &[&str] = &["guide", "guides", "developpement personnel", "psychologie", "vie pratique", "bien etre", "pratique", "sante", "cuisine", "jeux", "enigmes", "quiz"];
+    const PHOTO: &[&str] = &["photographie", "photographies", "photo"];
+    if has(&col, MANGA) || has(&publ, MANGA_PUB) || has(&desc, &["manga", "manhwa"]) {
+        return Some("manga");
+    }
+    if has(&col, COMICS) || has(&publ, &["marvel", "dc comics", "urban comics", "panini comics", "hicomics", "komics initiative"]) {
+        return Some("comics");
+    }
+    if has(&col, BD) || has(&desc, &["bande dessinee", "roman graphique"]) {
+        return Some("bd");
+    }
+    // Grand format d'un éditeur de BD : un album (même épais).
+    if has(&publ, BD_HOUSE) && height.is_some_and(|h| h >= 21.0) && s.pages.is_none_or(|p| p <= 330) {
+        return Some("bd");
+    }
+    if has(&col, PHOTO) {
+        return Some("photo");
+    }
+    if has(&col, GUIDE) || has(&publ, &["jouvence", "leduc", "jeux"]) || has(&title, &["enigmes", "quiz", "recettes"]) {
+        return Some("guide");
+    }
+    if has(&col, NOVEL) {
+        return Some("roman");
+    }
+    // Très grand format hors BD : un beau livre (automobile, art, voyage).
+    if has(&publ, &["aperture", "steidl", "delpire", "xavier barral", "kehrer", "mack"]) {
+        return Some("photo");
+    }
+    // Très grand format et épais (un album de BD de 30 cm n'a que 50 à 60 pages).
+    if has(&publ, &["taschen", "rizzoli", "phaidon", "assouline", "thames", "chene"])
+        || (height.is_some_and(|h| h >= 28.0) && s.pages.is_some_and(|p| p >= 120) && !has(&publ, BD_HOUSE))
+    {
+        return Some("beau_livre");
+    }
+    // Essai, document, humour en poche : pas un livre illustré, mais pas un roman non plus.
+    if has(&col, &["essai", "essais", "docs", "document", "documents", "recits", "humour"]) {
+        return Some("autre");
+    }
+    None
+}
+
+/// Livres au type seulement deviné (ou inconnu) : la collection, le format, l'éditeur ou le résumé le disent
+/// souvent mieux (voir `type_from_signals`). Un roman deviné ne devient pas pour autant un beau livre ; un type
+/// donné par une source ou corrigé à la main ne bouge jamais. Renvoie les titres retypés.
 pub fn guess_unknown_types(conn: &Connection) -> Result<Vec<String>> {
-    let eds: Vec<(String, String, Option<String>, Option<String>, Option<i64>, String, String)> = conn
+    type Row = (String, String, Option<String>, Option<String>, Option<i64>, String, String, Option<String>, Option<String>, Option<String>);
+    let eds: Vec<Row> = conn
         .prepare(
-            "SELECT e.id, e.title, e.collection, e.publisher, e.pages, e.locked, e.book_type FROM edition e
+            "SELECT e.id, e.title, e.collection, e.publisher, e.pages, e.locked, e.book_type, e.dimensions, e.description,
+                    json_extract(e.sources, '$.book_type')
+               FROM edition e
               WHERE e.deleted_at IS NULL
-                AND ((e.book_type = 'autre' AND json_extract(e.sources, '$.book_type') IS NULL)
-                     OR (e.book_type = 'roman' AND json_extract(e.sources, '$.book_type') = 'devine'))
+                AND (json_extract(e.sources, '$.book_type') = 'devine'
+                     OR (e.book_type = 'autre' AND json_extract(e.sources, '$.book_type') IS NULL))
                 AND EXISTS (SELECT 1 FROM copy k WHERE k.edition_id = e.id AND k.deleted_at IS NULL)",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    const NOVEL: &[&str] = &["roman", "romans", "policier", "policiers", "thriller", "thrillers", "polar", "polars", "noir", "suspense", "science fiction", "fantasy", "litterature"];
     const POCHE: &[&str] = &["pocket", "presse pocket", "presses pocket", "livre de poche", "le livre de poche", "lgf", "j ai lu", "folio", "points", "10 18", "babel"];
-    const ART: &[&str] = &["taschen", "rizzoli", "phaidon", "assouline", "thames", "chene"];
-    const PHOTO: &[&str] = &["aperture", "steidl", "delpire", "xavier barral", "kehrer", "mack"];
-    const SELF_HELP: &[&str] = &["developpement personnel", "psychologie", "vie pratique", "bien etre", "pratique"];
-    const SELF_HELP_PUB: &[&str] = &["jouvence", "leduc"];
     let mut done = Vec::new();
-    for (id, title, collection, publisher, pages, locked, current) in eds {
+    for (id, title, collection, publisher, pages, locked, current, dimensions, description, _src) in eds {
         if serde_json::from_str::<Vec<String>>(&locked).unwrap_or_default().iter().any(|f| f == "book_type") {
             continue;
         }
-        let col = db::name_key(collection.as_deref().unwrap_or(""));
-        let publ = db::name_key(publisher.as_deref().unwrap_or(""));
-        let has = |text: &str, list: &[&str]| list.iter().any(|w| format!(" {text} ").contains(&format!(" {w} ")));
-        // Développement personnel, psychologie, vie pratique : un guide, pas un roman (le poche le faisait deviner).
-        let ty = if current == "autre" && youth_publisher(publisher.as_deref().unwrap_or("").to_lowercase().as_str()) && pages.is_none_or(|p| p <= 80) {
-            "jeunesse"
-        } else if has(&col, SELF_HELP) || has(&publ, SELF_HELP_PUB) {
-            "guide"
-        } else if current == "roman" {
-            continue; // un roman deviné ne change que pour un guide
-        } else if has(&col, NOVEL) || ((has(&col, POCHE) || has(&publ, POCHE)) && pages.is_some_and(|p| p >= 150)) {
-            "roman"
-        } else if has(&publ, PHOTO) {
-            "photo"
-        } else if has(&publ, ART) {
-            "beau_livre"
-        } else {
-            continue;
+        let sig = Signals {
+            title: &title,
+            collection: collection.as_deref(),
+            publisher: publisher.as_deref(),
+            pages,
+            dimensions: dimensions.as_deref(),
+            description: description.as_deref(),
         };
+        let publ = format!(" {} ", db::name_key(publisher.as_deref().unwrap_or("")));
+        let poche = POCHE.iter().any(|w| publ.contains(&format!(" {w} ")));
+        let ty = if current == "autre" && youth_publisher(publisher.as_deref().unwrap_or("").to_lowercase().as_str()) && pages.is_none_or(|p| p <= 80) {
+            Some("jeunesse")
+        } else {
+            type_from_signals(&sig).or_else(|| (current == "autre" && poche && pages.is_some_and(|p| p >= 150)).then_some("roman"))
+        };
+        let Some(ty) = ty else { continue };
+        // Un roman deviné ne change que pour un type franc (manga, BD, comics, guide, photo).
+        if ty == current || (current == "roman" && matches!(ty, "beau_livre" | "roman")) {
+            continue;
+        }
         conn.execute("UPDATE edition SET book_type = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![id, ty, db::now_ms()])?;
         done.push(title);
     }
@@ -1506,6 +1607,29 @@ mod tests {
     }
 
     #[test]
+    fn type_signals() {
+        let t = |col: Option<&str>, publ: &str, pages: i64, dim: &str, desc: &str| {
+            type_from_signals(&Signals { title: "x", collection: col, publisher: Some(publ), pages: Some(pages), dimensions: Some(dim), description: Some(desc) })
+        };
+        assert_eq!(t(Some("Shônen"), "Glénat", 185, "18 x 11,5 x 1,5 cm", ""), Some("manga"));
+        assert_eq!(t(None, "Glénat", 185, "18 x 11,5 cm", "« Bleach » est un manga d'action"), Some("manga"));
+        assert_eq!(t(Some("Contrebande"), "Delcourt", 137, "26 x 17,1 x 1,8 cm", ""), Some("comics"));
+        assert_eq!(t(Some("PAN.MARVEL LUXE"), "Marvel France", 296, "29 x 19 cm", ""), Some("comics"));
+        assert_eq!(t(Some("BD ado-adultes"), "Casterman", 180, "26,9 x 19,1 cm", ""), Some("bd"));
+        assert_eq!(t(Some("Label 619"), "Ankama", 267, "32 x 24,2 x 2,8 cm", ""), Some("bd"));
+        assert_eq!(t(None, "Dargaud Benelux", 124, "30 x 23 x 2 cm", ""), Some("bd"));
+        assert_eq!(t(Some("Textuel - Photographie"), "Textuel", 143, "29,9 x 27,9 cm", ""), Some("photo"));
+        assert_eq!(t(Some("Santé - Développement"), "Marabout", 219, "22,9 x 18,5 cm", ""), Some("guide"));
+        assert_eq!(t(Some("Pocket. Roman"), "Pocket", 601, "18 x 11 x 2,7 cm", ""), Some("roman"));
+        assert_eq!(t(None, "ETAI", 224, "31 x 25,3 x 3,6 cm", ""), Some("beau_livre"));
+        assert_eq!(t(Some("BLAKE ET MORTIM"), "Editions Blake et Mortimer", 56, "31 x 23,5 x 1,1 cm", ""), None, "album grand format");
+        assert_eq!(t(None, "le Lombard", 64, "2,8 x 21,7 x 2,2 cm", ""), Some("bd"), "épaisseur en tête");
+        assert_eq!(t(Some("GUIDE PLEIN AIR"), "Michelin", 200, "21,4 x 14 cm", ""), Some("guide"));
+        assert_eq!(t(Some("Docs/récits/essais"), "Pocket", 157, "18,1 x 12,1 cm", ""), Some("autre"));
+        assert_eq!(t(Some("Tolkien"), "Christian Bourgois éditeur", 356, "22,7 x 15,2 x 4 cm", ""), None);
+    }
+
+    #[test]
     fn unknown_type_from_collection() {
         let c = db::open(std::path::Path::new(":memory:")).unwrap();
         let mk = |t: &str, col: Option<&str>, publ: Option<&str>, pages: Option<i64>| {
@@ -1523,7 +1647,7 @@ mod tests {
         c.execute("UPDATE edition SET book_type = 'roman', sources = '{\"book_type\":\"devine\"}' WHERE id = ?1", [&amis]).unwrap();
         let mut got = guess_unknown_types(&c).unwrap();
         got.sort();
-        assert_eq!(got, vec!["Se faire des amis", "Un petit livre", "Un poche", "Un polar", "Une maison"]);
+        assert_eq!(got, vec!["Se faire des amis", "Un petit livre", "Un poche", "Un polar", "Une maison", "Une énigme"]);
         let ty: String = c.query_row("SELECT book_type FROM edition WHERE id = ?1", [&amis], |r| r.get(0)).unwrap();
         assert_eq!(ty, "guide");
         assert!(guess_unknown_types(&c).unwrap().is_empty(), "stable");

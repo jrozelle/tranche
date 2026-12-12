@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=50';
-import * as sync from './sync.js?v=50';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=50';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=50';
+import * as store from './store.js?v=51';
+import * as sync from './sync.js?v=51';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=51';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=51';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -4369,6 +4369,15 @@ function renderCollection() {
   const todo = todoCounts();
   const unplaced = unplacedBooks().filter(({ ed }) => !me || cat.copiesOf(ed.id).some((c) => c.owner === me));
   const others = users.map((u) => u.name).filter((o) => o !== me).map((o) => ({ o, t: todoCounts(o) })).filter(({ t }) => t.unverified || t.unplaced);
+  // Contrôle de cohérence : une série dont les livres possédés n'ont pas tous le même type (« autre » mis à part).
+  const mixed = cat.ownedSeries().map((s) => {
+    const n = new Map();
+    for (const e of cat.entriesBySeries.get(s.id) ?? []) for (const id of cat.linksByEntry.get(e.id) ?? []) {
+      const t = cat.editions.get(id)?.book_type;
+      if (t && t !== 'autre' && cat.copies.some((c) => c.edition_id === id)) n.set(t, (n.get(t) ?? 0) + 1);
+    }
+    return n.size > 1 ? { s, types: [...n].sort((a, b) => b[1] - a[1]) } : null;
+  }).filter(Boolean);
   const drafts = new Set(cat.copies.filter((c) => !me || c.owner === me).map((c) => c.edition_id).filter((id) => PROVISIONAL.test(cat.editions.get(id)?.title ?? ''))).size;
   const noCover = new Set(cat.copies.map((c) => c.edition_id).filter((id) => !cat.coverOf(cat.editions.get(id)))).size;
   const ago = st.lastSync ? Math.round((Date.now() - st.lastSync) / 60000) : null;
@@ -4386,10 +4395,12 @@ function renderCollection() {
       ${unplaced.length ? `<div class="todo-row"><span><b>${unplaced.length}</b> livre${unplaced.length > 1 ? 's' : ''} sans numéro de tome <span class="sub">(intégrales : tomes à préciser)</span></span><button class="btn small" id="go-unplaced">Préciser</button></div>` : ''}
       ${drafts ? `<div class="todo-row"><span><b>${drafts}</b> fiche${drafts > 1 ? 's' : ''} à compléter <span class="sub">(titre provisoire)</span></span><button class="btn small" id="go-drafts">Compléter</button></div>` : ''}
       ${cat.loans.size ? `<div class="todo-row"><span><b>${cat.loans.size}</b> livre${cat.loans.size > 1 ? 's' : ''} prêté${cat.loans.size > 1 ? 's' : ''}${lateLoans ? ` · <span class="warn">${lateLoans} en retard</span>` : ''}</span><button class="btn small" id="go-loans">Voir</button></div>` : ''}
-      ${!todo.unverified && !unplaced.length && !drafts && !cat.loans.size ? '<p class="sub">Rien à faire.</p>' : ''}
+      ${mixed.length ? `<div class="todo-row todo-mixed"><span><b>${mixed.length}</b> série${mixed.length > 1 ? 's' : ''} aux types mêlés <span class="sub">(${mixed.map(({ s, types }) => `<button class="link" data-series="${h(s.id)}">${h(s.name)}</button> : ${types.map(([t, k]) => `${h(TYPES[t] ?? t)} ${k}`).join(', ')}`).join(' · ')})</span></span></div>` : ''}
+      ${!todo.unverified && !unplaced.length && !drafts && !cat.loans.size && !mixed.length ? '<p class="sub">Rien à faire.</p>' : ''}
       ${others.length ? `<p class="sub">${others.map(({ o, t }) => `${h(ownerName(o))} : ${[t.unverified && `${t.unverified} à confirmer`, t.unplaced && `${t.unplaced} sans numéro`].filter(Boolean).join(', ')}`).join(' · ')}</p>` : ''}
     </section>
     ${statsHtml()}
+    ${membersHtml()}
     </div>
     <section class="panel">
       <h3>Valeurs</h3>
@@ -4400,13 +4411,13 @@ function renderCollection() {
       ${spent ? `<p>Dépensé <b>${euros(spent)}</b></p>` : ''}
       ${estimated ? `<p>Cote de revente <span class="sub">(${nEstimated} livre${nEstimated > 1 ? 's' : ''} estimé${nEstimated > 1 ? 's' : ''} à la main)</span> <b>${euros(estimated)}</b></p>` : '<p class="sub">Cote de revente : à saisir livre par livre (Gérer → l’exemplaire), faute de source fiable.</p>'}
     </section>
-    ${membersHtml()}
     <section class="panel">
       <h3>Cet appareil</h3>
       <div class="dev-secs"><div class="dev-sec">
       <h4 class="cap">Couvertures</h4>
-      ${'caches' in window ? `<p><button class="link" id="keep-covers">Garder les couvertures hors ligne</button> <span class="sub" id="keep-covers-state">${coversKept != null ? `${coversKept} couvertures gardées` : ''}</span></p>` : ''}
+      ${'caches' in window ? `<p class="sub">Pour voir les couvertures sans réseau.</p><div class="actions"><button class="btn" id="keep-covers">Garder hors ligne</button></div><p><span class="sub" id="keep-covers-state">${coversKept != null ? `${coversKept} couvertures gardées` : ''}</span></p>` : ''}
       ${noCover ? `<p class="sub">${noCover} livre${noCover > 1 ? 's' : ''} sans couverture pour l’instant : le serveur les cherche en continu.</p>` : ''}
+      </div><div class="dev-sec">
       <h4 class="cap">Notifications</h4>
       <div id="push-state">${pushSupported() ? '<p class="sub">…</p>' : `<p class="sub">${/iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone ? 'Sur iPhone, ajoutez Tranche à l’écran d’accueil (Partager → Sur l’écran d’accueil) pour recevoir les nouveaux tomes.' : 'Ce navigateur ne reçoit pas de notifications.'}</p>`}</div>
       </div><div class="dev-sec">

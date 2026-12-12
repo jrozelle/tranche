@@ -378,9 +378,10 @@ a { color: var(--accent); }
 @media (min-width: 1100px) {
   .panels { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .panels > .panel:last-child { grid-column: 1 / -1; }
-  .dev-secs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 2rem; }
-  .dev-sec { display: flex; flex-direction: column; }
-  .dev-sec .actions { margin-top: auto; }
+  .dev-secs { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 1rem 2rem; }
+  .dev-sec { display: flex; flex-direction: column; min-width: 0; }
+  .dev-sec .cap { margin-top: 0; }
+  .dev-sec .actions { margin-top: .2rem; }
 }
 /* Deux colonnes : un dernier panneau seul sur sa ligne la prend toute (pas de demi-ligne vide). */
 @media (max-width: 1099px) { .panels > .panel:last-child:nth-child(even) { grid-column: 1 / -1; } }
@@ -1445,7 +1446,8 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 /* Membres du foyer */
 .member-list { list-style: none; margin: .4rem 0 0; padding: 0; display: grid; gap: .5rem; }
 .member-list li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: .3rem .6rem; min-height: 44px; }
-.member-list .member-name { font-weight: 600; justify-self: start; text-align: left; }
+.member-list .member-name { font-weight: 600; justify-self: start; text-align: left; color: var(--fg); }
+.member-list button.member-name:hover { color: var(--accent); }
 .member-list .member-role { justify-self: end; }
 .member-list .member-acct { grid-column: 2 / -1; font-size: .85rem; }
 .member-list .member-acct:empty { display: none; }

@@ -251,6 +251,17 @@ pub async fn fill_details(database: &db::Db, http: &reqwest::Client, pace: Durat
         })
         .await?;
     }
+    // Collection, format et résumé arrivés : ils disent souvent le type mieux que la BnF (manga, comics, beau livre…).
+    if found > 0 {
+        let _ = with_db(database, |c| {
+            for t in crate::resolve::guess_unknown_types(c)? {
+                tracing::info!("« {t} » : type déduit de sa fiche");
+            }
+            crate::resolve::align_all_types(c)?;
+            Ok(())
+        })
+        .await;
+    }
     Ok((tried, found))
 }
 
