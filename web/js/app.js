@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=58';
-import * as sync from './sync.js?v=58';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=58';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=58';
+import * as store from './store.js?v=59';
+import * as sync from './sync.js?v=59';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=59';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=59';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -947,7 +947,7 @@ function showVerdict(v) {
     const otherEd = cat.editions.get(c.edition_id);
     // Seul le propriétaire d'un exemplaire importé peut dire que c'est cette édition-là.
     detail = v.verified
-      ? `<p>${ownerBadge(c.owner)} ${h(chez(c.owner))} · ${h([otherEd?.publisher, otherEd?.published].filter(Boolean).join(' · '))}</p>`
+      ? `<p>${ownerBadge(c.owner)} ${h(chez(c.owner))} · ${h([otherEd?.publisher, yearOf(otherEd)].filter(Boolean).join(' · '))}</p>`
       : mineUnv
         ? `<p>${ownerBadge(c.owner)} Chez vous · édition pas encore vérifiée : c’est peut-être celle-ci.</p>`
         : `<p>${ownerBadge(c.owner)} ${h(chez(c.owner))} (édition pas encore vérifiée)</p>`;
@@ -971,9 +971,10 @@ function showVerdict(v) {
     v.next && v.kind !== 'missing'
       ? `<div class="next">Prochain tome manquant : <b>${h(v.next.entry.number)}</b>${v.next.entry.title ? ` · ${h(v.next.entry.title)}` : ''}</div>`
       : v.kind === 'missing' && v.next && v.next.entry.id !== v.entry.id
-        ? `<div class="next">Le premier trou de la série est le tome <b>${h(v.next.entry.number)}</b>.</div>`
+        ? `<div class="next">Le premier tome sauté de la série est le <b>${h(v.next.entry.number)}</b>.</div>`
         : '';
-  const mini = v.series ? miniGrid(v.series.id, v.entry?.id) : '';
+  // Une intégrale : toutes les cases de ses tomes en surbrillance, pas seulement la première.
+  const mini = v.series ? miniGrid(v.series.id, v.integrale && v.edition ? cat.entriesOf(v.edition.id).map((e) => e?.id) : v.entry?.id) : '';
   const actions = [];
   const have = v.kind === 'owned' || v.kind === 'owned_other';
   if (have) {
@@ -1010,7 +1011,7 @@ function showVerdict(v) {
       ${ed ? cover(ed, 'big') : placeholder('?', '', '', v.isbn, 'big')}
       <div class="v-info">
         <h2>${h(ed?.title ?? `${codeName(v.isbn)} ${v.isbn}`)}</h2>
-        ${v.entry ? `<div class="sub">${h(seriesLabel(v.entry))}</div>` : ''}
+        ${v.entry ? `<div class="sub">${h(v.integrale && v.series && numbersIn(v.edition.id, v.series.id) ? `${v.series.name} · Intégrale T.${numbersIn(v.edition.id, v.series.id).replace('-', ' à ')}` : seriesLabel(v.entry))}</div>` : ''}
         ${ed ? `<div class="sub">${h(authorsLine(ed.id))}</div>` : ''}
         ${v.kind === 'missing' ? (() => {
           // En rayon : le prix d'aujourd'hui (le même que la recherche et À acheter), pas le prix éditeur d'origine.
@@ -1076,7 +1077,9 @@ function closeVerdict(resume = true) {
 }
 
 /** Grille réduite de la série : où se place ce tome, où sont les trous. */
-function miniGrid(seriesId, currentEntryId) {
+function miniGrid(seriesId, current) {
+  const cur = new Set([current].flat().filter(Boolean));
+  const currentEntryId = [...cur][0];
   const tiles = cat.grid(seriesId).filter((t) => t.regular);
   if (!tiles.length) return '';
   // Au plus 20 tuiles, centrées sur ce tome : le bouton « OK » reste visible sans défiler.
@@ -1089,7 +1092,7 @@ function miniGrid(seriesId, currentEntryId) {
     .map((t) => {
       // Lu (soi) : une coche sur le numéro, pour voir où l'on en est dans la série.
       const lu = me && (cat.linksByEntry.get(t.entry.id) ?? []).some((id) => cat.readOf(id, me));
-      return `<span class="t ${t.state}${t.entry.id === currentEntryId ? ' cur' : ''}${lu ? ' lu' : ''}"${lu ? ' title="Lu"' : ''}>${h(t.entry.number)}</span>`;
+      return `<span class="t ${t.state}${cur.has(t.entry.id) ? ' cur' : ''}${lu ? ' lu' : ''}"${lu ? ' title="Lu"' : ''}>${h(t.entry.number)}</span>`;
     })
     .join('')}</div>${more}`;
 }
@@ -2115,6 +2118,8 @@ function renderLibraryResults() {
   // Bibliothèque vide (nouvelle installation, foyer qui commence) : comment démarrer, plutôt qu'une page blanche.
   if (!cat.copies.length) {
     count.textContent = '';
+    // Rien à trier ni à filtrer encore : pas de barre d'outils au-dessus de l'accueil.
+    $('#lib-home .toolbar').hidden = true;
     out.innerHTML = `<section class="welcome panel"><h2>Bienvenue dans Tranche</h2>
       <ol>
         <li><b>Rangez une étagère</b> : Scanner → <b>Inventaire</b>, puis passez les codes-barres au dos des livres, l’un après l’autre. Chaque bip enregistre le livre ; un lecteur USB (douchette) marche aussi sur ordinateur.</li>
@@ -2157,6 +2162,14 @@ function renderLibraryResults() {
     : '') + (recent.length >= 4 && onlyOwner && ui.sort !== 'recent'
     ? shelfOf('<h2>Ajoutés récemment</h2>', recent.map((x) => bookCard(x)).join(''))
     : '');
+  // Filtre de lecture (lus, lus en 2025, en cours, à lire) : les livres eux-mêmes, du plus récemment lu, jamais une
+  // carte de série (on cherche « ce que j'ai lu cet été », pas la série).
+  if (ui.lu && ui.lu !== 'non_lu') {
+    const who = readerShown();
+    const when = (x) => cat.readOf(x.ed.id, who)?.read_at ?? cat.readings.get(x.ed.id)?.get(who)?.updated_at ?? 0;
+    out.innerHTML = `<div class="grid">${[...items].sort((a, b) => when(b) - when(a)).map((x) => bookCard(x)).join('')}</div>`;
+    return afterShelves();
+  }
   if (ui.sort !== 'serie') {
     out.innerHTML = `${recentShelf}<div class="grid">${items.map((x) => bookCard(x)).join('')}</div>`;
     return afterShelves();
@@ -2666,7 +2679,8 @@ function renderSeriesPage(seriesId) {
     if (mapOpen) $('.map-wrap', page)?.classList.add('open');
     view.scrollTop = y;
   };
-  $('#uni-form').onsubmit = async (e) => {
+  const uniForm = $('#uni-form'); // absent pour un lecteur (réglages masqués)
+  if (uniForm) uniForm.onsubmit = async (e) => {
     e.preventDefault();
     const u = e.target.u.value.trim();
     await store.putPending('series', { ...s, universe: u || null, updated_at: Date.now() });
@@ -2726,10 +2740,20 @@ function renderSeriesPage(seriesId) {
     }
     if (e.target.closest('[data-place-first]')) return openPlaceSheet(holder?.ed ?? st.unplaced[0].ed, seriesId);
     if (a === 'basket-all') {
+      // Annuler remet le panier tel qu'il était (pas seulement « tout retirer »).
+      const before = new Set(basketable.filter((id) => basket.has(id)));
       for (const id of basketable) allIn ? basket.delete(id) : basket.add(id);
       saveBasket();
       updateBasketBadge();
-      toast(allIn ? 'Retirés du panier' : `${basketable.length} tomes au panier`);
+      toast(allIn ? 'Retirés du panier' : `${basketable.length} tomes au panier`, {
+        label: 'Annuler',
+        run: () => {
+          for (const id of basketable) before.has(id) ? basket.add(id) : basket.delete(id);
+          saveBasket();
+          updateBasketBadge();
+          again();
+        },
+      }, 8000);
       const y = view.scrollTop;
       again();
       $('.miss-fold', page)?.setAttribute('open', '');
@@ -3054,14 +3078,14 @@ function renderBookPage(editionId) {
   const wishNote = wishedBy.filter((u) => u !== me).length ? `<span class="read-note">Envie ${h(de(wishedBy.filter((u) => u !== me).map((u) => ownerName(u)).join(', ')))}</span>` : '';
   const readBtn = !me ? '' : rm && !ownRead
     ? `<span class="read-note">✓ Lu dans ${h(displayTitle(cat.editions.get(rm.edition_id)))}</span>`
-    : `<button class="btn${rm ? ' is-read' : ''}" data-act="read" aria-pressed="${!!rm}" title="${rm ? 'Lu le ' + readDate(rm) + ' : toucher pour marquer pas lu' : 'Marquer comme lu'}">${rm ? '✓ Lu' : 'Marquer lu'}</button>`;
+    : `<button class="btn${rm ? ' is-read' : ''}" data-act="read" aria-pressed="${!!rm}" title="${rm ? (rm.read_at ? 'Lu le ' + readDate(rm) : 'Lu') + ' : toucher pour marquer pas lu' : 'Marquer comme lu'}">${rm ? '✓ Lu' : 'Marquer lu'}</button>`;
   // Pas encore lu : « À lire » ou « En cours » ; lu : la date, modifiable (« lu cet été », pas le jour de la saisie).
   const rstate = me && !rm ? cat.readingOf(ed.id, me) : null;
   const readingBtns = !me || rm ? '' : `<span class="reading-btns">${[['en_cours', '▶ En cours'], ['a_lire', 'À lire']].map(([k, l]) => `<button class="link${rstate === k ? ' on' : ''}" data-act="reading" data-state="${k}" aria-pressed="${rstate === k}">${l}</button>`).join('')}</span>`;
-  const readDateBtn = me && ownRead ? `<button class="link read-date" data-act="read-date" title="Changer la date de lecture">lu le ${h(readDate(ownRead))}</button>` : '';
+  const readDateBtn = me && ownRead ? `<button class="link read-date" data-act="read-date" title="Changer la date de lecture">${ownRead.read_at ? `lu le ${h(readDate(ownRead))}` : 'lu, date inconnue'}</button>` : '';
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
       ${canEdit() && copies.some((c) => !cat.loans.has(c.id)) ? '<button role="menuitem" data-act="lend">Prêter…</button>' : ''}
-      ${me && entry && !entry.out_of_numbering && Number(entry.number) > 1 ? `<button role="menuitem" data-act="read-upto">Lu jusqu’ici (T.1 à ${h(entry.number)})</button>` : ''}
+      ${me && !isInt && entry && !entry.out_of_numbering && Number(entry.number) > 1 ? `<button role="menuitem" data-act="read-upto">Lu jusqu’ici (T.1 à ${h(entry.number)})</button>` : ''}
       ${me && canEdit() && users.length > 1 ? '<button role="menuitem" data-act="read-by">Lu par…</button>' : ''}
       ${me && canEdit() && !mine && users.length > 1 ? '<button role="menuitem" data-act="wish-for">Envie de…</button>' : ''}
       ${canEdit() ? '<button role="menuitem" data-act="share">Partager la fiche…</button>' : ''}
@@ -3538,6 +3562,8 @@ function openEditBook(editionId) {
 // Panier commun du foyer, synchronisé : ce que l'un coche en magasin, l'autre le voit. `basket` est la vue
 // (serveur + changements pas encore envoyés) ; saveBasket() envoie la différence avec la vue précédente.
 const basket = new Set();
+/** Qui a mis chaque article au panier (clé → identifiant). */
+const basketBy = new Map();
 let basketSeen = new Set();
 // Ancien panier propre à l'appareil : versé une fois dans le panier commun (au premier chargement).
 let basketMigrate = [];
@@ -3561,6 +3587,8 @@ function keepPending() {
 }
 function rebuildBasket(rows) {
   const server = new Set(rows.filter((r) => !r.deleted_at).map((r) => r.id));
+  basketBy.clear();
+  for (const r of rows) if (!r.deleted_at) basketBy.set(r.id, r.added_by);
   for (const [k, on] of Object.entries(basketPending)) if (server.has(k) === on) delete basketPending[k];
   keepPending();
   basket.clear();
@@ -3575,7 +3603,10 @@ function saveBasket() {
   for (const k of basketSeen) if (!basket.has(k)) ops.push([k, false]);
   basketSeen = new Set(basket);
   if (!ops.length) return;
-  for (const [k, on] of ops) basketPending[k] = on;
+  for (const [k, on] of ops) {
+    basketPending[k] = on;
+    if (on) basketBy.set(k, me);
+  }
   keepPending();
   (async () => {
     for (const [key, on] of ops) await sync.queue({ kind: 'basket', key, on });
@@ -3621,11 +3652,12 @@ function tomeBudget(ed, seriesId) {
   return cents ? { cents, est: true } : null;
 }
 
-function buyGroups() {
+function buyGroups({ household = false } = {}) {
   const groups = [];
   let ignored = 0;
-  // « Mes livres » : seulement les séries où la personne a des livres (pas les BD d’Alice chez Bob).
-  const who = ui.owner && ui.owner !== 'commun' ? ui.owner : null;
+  // « Mes livres » : seulement les séries où la personne a des livres (pas les BD d’Alice chez Bob). Le panier, lui,
+  // est commun : il se calcule sur tout le foyer (household).
+  const who = !household && ui.owner && ui.owner !== 'commun' ? ui.owner : null;
   const hers = who ? new Set(cat.copies.filter((c) => c.owner === who).flatMap((c) => cat.entriesOf(c.edition_id).map((e) => e.series_id))) : null;
   for (const s of cat.ownedSeries()) {
     if (hers && !hers.has(s.id)) continue;
@@ -3658,6 +3690,14 @@ function buyGroups() {
 const intBudget = (ed) => (ed?.current_price_cents > 0 ? { cents: ed.current_price_cents, est: false } : ed?.price_cents > 0 ? { cents: ed.price_cents, est: false } : null);
 
 /** Panier : tomes (id de tome) et intégrales (« ed:<édition> ») pas encore possédés. */
+/** « Panier commun · rempli par Bob et vous » : qui a mis quoi (le panier est partagé par le foyer). */
+function basketWho(keys) {
+  const by = [...new Set(keys.map((k) => basketBy.get(k)).filter(Boolean))];
+  if (!by.length) return 'Panier commun du foyer';
+  const names = by.map((u) => (u === me ? 'vous' : ownerName(u)));
+  return `Panier commun · rempli par ${h(names.length > 1 ? `${names.slice(0, -1).join(', ')} et ${names.at(-1)}` : names[0])}`;
+}
+
 function basketLive() {
   return [...basket].filter((id) => (id.startsWith('ed:')
     ? cat.editions.get(id.slice(3)) && !cat.copiesOf(id.slice(3)).length
@@ -3701,7 +3741,9 @@ function buyText(groups, { only = null } = {}) {
         const ean = onlyOldEdition(ed) ? 'réédition à demander' : ed?.isbn13 ?? 'EAN inconnu';
         n++;
         total += b?.cents ?? 0;
-        return [ean, [g.s.name, `T${t.entry.number}`, entryTitle(t.entry, g.s)].filter(Boolean).join(' '), pubs[i] !== head && pubs[i], b && `${b.est ? '≈ ' : ''}${euros(b.cents)}`].filter(Boolean).join(' · ');
+        const tt = entryTitle(t.entry, g.s);
+        const ttShort = tt && normalize(tt) !== normalize(g.s.name) ? shelfTitle(tt, g.s) : '';
+        return [ean, `${g.s.name} T.${t.entry.number}${ttShort && normalize(ttShort) !== normalize(g.s.name) ? ` · ${ttShort}` : ''}`, pubs[i] !== head && pubs[i], b && `${b.est ? '≈ ' : ''}${euros(b.cents)}`].filter(Boolean).join(' · ');
       });
       (byPub.get(head) ?? byPub.set(head, []).get(head)).push(...lines);
     }
@@ -3711,7 +3753,8 @@ function buyText(groups, { only = null } = {}) {
       n++;
       total += b?.cents ?? 0;
       const head = cat.publisherOf(ed) ?? g.publisher ?? 'Éditeur inconnu';
-      (byPub.get(head) ?? byPub.set(head, []).get(head)).push([ed.isbn13 ?? 'EAN inconnu', displayTitle(ed), b && euros(b.cents)].filter(Boolean).join(' · '));
+      const nums = numbersIn(ed.id, g.s.id);
+      (byPub.get(head) ?? byPub.set(head, []).get(head)).push([ed.isbn13 ?? 'EAN inconnu', `${g.s.name} Intégrale${nums ? ` T.${nums.replace('-', ' à ')}` : ''}`, b && euros(b.cents)].filter(Boolean).join(' · '));
     }
     if (only) continue;
     if (g.unknown.length) extra.push(`${g.s.name} : T${numRanges(g.unknown).join(', ')} (titres à identifier)`);
@@ -3728,7 +3771,9 @@ function buyText(groups, { only = null } = {}) {
   return out.join('\n');
 }
 
-const BUY_VIEWS = { prochains: 'Prochains', trous: 'Manquants', tout: 'Tout' };
+// « Sautés » : les tomes manquants au milieu d'une série (avant le dernier qu'on a) ; « Manquants » sur la page d'une
+// série compte aussi la suite, d'où deux mots différents.
+const BUY_VIEWS = { prochains: 'Prochains', trous: 'Sautés', tout: 'Tout' };
 
 /** Vue « Prochains » (le premier tome à acheter de chaque série) ou « Trous » (les albums manquants seulement). */
 function buyView(g, view) {
@@ -3769,8 +3814,11 @@ function seriesWord(s) {
 
 function renderBuy() {
   const el = $('#view-buy');
-  const word = itemWord();
   const { groups: allGroups, ignored } = buyGroups();
+  // Le mot de la liste suit ses séries (surtout des BD : « albums »), pas la personne qui regarde : la même liste
+  // ne s'appelle pas « 24 livres » chez l'une et « 24 albums » chez l'autre.
+  const albums = allGroups.filter((g) => seriesWord(g.s) === 'album').length;
+  const word = allGroups.length ? (albums * 2 >= allGroups.length ? 'album' : 'livre') : itemWord();
   const view = BUY_VIEWS[prefs.buyView] ? prefs.buyView : 'prochains';
   const q = ui.search.trim();
   const shown = allGroups.filter((g) => buyMatches(g, q)).map((g) => buyView(g, view)).filter(Boolean);
@@ -3808,7 +3856,7 @@ function renderBuy() {
       if (!int) return '';
       const key = `ed:${int.id}`;
       const inB = basket.has(key);
-      return `<li class="${inB ? 'in-basket' : ''}"><label class="basket-chk" title="${inB ? 'Retirer du panier' : 'Mettre au panier'}">${BASKET_ICON}<input type="checkbox" data-basket="${h(key)}" ${inB ? 'checked' : ''} aria-label="Au panier : ${h(displayTitle(int))}"></label><div class="buy-main"><button class="buy-item" data-edition="${h(int.id)}">${cover(int, 'small')}<span><b><span class="next-series">${label(g.s)}</span> ${h(displayTitle(int))}</b><span class="sub">${h(g.st.label)}${intBudget(int) ? ` · ${euros(intBudget(int).cents)}` : ''}</span>${int.isbn13 ? `<span class="ean" data-ean="${h(int.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(int.isbn13)}</span>` : ''}</span></button></div></li>`;
+      return `<li class="${inB ? 'in-basket' : ''}"><label class="basket-chk" title="${inB ? 'Retirer du panier' : 'Mettre au panier'}">${BASKET_ICON}<input type="checkbox" data-basket="${h(key)}" ${inB ? 'checked' : ''} aria-label="Au panier : ${h(displayTitle(int))}"></label><div class="buy-main"><button class="buy-item" data-edition="${h(int.id)}">${cover(int, 'small')}<span><b><span class="next-series">${label(g.s)}</span> Intégrale${numbersIn(int.id, g.s.id) ? ` T.${h(numbersIn(int.id, g.s.id).replace('-', ' à '))}` : ''}</b><span class="sub">${h(g.st.label)}${intBudget(int) ? ` · ${euros(intBudget(int).cents)}` : ''}</span>${int.isbn13 ? `<span class="ean" data-ean="${h(int.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(int.isbn13)}</span>` : ''}</span></button></div></li>`;
     }
     const more = g.holes.length + g.after.length - 1;
     return line(t, g)
@@ -3823,7 +3871,7 @@ function renderBuy() {
     const doubtEd = dv?.ed;
     const may = dv?.probable ? 'sans doute' : 'peut-être';
     return `<section class="buy-group${g.st.holdBuy ? ' hold' : ''}"><h3><button class="link" data-series="${h(g.s.id)}">${label(g.s)} ›</button><span class="sub">${h(g.st.label)}${g.publisher ? ` · ${h(g.publisher)}` : ''}</span>${g.budget.n ? `<span class="buy-budget">Budget ${g.budget.est || g.budget.none ? '≈ ' : ''}<b>${euros(g.budget.cents)}</b> pour ${g.budget.n} ${seriesWord(g.s)}${g.budget.n > 1 ? 's' : ''}${g.budget.none ? ` <span class="sub">(${g.budget.none} sans prix)</span>` : ''}</span>` : ''}</h3>
-      ${g.holes.length ? `<h4>${view === 'prochains' ? 'Premier album manquant' : `Manquants : T.${h(numRanges(g.holes.map((t) => Number(t.entry.number)).filter(Number.isFinite)).join(', '))} (${g.holes.length})`}</h4><ul class="list">${fold(g.holes.map((t) => line(t, g)), 1)}</ul>` : ''}
+      ${g.holes.length ? `<h4>${view === 'prochains' ? 'Premier album manquant' : `Tomes sautés : T.${h(numRanges(g.holes.map((t) => Number(t.entry.number)).filter(Number.isFinite)).join(', '))} (${g.holes.length})`}</h4><ul class="list">${fold(g.holes.map((t) => line(t, g)), 1)}</ul>` : ''}
       ${first ? `<h4>Pour continuer : T.${h(first.entry.number)}${nextTitle ? ` ${h(nextTitle)}` : ''}${rest.length ? `, puis T.${h(rest[0].entry.number)}${rest.length > 1 ? ` à T.${h(rest[rest.length - 1].entry.number)}` : ''} (${rest.length})` : ''}</h4><ul class="list">${line(first, g)}${rest.length ? `<li class="more-li"><button class="link" data-unfold>${rest.length > 1 ? `voir les ${rest.length} suivants` : 'voir le suivant'}</button></li>${rest.map((t) => line(t, g).replace('<li class="', '<li hidden class="extra ')).join('')}` : ''}</ul>` : ''}
       ${g.unknown.length ? `<h4>Titres à identifier (${g.unknown.length})</h4><p class="sub unknown-line">T.${h(numRanges(g.unknown).join(', '))} : titres non référencés ici · à demander au libraire</p>` : ''}
       ${g.verify.length ? `<h4 class="tone-doute">À vérifier : ${may} dans ${dv?.probable ? 'l’intégrale' : 'un livre sans numéro'} (${g.verify.length})</h4><p class="sub verify-line">${doubtEd ? `« ${h(doubtEd.title)} » contient ${may} ${g.verify.length > 1 ? `les T.${g.verify.length > 8 ? `${h(g.verify[0].entry.number)} à ${h(g.verify[g.verify.length - 1].entry.number)}` : g.verify.map((t) => h(t.entry.number)).join(', ')}` : `le T.${h(g.verify[0].entry.number)}`} : hors du total. ` : 'Hors du total. '}<button class="btn small" data-place="${h(g.s.id)}">Préciser ses tomes</button></p>` : ''}
@@ -3836,7 +3884,9 @@ function renderBuy() {
       ${g.soon.length ? `<h4>À paraître</h4><ul class="list">${g.soon.slice(0, 2).map((t) => line(t, g, true)).join('')}</ul>` : ''}</section>`;
   };
   // Le panier : tomes encore manquants, avec leur prix (le même qu'à l'écran).
-  const basketTiles = allGroups.flatMap((g) => [...g.holes, ...g.after].map((t) => ({ t, g }))).filter(({ t }) => basket.has(t.entry.id));
+  // Panier commun : sur tout le foyer, même en « Pour moi » (sinon l'autre ne voyait qu'une partie de ce qui est coché).
+  const basketGroups = ui.owner ? buyGroups({ household: true }).groups : allGroups;
+  const basketTiles = basketGroups.flatMap((g) => [...g.holes, ...g.after].map((t) => ({ t, g }))).filter(({ t }) => basket.has(t.entry.id));
   const inBasket = basketLive();
   const basketCents = basketTiles.reduce((a, { t, g }) => a + (tomeBudget(t.edition, g.s.id)?.cents ?? 0), 0)
     + inBasket.filter((id) => id.startsWith('ed:')).reduce((a, id) => a + (intBudget(cat.editions.get(id.slice(3)))?.cents ?? 0), 0);
@@ -3868,10 +3918,10 @@ function renderBuy() {
     ${me && sharedHousehold() ? `<div class="seg who-seg buy-who" role="group" aria-label="Pour qui"><button data-buy-who="me" class="${ui.owner === me ? 'on' : ''}" aria-pressed="${ui.owner === me}">Pour moi</button><button data-buy-who="" class="${!ui.owner ? 'on' : ''}" aria-pressed="${!ui.owner}">Tout le foyer</button></div>` : ''}
     <div class="buy-head">${wishView ? `<p class="buy-sum"><b>${nWishes}</b> envie${nWishes > 1 ? 's' : ''} · pour les cadeaux ou vos prochains achats</p>` : sumLine}<div class="buy-tools">${allGroups.length && !wishView ? `<div class="buy-actions">${copyBtns}</div>` : ''}<div class="seg buy-seg" role="group" aria-label="Affichage">${seg}</div></div></div>
     ${wishView ? wishHtml : `${pending.length ? `<p class="buy-pending sub"><span class="tone-doute">À préciser avant d’acheter :</span> ${pending.map((g) => `<button class="link" data-series="${h(g.s.id)}">${label(g.s)}</button>${g.verify.length ? ` (${g.verify.length} à vérifier)` : g.unknown.length ? ` (${g.unknown.length} à identifier)` : ''}`).join(' · ')}</p>` : ''}
-    ${groups.length ? (view === 'prochains' ? `<ul class="list buy-next">${groups.map(nextRow).join('')}</ul>` : `<div class="buy-cols">${groups.map(group).join('')}</div>`) : allGroups.length ? `<p class="empty">Rien à acheter${q ? ` pour « ${h(q)} »` : ''} dans cette vue.${q ? ' <button class="link" data-a="unfilter">Voir toute la liste</button>' : ''}</p>` : '<p class="empty">Rien à acheter : toutes les séries suivies sont à jour.</p>'}
+    ${groups.length ? (view === 'prochains' ? `<ul class="list buy-next">${groups.map(nextRow).join('')}</ul>` : `<div class="buy-cols">${groups.map(group).join('')}</div>`) : allGroups.length ? `<p class="empty">Rien à acheter${q ? ` pour « ${h(q)} »` : ''} dans cette vue.${q ? ' <button class="link" data-a="unfilter">Voir toute la liste</button>' : ''}</p>` : (cat.copies.length ? '<p class="empty">Rien à acheter : toutes les séries suivies sont à jour.</p>' : '<p class="empty">Rien à acheter pour l’instant : les tomes qui manquent à vos séries apparaîtront ici dès vos premiers livres scannés.</p>')}
     ${totalLine}
     ${ignored ? `<p class="sub" style="margin-top:1.5rem">${ignored} série${ignored > 1 ? 's' : ''} que vous ne complétez pas ${ignored > 1 ? 'sont ignorées' : 'est ignorée'} (réglage dans la page de la série).</p>` : ''}`}
-    ${inBasket.length ? `<div class="basket-bar"><span><span><b>${inBasket.length}</b> livre${inBasket.length > 1 ? 's' : ''}${basketCents ? ` · ≈ ${euros(basketCents)}` : ''}</span><span class="sub basket-note">Panier de cet appareil</span></span><button class="btn primary" data-a="bought">J’ai acheté ${inBasket.length > 1 ? `ces ${inBasket.length} livres` : 'ce livre'}</button></div>` : ''}
+    ${inBasket.length ? `<div class="basket-bar"><span><span><b>${inBasket.length}</b> livre${inBasket.length > 1 ? 's' : ''}${basketCents ? ` · ≈ ${euros(basketCents)}` : ''}</span><span class="sub basket-note">${basketWho(inBasket)}</span></span><button class="btn primary" data-a="bought">J’ai acheté ${inBasket.length > 1 ? `ces ${inBasket.length} livres` : 'ce livre'}</button></div>` : ''}
   </div>`;
   el.classList.toggle('with-bar', inBasket.length > 0);
   el.onchange = (e) => {
@@ -3920,7 +3970,7 @@ function renderBuy() {
     if (a === 'unfilter') return clearSearch(false);
     if (a === 'copy' || a === 'share' || a === 'copy-basket') {
       // Ce qui est à l'écran (vue Prochains / Trous / Tout, recherche, pour moi ou le foyer), ou le panier seul.
-      const text = buyText(a === 'copy-basket' ? allGroups : groups, a === 'copy-basket' ? { only: new Set(inBasket) } : {});
+      const text = buyText(a === 'copy-basket' ? basketGroups : groups, a === 'copy-basket' ? { only: new Set(inBasket) } : {});
       try {
         if (a === 'share') await navigator.share({ title: 'Tranche · à acheter', text });
         else {
@@ -4560,7 +4610,7 @@ function renderCollection() {
   const ago = st.lastSync ? Math.round((Date.now() - st.lastSync) / 60000) : null;
   el.innerHTML = `<div class="panels">
     <section class="panel summary">
-      <p class="big-line"><span class="big-num">${books}</span> livres${cat.copies.length !== books ? ` <span class="sub" title="Un livre possédé en double compte pour deux exemplaires">(${cat.copies.length} exemplaires, doublons compris)</span>` : ''} · <b>${owned.length}</b> séries · <b>${ajour}</b> à jour</p>
+      <p class="big-line"><span class="big-num">${books}</span> livre${books > 1 ? 's' : ''}${cat.copies.length !== books ? ` <span class="sub" title="Un livre possédé en double compte pour deux exemplaires">(${cat.copies.length} exemplaires, doublons compris)</span>` : ''} · <b>${owned.length}</b> séries · <b>${ajour}</b> à jour</p>
       <p>${Object.entries(byOwner).map(([o, n]) => `<span class="nowrap">${ownerBadge(o)} ${h(ownerName(o))} <b>${n}</b></span>`).join(' · ')}${cat.copies.length !== books ? ' <span class="sub">exemplaires</span>' : ''}</p>
 
       <p class="sub">${Object.entries(byType).sort((x, y) => y[1] - x[1]).map(([t, n]) => `${h(TYPES[t] ?? t)} : ${n}`).join(' · ')}</p>
@@ -4769,7 +4819,8 @@ function releasedSince(entry, since) {
 
 /** Lu par la personne connectée (l'édition, ou tous ses tomes lus ailleurs) : la marque, ou null. */
 const readOf = (edId) => (me ? cat.readOf(edId, me) : null);
-const readDate = (m) => frDate(m.read_at);
+/** Date de lecture ; 0 = lu à une date inconnue (rattrapage, « Lu jusqu'ici »). */
+const readDate = (m) => (m.read_at ? frDate(m.read_at) : 'à une date inconnue');
 
 /** Lu / pas lu pour la personne connectée (ou, « Lu par… », un autre membre du foyer), tout de suite à l'écran
  *  (hors ligne compris), puis envoyé. */
@@ -4851,10 +4902,18 @@ async function setReading(ed, state) {
 function openReadDateSheet(ed) {
   const m = cat.readMark(ed.id, me);
   if (!m) return;
-  const iso = new Date(m.read_at - new Date(m.read_at).getTimezoneOffset() * 60e3).toISOString().slice(0, 10);
+  const base = m.read_at || Date.now();
+  const iso = new Date(base - new Date(base).getTimezoneOffset() * 60e3).toISOString().slice(0, 10);
   openSheet(`<h2>Lu quand ?</h2><p class="sub">${h(displayTitle(ed))}</p><form id="rd-form" class="form"><label>Date de lecture<input type="date" name="d" value="${iso}" max="${today()}" required></label>
-    <div class="actions"><button type="button" class="btn" data-act="close">Annuler</button><button class="btn primary">Enregistrer</button></div></form>`);
-  $('#sheet').onclick = (e) => e.target.closest('[data-act=close]') && closeSheet();
+    <div class="actions"><button type="button" class="btn" data-act="close">Annuler</button><button type="button" class="btn" data-act="unknown">Je ne sais plus</button><button class="btn primary">Enregistrer</button></div></form>`);
+  $('#sheet').onclick = async (e) => {
+    if (e.target.closest('[data-act=close]')) return closeSheet();
+    if (e.target.closest('[data-act=unknown]')) {
+      closeSheet();
+      await setRead(ed, true, me, true, 0);
+      toast(`« ${h(displayTitle(ed))} » : lu, date inconnue`);
+    }
+  };
   $('#rd-form').onsubmit = async (e) => {
     e.preventDefault();
     const at = new Date(`${e.target.d.value}T12:00:00`).getTime();
@@ -4876,8 +4935,15 @@ async function readUpTo(ed, entry) {
     if (pick && !todo.includes(pick)) todo.push(pick);
   }
   if (!todo.length) return toast('Déjà tout lu jusqu’ici');
-  for (const x of todo) await setRead(x, true, me, true);
-  toast(`${todo.length} tome${todo.length > 1 ? 's' : ''} marqué${todo.length > 1 ? 's' : ''} lu${todo.length > 1 ? 's' : ''}`);
+  // Les tomes d'avant ont été lus à une date qu'on ne connaît pas (pas aujourd'hui) ; celui-ci, aujourd'hui.
+  for (const x of todo) await setRead(x, true, me, true, x.id === ed.id ? null : 0);
+  toast(`${todo.length} tome${todo.length > 1 ? 's' : ''} marqué${todo.length > 1 ? 's' : ''} lu${todo.length > 1 ? 's' : ''}`, {
+    label: 'Annuler',
+    run: async () => {
+      for (const x of todo) await setRead(x, false, me, true);
+      toast('Annulé');
+    },
+  }, 8000);
 }
 
 /** « Lu par… » : chaque membre du foyer, coché s'il l'a lu (lui-même ou dans une intégrale). */
@@ -5198,7 +5264,7 @@ async function boot() {
       toast(h(st.refused), null, 8000);
       st.refused = null;
     }
-    if (st.changed) reload();
+    if (st.changed || (!users.length && st.lastSync)) reload();
     else if (!cat.copies.length) render(); // premier lancement : passer des silhouettes au message (échec, connexion)
     else if (tab === 'collection') renderCollection();
   });

@@ -503,6 +503,33 @@ pub fn guess_unknown_types(conn: &Connection) -> Result<Vec<String>> {
     Ok(done)
 }
 
+/// Type d'une série : celui de la majorité de ses livres possédés (« autre » mis à part). Il décide du tri des notices
+/// à la mise à jour BnF (une série de BD ne garde que les notices illustrées) : un type resté faux écartait tous les
+/// romans de Millénium. Renvoie les noms des séries retypées.
+pub fn align_series_types(conn: &Connection) -> Result<Vec<String>> {
+    let rows: Vec<(String, String, String, String)> = conn
+        .prepare(
+            "WITH t AS (
+               SELECT en.series_id, e.book_type, count(DISTINCT e.id) AS n
+                 FROM series_entry en
+                 JOIN series_entry_edition l ON l.entry_id = en.id AND l.deleted_at IS NULL
+                 JOIN edition e ON e.id = l.edition_id AND e.deleted_at IS NULL AND e.book_type <> 'autre'
+                WHERE en.deleted_at IS NULL AND EXISTS (SELECT 1 FROM copy k WHERE k.edition_id = e.id AND k.deleted_at IS NULL)
+                GROUP BY en.series_id, e.book_type),
+             top AS (SELECT series_id, book_type, n, ROW_NUMBER() OVER (PARTITION BY series_id ORDER BY n DESC, book_type) AS r FROM t)
+             SELECT s.id, s.name, s.book_type, top.book_type FROM series s JOIN top ON top.series_id = s.id AND top.r = 1
+              WHERE s.deleted_at IS NULL AND s.book_type <> top.book_type",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = Vec::new();
+    for (id, name, _old, ty) in rows {
+        conn.execute("UPDATE series SET book_type = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![id, ty, db::now_ms()])?;
+        done.push(name);
+    }
+    Ok(done)
+}
+
 /// Au démarrage et après chaque mise à jour de série : chaque livre rangé au type deviné s'aligne sur sa série. Renvoie les titres changés.
 pub fn align_all_types(conn: &Connection) -> Result<Vec<String>> {
     let eds: Vec<(String, String)> = conn

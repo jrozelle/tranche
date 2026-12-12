@@ -575,8 +575,12 @@ export class Catalog {
     const edition = this.byIsbn.get(isbn);
     if (!edition) return { kind: 'unknown', isbn, noIsbn: !isbn13(isbn) };
     const entries = this.entriesOf(edition.id);
-    const series = entries[0] ? this.series.get(entries[0].series_id) : null;
-    const base = { isbn, edition, entry: entries[0] ?? null, series, next: series ? this.nextMissing(series.id) : null };
+    // Une intégrale (plusieurs tomes) : le plus petit tome en tête, et on dit lesquels elle contient (possédée ou non).
+    const regular = entries.filter((e) => e && !e.out_of_numbering && /^\d/.test(e.number ?? '')).sort((a, b) => (a.sort_key ?? 0) - (b.sort_key ?? 0));
+    const lead = regular[0] ?? entries[0] ?? null;
+    const series = lead ? this.series.get(lead.series_id) : null;
+    const isInt = !!lead && (regular.length > 1 || this.kindOf(lead, edition) === 'integrale');
+    const base = { isbn, edition, entry: lead, series, next: series ? this.nextMissing(series.id) : null, integrale: isInt };
     const own = this.copiesOf(edition.id);
     if (own.length) return { ...base, kind: 'owned', copies: own };
     for (const entry of entries) {
@@ -595,11 +599,9 @@ export class Catalog {
       }
     }
     if (entries.length) {
-      // Une intégrale (plusieurs tomes) : le plus petit tome en tête, et on dit lesquels elle contient.
-      const regular = entries.filter((e) => !e.out_of_numbering && /^\d/.test(e.number ?? '')).sort((a, b) => (a.sort_key ?? 0) - (b.sort_key ?? 0));
-      const first = regular[0] ?? entries[0];
-      const s = this.series.get(first.series_id);
-      const integrale = regular.length > 1 || this.kindOf(first, edition) === 'integrale';
+      const first = lead;
+      const s = series;
+      const integrale = isInt;
       const at = { ...base, entry: first, series: s, next: s ? this.nextMissing(s.id) : null, integrale };
       // Album à l'unité d'une série qu'on collectionne en intégrales : on attend l'intégrale, on ne l'achète pas.
       if (!integrale && s?.collect === 'integrales' && !first.out_of_numbering && this.isPublished(first)) {

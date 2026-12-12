@@ -1468,6 +1468,7 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .buy-next li { border-bottom: 1px solid var(--line); padding: .35rem 0; min-height: 0; }
 .buy-next .next-series { color: var(--accent); }
 .buy-next .next-why { font-size: .8rem; }
+.v-int .link { color: inherit; text-decoration: underline; font-weight: 700; }
 .v-int { margin: .6rem 0 0; padding: .5rem .7rem; border-left: 3px solid var(--accent); background: var(--surface-2, rgba(255,255,255,.04)); border-radius: 6px; font-size: .92rem; }
 
 /* Lecture : à lire / en cours, date, tomes lus sur la mini-carte */
@@ -1493,3 +1494,22 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .welcome { margin: 1rem; max-width: 640px; }
 .welcome h2 { font-size: 1.2rem; margin: 1rem 0 .6rem; }
 .welcome ol { padding-left: 1.3rem; display: grid; gap: .5rem; }
+
+/* À acheter : le contrôle des vues grandit avec ses boutons (souris : 34 px dans un cadre de 34 px débordaient) */
+.buy-seg { height: auto; }
+.buy-seg button { min-height: 32px; }
+@media (max-width: 699px) {
+  /* Quatre vues sur un téléphone étroit : le contrôle prend la largeur, chaque vue sa part (il débordait à droite). */
+  .buy-tools .buy-seg { display: flex; width: 100%; }
+  .buy-tools .buy-seg button { flex: 1 1 0; padding: 0 .35rem; white-space: nowrap; }
+}
+.pill.reading { max-width: calc(100% - 12px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Cibles tactiles restantes (passe e2e) */
+@media (pointer: coarse) {
+  .seg button, .buy-seg button { min-height: 40px; }
+  .search input { height: 44px; }
+  .sheet-close { width: 44px; height: 44px; }
+  .reading-btns .link, .read-date { min-height: 44px; display: inline-flex; align-items: center; }
+  .buy-group .ean, .buy-item .ean { padding: .5rem 0; }
+  .neighbours .link { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center; }
+}

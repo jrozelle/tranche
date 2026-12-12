@@ -258,6 +258,7 @@ pub async fn fill_details(database: &db::Db, http: &reqwest::Client, pace: Durat
                 tracing::info!("« {t} » : type déduit de sa fiche");
             }
             crate::resolve::align_all_types(c)?;
+            crate::resolve::align_series_types(c)?;
             Ok(())
         })
         .await;

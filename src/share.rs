@@ -81,14 +81,30 @@ fn book(c: &Connection, edition_id: &str) -> Result<Option<Book>> {
         )
         .optional()?;
     let Some((title, subtitle, publisher, year, pages, isbn, price, description, cover)) = row else { return Ok(None) };
+    // Série et tome ; une intégrale (plusieurs tomes numérotés) dit lesquels : « Gideon Falls · Intégrale T.4 à 6 »,
+    // pas « T.4 » (un donneur achèterait le tome seul).
     let series: Option<String> = c
         .query_row(
-            "SELECT s.name || CASE WHEN en.out_of_numbering = 0 AND en.number IS NOT NULL THEN ' · T.' || en.number ELSE '' END
+            "SELECT s.name, sum(en.out_of_numbering = 0 AND en.number IS NOT NULL),
+                    (SELECT e2.number FROM series_entry_edition l2 JOIN series_entry e2 ON e2.id = l2.entry_id AND e2.deleted_at IS NULL
+                      WHERE l2.edition_id = ?1 AND l2.deleted_at IS NULL AND e2.series_id = s.id AND e2.out_of_numbering = 0 AND e2.number IS NOT NULL
+                      ORDER BY e2.sort_key LIMIT 1),
+                    (SELECT e2.number FROM series_entry_edition l2 JOIN series_entry e2 ON e2.id = l2.entry_id AND e2.deleted_at IS NULL
+                      WHERE l2.edition_id = ?1 AND l2.deleted_at IS NULL AND e2.series_id = s.id AND e2.out_of_numbering = 0 AND e2.number IS NOT NULL
+                      ORDER BY e2.sort_key DESC LIMIT 1)
                FROM series_entry_edition l JOIN series_entry en ON en.id = l.entry_id AND en.deleted_at IS NULL
                JOIN series s ON s.id = en.series_id AND s.deleted_at IS NULL
-              WHERE l.edition_id = ?1 AND l.deleted_at IS NULL ORDER BY en.out_of_numbering, en.sort_key LIMIT 1",
+              WHERE l.edition_id = ?1 AND l.deleted_at IS NULL
+              GROUP BY s.id ORDER BY min(en.out_of_numbering), min(en.sort_key) LIMIT 1",
             [edition_id],
-            |r| r.get(0),
+            |r| {
+                let (name, n, first, last): (String, i64, Option<String>, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                Ok(match (n, first, last) {
+                    (n, Some(a), Some(b)) if n > 1 => format!("{name} · Intégrale T.{a} à {b}"),
+                    (1, Some(a), _) => format!("{name} · T.{a}"),
+                    _ => name,
+                })
+            },
         )
         .optional()?;
     let authors: Vec<String> = c
@@ -217,11 +233,11 @@ pub fn act(c: &Connection, token: &str, form: &std::collections::HashMap<String,
             anyhow::ensure!(people.iter().any(|(n, _)| *n == who), "envie inconnue");
             anyhow::ensure!(open_wishes(c, &who)?.iter().any(|(e, _)| *e == ed), "cette envie n’est plus sur la liste");
             if field("a") == "offer" {
-                let taken: Option<String> = c
-                    .query_row("SELECT giver FROM gift WHERE recipient = ?1 AND edition_id = ?2 AND cancelled_at IS NULL", [&who, &ed], |r| r.get(0))
+                let taken: Option<(String, String)> = c
+                    .query_row("SELECT giver, giver_key FROM gift WHERE recipient = ?1 AND edition_id = ?2 AND cancelled_at IS NULL", [&who, &ed], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()?;
-                if let Some(other) = taken {
-                    return Ok(Some(Act::Message(format!("Déjà réservé par {other}."))));
+                if let Some((other, key)) = taken {
+                    return Ok(Some(Act::Message(if key == g.key { "Vous l’offrez déjà.".into() } else { format!("Déjà réservé par {other}.") })));
                 }
                 c.execute(
                     "INSERT INTO gift (id, recipient, edition_id, giver, giver_key, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -451,6 +467,7 @@ h2{font-size:1.1rem;margin:1.6rem 0 .6rem}.note{font-style:italic}
 .giver input,.check input{font:inherit;padding:.5rem .6rem;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
 .giver .m{flex-basis:100%;margin:0;font-size:.88rem}.flash{background:var(--card);border-left:4px solid var(--ok);padding:.7rem .9rem;border-radius:6px}
 .buy{display:flex;flex-wrap:wrap;gap:.8rem;align-items:baseline;font-size:.88rem;margin-top:.3rem}.buy a{color:var(--miss)}
+.buy a,.buy summary{display:inline-flex;align-items:center;min-height:44px;padding:0 .2rem}
 .buy summary{cursor:pointer;color:var(--mut)}.ean{display:block;width:min(260px,70vw);height:auto;margin-top:.4rem;border-radius:4px}
 ";
 

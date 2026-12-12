@@ -1269,6 +1269,28 @@ async fn share_revoke(auth: Auth, State(st): State<AppState>, Json(b): Json<Shar
 }
 
 const GIVER_COOKIE: &str = "tranche_don";
+/// Message d'après un formulaire de la page partagée, lu une fois au retour (redirection après envoi : recharger la
+/// page ne renvoie pas le formulaire).
+const FLASH_COOKIE: &str = "tranche_msg";
+
+fn flash_of(headers: &axum::http::HeaderMap) -> Option<String> {
+    use base64::Engine;
+    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
+    let v = cookies.split(';').map(str::trim).find_map(|kv| kv.strip_prefix(&format!("{FLASH_COOKIE}=")))?;
+    String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(v).ok()?).ok().filter(|m| !m.is_empty() && m.len() < 400)
+}
+
+fn flash_cookie(token: &str, msg: Option<&str>, secure: bool) -> String {
+    use base64::Engine;
+    let sec = if secure { "; Secure" } else { "" };
+    match msg {
+        Some(m) => format!(
+            "{FLASH_COOKIE}={}; Path=/partage/{token}; HttpOnly; SameSite=Lax; Max-Age=60{sec}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(m.as_bytes())
+        ),
+        None => format!("{FLASH_COOKIE}=; Path=/partage/{token}; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
+    }
+}
 
 /// Donneur d'une page d'envies : cookie « prénom (base64) . clé ».
 fn giver_of(headers: &axum::http::HeaderMap) -> Option<share::Giver> {
@@ -1305,41 +1327,33 @@ async fn share_post(
     let back = format!("/partage/{token}");
     let t = token.clone();
     let g = giver.clone();
-    let res = resolve::with_db(&st.db, move |c| {
-        let a = share::act(c, &t, &form, g.as_ref())?;
-        let shown = match &a {
-            Some(share::Act::Message(m)) => share::page_for(c, &t, g.as_ref(), Some(m))?,
-            _ => None,
-        };
-        Ok((a, shown))
-    })
-    .await;
-    let html_resp = |html: String| ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response();
+    let res = resolve::with_db(&st.db, move |c| share::act(c, &t, &form, g.as_ref())).await;
+    let _ = giver;
+    let secure = st.auth.cookie_secure;
+    // Toujours une redirection vers la page (recharger ne renvoie pas le formulaire) ; le message suit en cookie.
+    let redirect = |cookie: String| (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, back.clone())]).into_response();
     match res {
-        Ok((Some(share::Act::Giver(g)), _)) => {
-            (StatusCode::SEE_OTHER, [(header::SET_COOKIE, giver_cookie(Some(&g), st.auth.cookie_secure)), (header::LOCATION, back)]).into_response()
-        }
-        Ok((Some(share::Act::Forget), _)) => {
-            (StatusCode::SEE_OTHER, [(header::SET_COOKIE, giver_cookie(None, st.auth.cookie_secure)), (header::LOCATION, back)]).into_response()
-        }
-        Ok((Some(share::Act::Message(_)), Some((html, _)))) => html_resp(html),
-        Ok(_) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            let msg = format!("{e:#}");
-            let t = token.clone();
-            match resolve::with_db(&st.db, move |c| share::page_for(c, &t, giver.as_ref(), Some(&msg))).await {
-                Ok(Some((html, _))) => html_resp(html),
-                _ => StatusCode::NOT_FOUND.into_response(),
-            }
-        }
+        Ok(Some(share::Act::Giver(g))) => redirect(giver_cookie(Some(&g), secure)),
+        Ok(Some(share::Act::Forget)) => redirect(giver_cookie(None, secure)),
+        Ok(Some(share::Act::Message(m))) => redirect(flash_cookie(&token, Some(&m), secure)),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => redirect(flash_cookie(&token, Some(&format!("{e:#}")), secure)),
     }
 }
 
 /// Page partagée : pas d'`Auth` ici, personne n'est connecté. Un lien inconnu ou retiré répond 404.
 async fn share_page(State(st): State<AppState>, Path(token): Path<String>, headers: axum::http::HeaderMap) -> Response {
     let giver = giver_of(&headers);
-    match resolve::with_db(&st.db, move |c| share::page_for(c, &token, giver.as_ref(), None)).await {
-        Ok(Some((html, _))) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response(),
+    let flash = flash_of(&headers);
+    let clear = flash.as_ref().map(|_| flash_cookie(&token, None, st.auth.cookie_secure));
+    match resolve::with_db(&st.db, move |c| share::page_for(c, &token, giver.as_ref(), flash.as_deref())).await {
+        Ok(Some((html, _))) => {
+            let mut resp = ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response();
+            if let Some(c) = clear.and_then(|c| axum::http::HeaderValue::from_str(&c).ok()) {
+                resp.headers_mut().insert(header::SET_COOKIE, c);
+            }
+            resp
+        }
         Ok(None) => (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "<!DOCTYPE html><meta charset=utf-8><title>Lien retiré</title><p>Ce lien de partage n’existe pas ou a été retiré.").into_response(),
         Err(e) => {
             tracing::warn!("page partagée : {e:#}");

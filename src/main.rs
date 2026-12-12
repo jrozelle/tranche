@@ -295,6 +295,10 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : type aligné sur sa série")),
         Err(e) => tracing::warn!("types alignés sur les séries : {e:#}"),
     }
+    match resolve::with_db(&database, |c| resolve::align_series_types(c)).await {
+        Ok(v) => v.iter().for_each(|t| tracing::info!("série « {t} » : type aligné sur ses livres")),
+        Err(e) => tracing::warn!("types des séries : {e:#}"),
+    }
     // Notifications « nouveau tome » : clé du serveur gardée dans les données ; un passage toutes les 10 minutes.
     let vapid = std::sync::Arc::new(push::Vapid::load_or_create(&data_dir())?);
     if pace > 0 {
