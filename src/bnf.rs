@@ -268,11 +268,9 @@ fn parse_pages(s: &str) -> Option<i64> {
 }
 
 fn parse_price(s: &str) -> Option<i64> {
-    // Avant l'euro, la BnF note le prix en francs (« 48 F », « 95 FRF ») : converti au taux officiel. L'appli
-    // tient un prix de plus de cinq ans pour ancien (achats estimés d'après les prix actuels).
-    let francs = !(s.contains("EUR") || s.contains('€'))
-        && s.split(|c: char| !c.is_alphabetic()).any(|w| w == "F" || w == "FRF" || w == "FF");
-    if !(s.contains("EUR") || s.contains('€') || francs) {
+    // Euros seulement : un prix en francs (« 4 F » en 1972) converti donnerait 0,61 €, absurde comme valeur à
+    // neuf ; un livre épuisé prend plutôt le prix de son édition actuelle (resolve::fill_missing_prices).
+    if !(s.contains("EUR") || s.contains('€')) {
         return None;
     }
     let num: String = s
@@ -281,7 +279,6 @@ fn parse_price(s: &str) -> Option<i64> {
         .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.')
         .collect();
     let v: f64 = num.replace(',', ".").parse().ok()?;
-    let v = if francs { v / 6.55957 } else { v };
     Some((v * 100.0).round() as i64).filter(|c| *c > 0)
 }
 
@@ -364,8 +361,7 @@ mod tests {
         assert_eq!(parse_pages("3 vol. (481, 465, 503 p.)"), None);
         assert_eq!(parse_pages("2 vol."), None);
         assert_eq!(parse_price("18 EUR"), Some(1800));
-        assert_eq!(parse_price("95 F"), Some(1448), "francs convertis");
-        assert_eq!(parse_price("48 FRF"), Some(732));
+        assert_eq!(parse_price("95 F"), None, "francs : pas une valeur à neuf");
         assert_eq!(parse_price("Br."), None);
     }
 }

@@ -135,9 +135,12 @@ async fn me(auth: Auth, State(st): State<AppState>) -> ApiResult<Json<Value>> {
 }
 
 fn users(c: &Connection) -> Result<Vec<Value>> {
-    let mut st = c.prepare("SELECT name, display, role FROM user WHERE deleted_at IS NULL ORDER BY name")?;
+    // « color » : rang d'arrivée dans le foyer ; la couleur d'une personne ne change pas quand on en ajoute une.
+    let mut st = c.prepare(
+        "SELECT name, display, role, ROW_NUMBER() OVER (ORDER BY created_at, name) - 1 FROM user WHERE deleted_at IS NULL ORDER BY name",
+    )?;
     let rows = st.query_map([], |r| {
-        Ok(json!({ "name": r.get::<_, String>(0)?, "display": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)? }))
+        Ok(json!({ "name": r.get::<_, String>(0)?, "display": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)?, "color": r.get::<_, i64>(3)? }))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -238,7 +241,7 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
     // Un scan « inconnu » fait hors ligne : la fiche est cherchée quand il arrive, pour la prochaine fois.
     let unknown_scan = kind == "scan" && op["verdict"].as_str() == Some("unknown");
     // Un EAN qui n'est pas un ISBN : aucun catalogue à interroger.
-    let to_resolve = (matches!(kind.as_str(), "add_copy" | "confirm_copy") || unknown_scan)
+    let to_resolve = (matches!(kind.as_str(), "add_copy" | "confirm_copy" | "set_wish") || unknown_scan)
         .then(|| isbn.clone().filter(|i| isbn::normalize(i).is_some()))
         .flatten();
 
@@ -264,7 +267,7 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
             "set_read" => set_read(&tx, &op, &user)?,
             "add_member" => add_member(&tx, &op)?,
             "announce_entry" => announce_entry(&tx, &op)?,
-            "set_wish" => set_wish(&tx, &op, &user)?,
+            "set_wish" => set_wish(&tx, &op, isbn.as_deref(), &user)?,
             "lend" => lend(&tx, &op, &user)?,
             "return_loan" => return_loan(&tx, &op)?,
             other => bail!("opération inconnue « {other} »"),
@@ -493,8 +496,17 @@ pub fn merge_imported(c: &Connection, copy_id: &str) -> Result<Option<String>> {
 
 /// Lu / pas lu, pour la personne connectée. Pas lu efface la marque (supprimée, pour que la synchro la propage).
 /// Envie (ou plus d'envie) d'un livre, pour soi ou pour un autre membre du foyer (`for`, un enfant).
-fn set_wish(c: &Connection, op: &Value, me: &str) -> Result<Value> {
-    let edition_id = op["edition_id"].as_str().ok_or_else(|| anyhow!("edition_id manquant"))?;
+fn set_wish(c: &Connection, op: &Value, isbn13: Option<&str>, me: &str) -> Result<Value> {
+    // Par édition connue, ou par ISBN (livre scanné ou trouvé en ligne, fiche créée puis complétée en arrière-plan).
+    let by_isbn;
+    let edition_id = match (op["edition_id"].as_str(), isbn13) {
+        (Some(e), _) => e,
+        (None, Some(i)) => {
+            by_isbn = edition_for(c, i, op)?;
+            by_isbn.as_str()
+        }
+        (None, None) => bail!("ni édition ni ISBN"),
+    };
     let user = op["for"].as_str().unwrap_or(me);
     if user != me {
         anyhow::ensure!(user != "commun", "« commun » n'a pas d'envies");
@@ -553,6 +565,9 @@ fn return_loan(c: &Connection, op: &Value) -> Result<Value> {
     let now = db::now_ms();
     if op["cancel"].as_bool() == Some(true) {
         c.execute("UPDATE loan SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", rusqlite::params![loan_id, now])?;
+    } else if op["undo"].as_bool() == Some(true) {
+        // « Rendu » annulé : le même prêt reprend (le rappel de retard aussi, s'il n'était pas encore parti).
+        c.execute("UPDATE loan SET returned_at = NULL, updated_at = ?2 WHERE id = ?1", rusqlite::params![loan_id, now])?;
     } else {
         let at = op["returned_at"].as_i64().unwrap_or(now);
         c.execute("UPDATE loan SET returned_at = ?2, updated_at = ?3 WHERE id = ?1 AND returned_at IS NULL", rusqlite::params![loan_id, at, now])?;
@@ -574,6 +589,14 @@ fn announce_entry(c: &Connection, op: &Value) -> Result<Value> {
     };
     anyhow::ensure!(ok_date(published), "date de sortie invalide");
     let title = op["title"].as_str().map(str::trim).filter(|t| !t.is_empty());
+    // Un tome qui a déjà une édition est paru : on ne le fait pas redevenir « à paraître » en silence.
+    let known: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM series_entry e JOIN series_entry_edition l ON l.entry_id = e.id AND l.deleted_at IS NULL
+                         WHERE e.series_id = ?1 AND e.number = ?2 AND e.out_of_numbering = 0 AND e.deleted_at IS NULL)",
+        [series_id, number],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(!known, "le T.{number} est déjà paru");
     let entry = db::ensure_entry(c, series_id, Some(number), title, false)?;
     let now = db::now_ms();
     c.execute(
@@ -675,12 +698,11 @@ fn apply_edition_fields(c: &Connection, edition_id: &str, fields: &Value) -> Res
     let mut sources: Map<String, Value> = serde_json::from_str(&sources).unwrap_or_default();
     let now = db::now_ms();
     for f in EDITABLE {
-        let v = &fields[*f];
-        if v.is_null() {
-            continue;
-        }
+        // Absent : rien ; null explicite : champ vidé à la main (sauf le titre et le type, toujours requis).
+        let Some(v) = fields.get(*f) else { continue };
         let sql = format!("UPDATE edition SET {f} = ?2, updated_at = ?3 WHERE id = ?1");
         match v {
+            Value::Null if !matches!(*f, "title" | "book_type") => c.execute(&sql, rusqlite::params![edition_id, rusqlite::types::Null, now])?,
             Value::Number(n) => c.execute(&sql, rusqlite::params![edition_id, n.as_i64(), now])?,
             Value::String(s) => c.execute(&sql, rusqlite::params![edition_id, s, now])?,
             _ => continue,
@@ -1359,17 +1381,33 @@ mod tests {
     }
 
     #[test]
+    fn edition_field_cleared() {
+        let c = base();
+        let ed = edition(&c, None, "OPA");
+        c.execute("UPDATE edition SET price_cents = 650, pages = 48 WHERE id = ?1", [&ed]).unwrap();
+        apply_edition_fields(&c, &ed, &json!({ "price_cents": null, "title": null })).unwrap();
+        let (p, n, t): (Option<i64>, Option<i64>, String) = c.query_row("SELECT price_cents, pages, title FROM edition WHERE id = ?1", [&ed], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((p, n, t.as_str()), (None, Some(48), "OPA"), "prix vidé, pages intactes, titre jamais vidé");
+        let locked: String = c.query_row("SELECT locked FROM edition WHERE id = ?1", [&ed], |r| r.get(0)).unwrap();
+        assert!(locked.contains("price_cents"), "le prix vidé reste vide (verrouillé)");
+    }
+
+    #[test]
     fn wishes() {
         let c = base();
         db::declare_user(&c, "bob", "Bob").unwrap();
         let ed = edition(&c, None, "OPA");
-        set_wish(&c, &json!({ "edition_id": ed }), "alice").unwrap();
-        set_wish(&c, &json!({ "edition_id": ed, "for": "bob", "note": "pour Noël" }), "alice").unwrap();
-        set_wish(&c, &json!({ "edition_id": ed, "on": false }), "alice").unwrap();
-        set_wish(&c, &json!({ "edition_id": ed }), "alice").unwrap();
+        set_wish(&c, &json!({ "edition_id": ed }), None, "alice").unwrap();
+        set_wish(&c, &json!({ "edition_id": ed, "for": "bob", "note": "pour Noël" }), None, "alice").unwrap();
+        set_wish(&c, &json!({ "edition_id": ed, "on": false }), None, "alice").unwrap();
+        set_wish(&c, &json!({ "edition_id": ed }), None, "alice").unwrap();
         let n: i64 = c.query_row("SELECT count(*) FROM wish WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2);
-        assert!(set_wish(&c, &json!({ "edition_id": ed, "for": "inconnu" }), "alice").is_err());
+        assert!(set_wish(&c, &json!({ "edition_id": ed, "for": "inconnu" }), None, "alice").is_err());
+        // Par ISBN : la fiche est créée (à compléter en arrière-plan).
+        let r = set_wish(&c, &json!({}), Some("9782070360024"), "alice").unwrap();
+        let t: String = c.query_row("SELECT title FROM edition WHERE id = ?1", [r["edition_id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+        assert!(t.contains("9782070360024"));
     }
 
     #[test]
@@ -1381,6 +1419,10 @@ mod tests {
         assert!(lend(&c, &json!({ "loan_id": "l2", "copy_id": "k", "borrower": "Léa" }), "alice").is_err(), "déjà prêté");
         lend(&c, &json!({ "loan_id": "l1", "copy_id": "k", "borrower": "Marc" }), "alice").unwrap();
         assert!(lend(&c, &json!({ "loan_id": "l3", "copy_id": "k", "borrower": "Léa", "due_at": "demain" }), "alice").is_err());
+        return_loan(&c, &json!({ "loan_id": "l1" })).unwrap();
+        return_loan(&c, &json!({ "loan_id": "l1", "undo": true })).unwrap();
+        let back: Option<i64> = c.query_row("SELECT returned_at FROM loan WHERE id = 'l1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(back, None, "rendu annulé : le prêt reprend");
         return_loan(&c, &json!({ "loan_id": "l1" })).unwrap();
         lend(&c, &json!({ "loan_id": "l2", "copy_id": "k", "borrower": "Léa" }), "alice").unwrap();
         let open: i64 = c.query_row("SELECT count(*) FROM loan WHERE returned_at IS NULL AND deleted_at IS NULL", [], |r| r.get(0)).unwrap();
@@ -1397,6 +1439,9 @@ mod tests {
             .unwrap();
         assert_eq!((n.as_str(), p.as_str(), t.as_str()), ("7", "2027-03-15", "Le retour"));
         assert!(announce_entry(&c, &json!({ "series_id": s, "number": "8", "published": "mars" })).is_err());
+        let ed = edition(&c, None, "Sept");
+        db::link_entry_edition(&c, r["entry_id"].as_str().unwrap(), &ed).unwrap();
+        assert!(announce_entry(&c, &json!({ "series_id": s, "number": "7", "published": "2028-01-01" })).is_err(), "déjà paru");
         assert!(announce_entry(&c, &json!({ "series_id": s, "number": "HS", "published": "2027" })).is_err());
     }
 

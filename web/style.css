@@ -17,10 +17,14 @@
   --missing: #ec8a3e;
   --unknown: #6f747e;
   --danger: #ec5a50;
-  --o0: #5b8fd0;
-  --o1: #d0679a;
-  --o2: #7fa349;
-  --o3: #c0874a;
+  /* Membres du foyer : palette catégorielle validée sur le fond sombre (contraste, daltonisme), ordre fixe. */
+  --o0: #338ced;
+  --o1: #e76624;
+  --o2: #00a888;
+  --o3: #d28e05;
+  --o4: #e24d8b;
+  --o5: #0aac23;
+  --o6: #9887ef;
   --oc: #7d818a;
   --radius: 6px;
   --tab-h: 62px;
@@ -265,6 +269,9 @@ a { color: var(--accent); }
 .owner.o-1 { background: var(--o1); }
 .owner.o-2 { background: var(--o2); }
 .owner.o-3 { background: var(--o3); }
+.owner.o-4 { background: var(--o4); }
+.owner.o-5 { background: var(--o5); }
+.owner.o-6 { background: var(--o6); }
 
 /* --- Pages détail (livre, série, univers) : fond flouté de la couverture, façon caliBlur --- */
 .page { position: relative; padding: 0 1rem 2rem; isolation: isolate; }
@@ -1416,3 +1423,17 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .panel.stats summary h3 { margin: 0; }
 .panel.stats summary::after { content: '›'; margin-left: auto; color: var(--muted); transition: transform .15s; }
 .panel.stats details[open] summary::after { transform: rotate(90deg); }
+
+/* Recherche en ligne : ajouter ou mettre en envie */
+.list.online li { display: flex; align-items: center; gap: .7rem; }
+.list.online li > div { flex: 1; min-width: 0; }
+.online-acts { display: flex; gap: .4rem; align-items: center; flex: none; }
+.btn.is-wished { color: var(--accent); }
+.code-actions { margin-top: .6rem; }
+.online-line { margin-top: 1rem; }
+
+/* Collection : « À faire » et statistiques empilés à côté des valeurs (pas de grand vide sous « À faire ») */
+.panel-stack { display: grid; gap: 1rem; align-content: start; min-width: 0; }
+
+/* Carte d'un tome : la pastille « Lu » à droite, le numéro reste visible à gauche */
+.tile .pill.read { left: auto; right: 6px; }

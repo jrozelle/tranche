@@ -150,7 +150,8 @@ pub fn page(c: &Connection, token: &str) -> Result<Option<(String, HashSet<Strin
                 .collect::<rusqlite::Result<_>>()?;
             let items: Vec<String> = eds.iter().filter_map(|e| book(c, e).ok().flatten()).map(|b| line(&b, &mut covers)).collect();
             let list = if items.is_empty() { "<p class=\"m\">Rien pour l'instant : tout a été offert !</p>".to_string() } else { format!("<ul class=\"l\">{}</ul>", items.join("")) };
-            (format!("Envies de {who}"), format!("<h1>Envies de {}</h1><p class=\"m\">{} livre{}</p>{list}", esc(&who), eds.len(), if eds.len() > 1 { "s" } else { "" }))
+            let de = if who.chars().next().is_some_and(|c| "AEIOUYÉÈÊÂÎÔÛaeiouyéèêâîôûHh".contains(c)) { "d’" } else { "de " };
+            (format!("Envies {de}{who}"), format!("<h1>Envies {de}{}</h1><p class=\"m\">{} livre{}</p>{list}", esc(&who), eds.len(), if eds.len() > 1 { "s" } else { "" }))
         }
         "livre" => {
             let Some(b) = book(c, &target)? else { return Ok(None) };
@@ -243,7 +244,7 @@ mod tests {
         assert_eq!(create(&c, "envies", "alice", "alice").unwrap(), t, "même lien");
         assert!(t.len() >= 32);
         let (html, covers) = page(&c, &t).unwrap().unwrap();
-        assert!(html.contains("Envies de Alice") && html.contains("Un &lt;titre&gt;"));
+        assert!(html.contains("Envies d’Alice") && html.contains("Un &lt;titre&gt;"));
         assert!(covers.contains("a.jpg"));
         // Livre arrivé : l'envie disparaît de la page.
         c.execute("INSERT INTO copy (id, edition_id, owner, status, created_at, updated_at) VALUES ('k', ?1, 'alice', 'possede', 5, 5)", [&ed]).unwrap();

@@ -739,7 +739,9 @@ export class Catalog {
       return { ...base, kind: 'owned', edition: ed, isbn: ed.isbn13, copies: tile.copies, viaIntegrale: !tile.single && tile.inIntegrale };
     }
     const doubt = tile.state === 'manquant' ? this.doubt(series.id, tile.entry) : null;
-    return { ...base, kind: tile.state === 'a_paraitre' ? 'upcoming' : 'missing', edition: tile.edition, isbn: tile.edition?.isbn13 ?? null, copies: [], doubt };
+    // Série collectionnée en intégrales : le tome n'est pas « manquant », on attend son intégrale.
+    const kind = tile.state === 'a_paraitre' ? 'upcoming' : tile.state === 'attente' ? 'waiting' : 'missing';
+    return { ...base, kind, edition: tile.edition, isbn: tile.edition?.isbn13 ?? null, copies: [], doubt };
   }
 
   /** Verdict d'un résultat de recherche (un livre possédé ou un tome connu). */
