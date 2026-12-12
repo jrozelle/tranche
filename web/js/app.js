@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=65';
-import * as sync from './sync.js?v=65';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=65';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=65';
+import * as store from './store.js?v=66';
+import * as sync from './sync.js?v=66';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=66';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=66';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1919,7 +1919,7 @@ function renderLibrary() {
         <div id="lib-todo"></div>
         <div class="toolbar"><span class="count" id="lib-count"></span>
           <div class="tools">
-            <div class="seg who-seg" id="f-who" role="group" aria-label="Livres affichés" hidden><button data-who="me">Mes livres</button><button data-who=""><span class="wide-only">Tout le foyer</span><span class="narrow-only">Foyer</span></button></div>
+            <div class="seg who-seg" id="f-who" role="group" aria-label="Livres affichés" hidden><button data-who="me">Mes livres</button><button data-who="">Tout le foyer</button></div>
             <label class="sort-sel"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h13M3 12h9M3 18h5M18 9v11M15 17l3 3 3-3"/></svg><select id="f-sort" aria-label="Tri">${Object.entries(SORTS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
             ${Object.entries(FILTERS).map(([k, f]) => `<select id="f-${k}" class="wide-only" aria-label="${f.label}"></select>`).join('')}
             <button class="fbtn narrow-only" id="f-open">Filtres</button>

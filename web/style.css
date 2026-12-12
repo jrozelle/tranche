@@ -1697,3 +1697,19 @@ body.role-lecteur .basket-bar { display: none; }
 
 /* Le toast ne recouvre pas une feuille ouverte : il passe en haut */
 body:has(#sheet:not([hidden])) .toast { top: calc(var(--safe-t) + .8rem); bottom: auto; }
+
+/* --- Haut des onglets sur téléphone : même construction partout ---
+   1re rangée : le contrôle segmenté principal, pleine largeur (Mes livres / Foyer, Pour moi / Tout le foyer,
+   Toutes / À compléter) ; puis les autres réglages ; même écart sous la recherche dans chaque onglet. */
+@media (max-width: 699px) {
+  #lib-home .tools #f-who:not([hidden]) { display: flex; flex-basis: 100%; }
+  #lib-home .tools #f-who button { flex: 1 1 0; }
+  #lib-home .tools .sort-sel { flex: 1 1 auto; }
+  #lib-home .tools .sort-sel select { max-width: none; width: 100%; }
+  .buy > .buy-who { margin-top: 11px; }
+  /* Listes d'À acheter sur la marge commune de 16 px (Prochains débordait à 9 px) */
+  .buy .buy-next { padding-left: 0; padding-right: 0; }
+}
+/* Prochains : même retrait que les Envies (la ligne déborde de 7,5 px pour le survol, la couverture tombe sur 16 px) */
+.buy-next li { padding-left: 7.5px; padding-right: 7.5px; }
+.buy-next .buy-item { padding-left: 0; }
