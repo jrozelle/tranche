@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql"), includ
     include_str!("../migrations/010_tomes_decouverts.sql"),
     include_str!("../migrations/011_format_collection.sql"),
     include_str!("../migrations/012_pages_volumes.sql"),
+    include_str!("../migrations/013_type_jeunesse.sql"),
 ];
 
 /// Connexion partagée. SQLite n'accepte qu'un écrivain : un verrou suffit à l'échelle d'un foyer.
@@ -36,6 +37,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql).with_context(|| format!("migration {}", i + 1))?;
+        if sql.contains("writable_schema") {
+            // Schéma réécrit à la main : le compteur de schéma avance pour que SQLite relise la définition.
+            let v: i64 = tx.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+            tx.execute_batch(&format!("PRAGMA writable_schema = ON; PRAGMA schema_version = {}; PRAGMA writable_schema = OFF;", v + 1))?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
         tx.commit()?;
     }
@@ -258,6 +264,15 @@ mod tests {
         assert_eq!(name_key("XIII"), "xiii");
         assert_eq!(name_key("Les aventures de Blake et Mortimer."), "blake et mortimer");
         assert_eq!(name_key("Une aventure d'Astérix"), "asterix");
+    }
+
+    #[test]
+    fn jeunesse_type_accepted() {
+        let c = open(std::path::Path::new(":memory:")).unwrap();
+        c.execute("INSERT INTO edition (id, title, book_type, created_at, updated_at) VALUES ('x', 'Album', 'jeunesse', 0, 0)", []).unwrap();
+        assert!(c.execute("INSERT INTO edition (id, title, book_type, created_at, updated_at) VALUES ('y', 'Album', 'nimporte', 0, 0)", []).is_err());
+        let ok: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(ok, "ok");
     }
 
     #[test]

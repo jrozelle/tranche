@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=40';
-import * as sync from './sync.js?v=40';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=40';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=40';
+import * as store from './store.js?v=41';
+import * as sync from './sync.js?v=41';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=41';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=41';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -13,7 +13,7 @@ const h = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 const TYPES = {
-  bd: 'BD', comics: 'Comics', manga: 'Manga', roman: 'Roman', livre_illustre: 'Livre illustré',
+  bd: 'BD', comics: 'Comics', manga: 'Manga', roman: 'Roman', livre_illustre: 'Livre illustré', jeunesse: 'Jeunesse',
   beau_livre: 'Beau livre', photo: 'Livre photo', guide: 'Guide', autre: 'Autre',
 };
 const STATUS = { possede: 'Possédé', doublon: 'Doublon', a_vendre: 'À vendre' };

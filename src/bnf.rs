@@ -26,6 +26,8 @@ pub struct Notice {
     pub publisher: Option<String>,
     pub year: Option<String>,
     pub pages: Option<i64>,
+    /// Public visé (UNIMARC 100$a, positions 17 à 19) : « b » = 0-5 ans, « c » = 5-10 ans, « m » = adultes…
+    pub audience: Option<String>,
     pub language: Option<String>,
     pub price_cents: Option<i64>,
     pub series: Option<SeriesRef>,
@@ -186,6 +188,7 @@ fn parse_record(rec: roxmltree::Node) -> Notice {
         .map(|c| c.replace("couv. ill. en coul.", "").replace("couv. ill.", "").contains("ill"))
         .unwrap_or(false);
     n.language = sub(first("101"), 'a');
+    n.audience = sub(first("100"), 'a').and_then(|a| a.get(17..20).map(|x| x.trim().to_string())).filter(|x| !x.is_empty());
 
     // 461 est la vraie série ; 225 est parfois une collection d'éditeur, en repli seulement.
     if let Some(f) = first("461") {

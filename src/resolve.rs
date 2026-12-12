@@ -98,6 +98,15 @@ pub fn says_integrale(t: &str) -> bool {
     db::name_key(t).split(' ').any(|w| w == "integrale")
 }
 
+fn youth_publisher(p: &str) -> bool {
+    const YOUTH: &[&str] = &[
+        "jeunesse", "école des loisirs", "ecole des loisirs", "pastel", "kaléidoscope", "kaleidoscope", "père castor", "pere castor",
+        "auzou", "usborne", "rue du monde", "lito", "mango", "hélium", "helium", "sarbacane", "thierry magnier", "les grandes personnes",
+        "memo", "minedition", "milan", "bayard", "fleurus",
+    ];
+    YOUTH.iter().any(|y| p.contains(y))
+}
+
 fn guess_type(n: &bnf::Notice) -> &'static str {
     let publisher = n.publisher.as_deref().unwrap_or("").to_lowercase();
     const MANGA: &[&str] = &["kana", "ki-oon", "pika", "kurokawa", "glénat manga", "akata", "kazé", "doki-doki", "naban"];
@@ -106,6 +115,10 @@ fn guess_type(n: &bnf::Notice) -> &'static str {
         "manga"
     } else if COMICS.iter().any(|m| publisher.contains(m)) {
         "comics"
+    } else if n.illustrated && n.pages.is_none_or(|p| p <= 80) && (youth_publisher(&publisher) || n.audience.as_deref().is_some_and(|a| a.contains('b'))) {
+        // Album pour enfants : éditeur jeunesse, ou public « 0-5 ans » selon la BnF. Pas les romans illustrés
+        // d'une collection jeunesse (plus de 80 pages), ni une BD d'un éditeur de BD.
+        "jeunesse"
     } else if n.illustrated && n.pages.is_none_or(|p| p <= 120) {
         "bd"
     } else if n.illustrated {
@@ -845,6 +858,23 @@ fn shrink(bytes: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// Album pour enfants : éditeur jeunesse ou public 0-5 ans, illustré et mince. Un roman jeunesse épais reste
+    /// un roman, une BD d'éditeur de BD reste une BD.
+    #[test]
+    fn youth_album_guessed() {
+        let n = |publisher: &str, pages: i64, audience: &str| bnf::Notice {
+            publisher: Some(publisher.into()),
+            pages: Some(pages),
+            illustrated: true,
+            audience: Some(audience.into()).filter(|a: &String| !a.is_empty()),
+            ..Default::default()
+        };
+        assert_eq!(guess_type(&n("L'École des loisirs", 32, "")), "jeunesse");
+        assert_eq!(guess_type(&n("Les Éditions Quelconques", 24, "b")), "jeunesse");
+        assert_eq!(guess_type(&n("Gallimard-Jeunesse", 400, "c")), "livre_illustre");
+        assert_eq!(guess_type(&n("Dargaud", 48, "m")), "bd");
+    }
+
     /// La BnF dit « Gideon Falls », tome 2 ; Google dit « Gideon Falls Intégrale Volume 2 » : c'est une intégrale.
     #[test]
     fn integrale_seen_by_google() {

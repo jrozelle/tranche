@@ -5,7 +5,7 @@
 // Quand elle expire, Traefik répond par une redirection vers cette page (ou un 401) : l'application continue
 // hors ligne et propose de se reconnecter, sans jamais perdre les opérations en attente.
 
-import * as store from './store.js?v=40'; // même version que app.js : un seul module en mémoire
+import * as store from './store.js?v=41'; // même version que app.js : un seul module en mémoire
 
 let running = null;
 const listeners = new Set();
