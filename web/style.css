@@ -1524,3 +1524,15 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .form .re-opt, .re-opt { display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: .6rem; min-height: 44px; text-align: left; }
 .form .re-opt input[type=radio], .form .re-opt input[type=checkbox] { width: 22px; height: 22px; flex: none; margin: 0; }
 .form .re-opt input[name=who] { flex: 1; min-width: 0; width: auto; }
+
+/* Fiche d'un résultat de recherche en ligne */
+.online-row { cursor: pointer; }
+.oinfo { display: flex; gap: 1rem; align-items: flex-start; }
+.oinfo h2 { margin-top: 0; }
+.oinfo-cover { width: 110px; flex: none; border-radius: 6px; }
+.oinfo-others { margin: .8rem 0; padding: .6rem .8rem; border-left: 3px solid var(--accent); background: var(--surface); border-radius: 6px; }
+.oinfo-others ul { margin: .3rem 0 0; padding-left: 1rem; }
+.oinfo-desc summary { cursor: pointer; font-weight: 600; min-height: 44px; display: flex; align-items: center; }
+.oinfo-desc p { white-space: pre-line; }
+.v-read-plain { color: var(--ok); font-weight: 600; }
+.back-link { margin: 0 0 .4rem; min-height: 44px; }

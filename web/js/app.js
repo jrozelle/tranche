@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=60';
-import * as sync from './sync.js?v=60';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=60';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=60';
+import * as store from './store.js?v=61';
+import * as sync from './sync.js?v=61';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=61';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=61';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1991,6 +1991,8 @@ function onLibraryClick(e) {
   if (ow) return wishByIsbn(ow);
   const owf = e.target.closest('[data-owish-for]')?.dataset.owishFor;
   if (owf) return pickPerson('Envie de qui ?').then((who) => who && wishByIsbn(owf, who));
+  const oinfo = !e.target.closest('button') && e.target.closest('[data-oinfo]')?.dataset.oinfo;
+  if (oinfo) return openOnlineInfo(oinfo);
   const ord = e.target.closest('[data-oread]')?.dataset.oread;
   if (ord) return openReadElsewhere(cat.byIsbn.get(ord) ? { ed: cat.byIsbn.get(ord) } : { isbn: ord, title: onlineTitle(ord) }, () => renderLibrary());
   const oa = e.target.closest('[data-oadd]')?.dataset.oadd;
@@ -4304,6 +4306,66 @@ const onlineCache = new Map();
 /** Titre d'un livre trouvé en ligne (pour préremplir l'ajout avant que la fiche complète n'arrive). */
 const onlineTitle = (isbn) => [...onlineCache.values()].flat().find((r) => r.isbn13 === isbn)?.title ?? '';
 
+const LANGS = { en: 'en anglais', it: 'en italien', es: 'en espagnol', de: 'en allemand', nl: 'en néerlandais', pt: 'en portugais', ja: 'en japonais' };
+/** « en anglais » pour une édition qui n'est pas en français ; rien pour le français ou une langue inconnue. */
+const langName = (l) => (l && l !== 'fr' ? LANGS[l] ?? `langue : ${l}` : '');
+
+/**
+ * Fiche d'un résultat de recherche en ligne : de quoi vérifier l'édition avant de l'ajouter ou d'en avoir envie
+ * (éditeur, date, pages, langue, EAN, prix, résumé), et ce que la bibliothèque a déjà de ce titre. back : revenir
+ * aux résultats (la feuille de recherche se rouvre), sinon la fiche se ferme.
+ */
+function openOnlineInfo(isbn, back = null) {
+  const r = [...onlineCache.values()].flat().find((x) => x.isbn13 === isbn);
+  if (!r) return;
+  const known = cat.byIsbn.get(isbn);
+  const owned = known && cat.copiesOf(known.id).length;
+  const title = [r.title, r.subtitle].filter(Boolean).join(' — ') || isbn;
+  // Même titre ailleurs dans la bibliothèque : une autre édition (à comparer avant d'acheter celle-ci).
+  const key = normalize(r.title ?? '');
+  const others = key.length >= 3 ? [...new Set(cat.copies.map((c) => c.edition_id))].map((id) => cat.editions.get(id))
+    .filter((e) => e && e.isbn13 !== isbn && (normalize(e.title) === key || normalize(displayTitle(e)) === key)).slice(0, 3) : [];
+  const read = known && me ? cat.readOf(known.id, me) : null;
+  const wished = known && cat.wishByEdition.get(known.id)?.has(me);
+  const facts = [r.publisher, r.published && (/^\d{4}-\d{2}-\d{2}/.test(r.published) ? frDate(r.published) : r.published), r.pages > 4 && `${r.pages} pages`, r.price_cents > 0 && euros(r.price_cents)].filter(Boolean);
+  openSheet(`${back ? '<button class="link back-link" data-act="back">‹ Résultats</button>' : ''}
+    <div class="oinfo">${r.cover_url ? `<img class="cover oinfo-cover" alt="" referrerpolicy="no-referrer" src="${h(r.cover_url)}">` : ''}
+      <div><h2>${h(title)}</h2>${r.authors?.length ? `<p>${h(r.authors.join(', '))}</p>` : ''}
+        <p class="sub">${h(facts.join(' · '))}</p>
+        ${langName(r.language) ? `<p class="warn">Édition ${h(langName(r.language))}</p>` : ''}
+        <p class="sub">EAN <b class="ean" data-ean="${h(isbn)}" role="button" tabindex="0" title="Copier l’EAN">${h(isbn)}</b></p></div></div>
+    ${owned ? `<p class="v-read-plain">✓ Cette édition est dans la bibliothèque. <button class="link" data-act="open-known">Voir la fiche</button></p>` : ''}
+    ${others.length ? `<div class="oinfo-others"><p><b>Déjà dans la bibliothèque, autre édition :</b></p><ul>${others.map((e) => `<li><button class="link" data-open-ed="${h(e.id)}">${h(displayTitle(e))}</button> <span class="sub">${h([cat.publisherOf(e), yearOf(e) || '', e.pages > 4 ? `${e.pages} p.` : ''].filter(Boolean).join(' · '))}</span></li>`).join('')}</ul></div>` : ''}
+    ${read ? `<p class="v-read-plain">✓ ${h(readNote(read))}</p>` : ''}
+    ${r.description ? `<details class="oinfo-desc"><summary>Lire le résumé ›</summary><p>${h(r.description)}</p></details>` : ''}
+    ${r.categories?.length ? `<p class="sub">${h(r.categories.join(' · '))}</p>` : ''}
+    <p class="sub">Fiche Google Books : elle sera complétée par la BnF à l’ajout.</p>
+    <div class="actions">${owned ? '' : `${me ? `<button class="btn" data-act="wish" ${wished ? 'disabled' : ''}>${wished ? '♥ Dans mes envies' : '♡ Envie'}</button>` : ''}${me && !read ? '<button class="btn" data-act="read">Je l’ai lu</button>' : ''}${canEdit() ? '<button class="btn primary" data-act="add">Ajouter</button>' : ''}`}</div>`);
+  $('#sheet').onclick = async (e) => {
+    const a = e.target.closest('[data-act]')?.dataset.act;
+    const oe = e.target.closest('[data-open-ed]')?.dataset.openEd;
+    if (oe) return openBook(oe);
+    const ean = e.target.closest('[data-ean]')?.dataset.ean;
+    if (ean) {
+      try {
+        await navigator.clipboard.writeText(ean);
+        toast(`EAN ${h(ean)} copié`);
+      } catch {
+        // presse-papiers refusé
+      }
+      return;
+    }
+    if (a === 'back') return back();
+    if (a === 'open-known') return openBook(known.id);
+    if (a === 'wish') {
+      await wishByIsbn(isbn);
+      return back ? back() : closeSheet();
+    }
+    if (a === 'read') return openReadElsewhere(known ? { ed: known } : { isbn, title: r.title }, back);
+    if (a === 'add') return openAddForm(cat.verdict(isbn), { title: r.title });
+  };
+}
+
 async function searchOnlineInto(out, q, { cachedOnly = false } = {}) {
   if (!out) return;
   if (cachedOnly && !onlineCache.has(q)) return;
@@ -4316,7 +4378,7 @@ async function searchOnlineInto(out, q, { cachedOnly = false } = {}) {
         const ed = cat.byIsbn.get(r.isbn13);
         const owned = ed && cat.copiesOf(ed.id).length;
         const wished = ed && cat.wishByEdition.get(ed.id)?.has(me);
-        return `<li>${r.cover_url ? `<img class="cover small" alt="" loading="lazy" referrerpolicy="no-referrer" src="${h(r.cover_url)}">` : ''}<div><b>${h(r.title ?? r.isbn13)}</b><div class="sub">${h([r.authors?.join(', '), r.publisher, r.published?.slice(0, 4)].filter(Boolean).join(' · '))}</div></div>
+        return `<li data-oinfo="${h(r.isbn13)}" class="online-row">${r.cover_url ? `<img class="cover small" alt="" loading="lazy" referrerpolicy="no-referrer" src="${h(r.cover_url)}">` : ''}<div><b>${h(r.title ?? r.isbn13)}</b><div class="sub">${h([r.authors?.join(', '), r.publisher, r.published?.slice(0, 4)].filter(Boolean).join(' · '))}${langName(r.language) ? ` · <span class="warn">${h(langName(r.language))}</span>` : ''}</div></div>
           <span class="online-acts">${owned ? '<span class="state-tag st-possede">✓ Vous l’avez</span>' : `${me ? `<button class="btn small${wished ? ' is-wished' : ''}" data-owish="${h(r.isbn13)}" ${wished ? 'disabled' : ''} aria-label="Envie : ${h(r.title ?? '')}">${wished ? '♥' : '♡'}</button>${users.length > 1 ? `<button class="btn small" data-owish-for="${h(r.isbn13)}" aria-label="Envie pour quelqu’un d’autre : ${h(r.title ?? '')}" title="Envie pour quelqu’un d’autre">♡…</button>` : ''}` : ''}<button class="btn small" data-oadd="${h(r.isbn13)}" aria-label="Ajouter : ${h(r.title ?? '')}">Ajouter</button>${me && !(cat.byIsbn.get(r.isbn13) && cat.readOf(cat.byIsbn.get(r.isbn13).id, me)) ? `<button class="btn small" data-oread="${h(r.isbn13)}" aria-label="Lu sans l’avoir : ${h(r.title ?? '')}" title="Je l’ai lu (emprunté, bibliothèque…)">Lu</button>` : ''}`}</span></li>`;
       }).join('')}</ul>`
       : '<p class="sub">Rien trouvé en ligne.</p>';
@@ -5252,6 +5314,18 @@ function openManual() {
     }
     const oa = e.target.closest('[data-oadd]')?.dataset.oadd;
     if (oa) return openAddForm(cat.verdict(oa), { title: onlineTitle(oa) });
+    // Revenir à la même recherche après une fiche ou un « Je l'ai lu ».
+    const q0 = $('#manual-form input').value.trim();
+    const backToResults = () => {
+      openManual();
+      $('#manual-form input').value = q0;
+      $('#manual-form input').oninput();
+      searchOnlineInto($('#online-results'), q0, { cachedOnly: true });
+    };
+    const ord = e.target.closest('[data-oread]')?.dataset.oread;
+    if (ord) return openReadElsewhere(cat.byIsbn.get(ord) ? { ed: cat.byIsbn.get(ord) } : { isbn: ord, title: onlineTitle(ord) }, backToResults);
+    const oinfo = !e.target.closest('button') && e.target.closest('[data-oinfo]')?.dataset.oinfo;
+    if (oinfo) return openOnlineInfo(oinfo, backToResults);
     const ak = e.target.closest('[data-add-known]')?.dataset.addKnown;
     if (ak) return openAddForm(cat.verdict(ak));
     const li = e.target.closest('[data-isbn],[data-edition]');

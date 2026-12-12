@@ -1420,8 +1420,14 @@ async fn search_online(_auth: Auth, State(st): State<AppState>, Query(q): Query<
         .map(|(isbn13, p)| json!({
             "isbn13": isbn13, "title": p.title, "subtitle": p.subtitle, "authors": p.authors,
             "publisher": p.publisher, "published": p.published, "cover_url": p.cover_url,
+            // Pour comparer les éditions sans quitter la recherche : pages, langue, prix, résumé, catégories.
+            "pages": p.pages, "language": p.language, "price_cents": p.price_cents, "categories": p.categories,
+            "description": p.description.map(|d| d.chars().take(2000).collect::<String>()),
         }))
         .collect();
+    // Les éditions françaises d'abord (Google glisse des éditions italiennes ou anglaises malgré le filtre de langue).
+    let mut out = out;
+    out.sort_by_key(|r| r["language"].as_str().is_some_and(|l| l != "fr"));
     Ok(Json(json!({ "results": out })))
 }
 
