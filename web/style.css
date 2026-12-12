@@ -1326,3 +1326,15 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 }
 /* Liste des livres sans numéro : « Hors-série » et « C’est le tome… » côte à côte, à droite. */
 .list .row-acts { display: flex; gap: .4rem; flex: none; flex-wrap: wrap; justify-content: flex-end; }
+
+/* Changer la couverture : les candidates côte à côte */
+.cover-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 12px; margin: 12px 0; }
+.cover-picks.busy { opacity: .5; pointer-events: none; }
+.cover-picks .none { grid-column: 1 / -1; }
+.cover-picks.found .none { display: none; }
+.cover-pick { display: flex; flex-direction: column; gap: 6px; padding: 0; background: none; border: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+.cover-pick[hidden] { display: none; }
+.cover-pick img { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 6px; box-shadow: 0 2px 8px rgb(0 0 0 / .35); }
+.cover-pick span { font-size: .8rem; color: var(--muted, #999); }
+.cover-pick:focus-visible img, .cover-pick:hover img { outline: 2px solid var(--accent, #e8a33d); outline-offset: 2px; }
+.cover-photo { cursor: pointer; }

@@ -19,6 +19,15 @@ pub fn normalize(code: &str) -> Option<String> {
     }
 }
 
+/// Code-barre d'un livre : son ISBN-13, ou à défaut un EAN-13 valide (livre offert par un libraire, édition de
+/// club, vieux livre à code interne). Aucun catalogue ne le connaît : la fiche se remplit à la main.
+pub fn book_code(code: &str) -> Option<String> {
+    normalize(code).or_else(|| {
+        let clean: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+        (clean.len() == 13 && clean.chars().all(|c| c.is_ascii_digit()) && check13(&clean[..12]) == clean.as_bytes()[12] - b'0').then_some(clean)
+    })
+}
+
 fn check13(first12: &str) -> u8 {
     let sum: u32 = first12
         .bytes()
@@ -44,6 +53,14 @@ fn valid10(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ean_without_isbn() {
+        assert_eq!(super::book_code("3010000092094").as_deref(), Some("3010000092094"));
+        assert_eq!(super::book_code("3010000092095"), None, "clé fausse");
+        assert_eq!(super::normalize("3010000092094"), None);
+        assert_eq!(super::book_code("978-2-253-00910-8").as_deref(), Some("9782253009108"));
+    }
+
     use super::*;
 
     #[test]

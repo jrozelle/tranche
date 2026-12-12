@@ -419,6 +419,54 @@ fn placed_by_title(conn: &Connection, series_id: &str, number: Option<&str>, tit
     })
 }
 
+/// Série qui commence au T.2 : la BnF ne numérote souvent pas le premier volume, publié avant qu'on sache qu'il
+/// y aurait une suite. Le seul livre sans numéro de la série (ni intégrale ni hors-série), paru au plus tard avec le
+/// T.2, devient le T.1. Renvoie les titres numérotés.
+pub fn number_first_volume(conn: &Connection) -> Result<Vec<String>> {
+    let candidates: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT s.id, e.id, COALESCE(e.title, '') FROM series s
+               JOIN series_entry e ON e.series_id = s.id AND e.deleted_at IS NULL AND e.out_of_numbering = 1 AND e.number IS NULL
+              WHERE s.deleted_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM series_entry r WHERE r.series_id = s.id AND r.deleted_at IS NULL AND r.out_of_numbering = 0 AND r.number = '1')
+                AND EXISTS (SELECT 1 FROM series_entry r WHERE r.series_id = s.id AND r.deleted_at IS NULL AND r.out_of_numbering = 0 AND r.number = '2')
+                AND (SELECT count(*) FROM series_entry o WHERE o.series_id = s.id AND o.deleted_at IS NULL AND o.out_of_numbering = 1 AND o.number IS NULL) = 1",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = Vec::new();
+    for (sid, entry, title) in candidates {
+        let year = |entry_sql: &str, arg: &str| -> Result<Option<String>> {
+            Ok(conn.query_row(
+                &format!(
+                    "SELECT min(substr(ed.published, 1, 4)) FROM series_entry_edition l JOIN edition ed ON ed.id = l.edition_id
+                      WHERE l.deleted_at IS NULL AND ed.deleted_at IS NULL AND ed.published IS NOT NULL AND l.entry_id = ({entry_sql})"
+                ),
+                [arg],
+                |r| r.get(0),
+            )?)
+        };
+        let titles: Vec<String> = conn
+            .prepare("SELECT ed.title FROM series_entry_edition l JOIN edition ed ON ed.id = l.edition_id WHERE l.entry_id = ?1 AND l.deleted_at IS NULL")?
+            .query_map([&entry], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if titles.is_empty() || titles.iter().chain([&title]).any(|t| says_integrale(t) || db::name_key(t).split(' ').any(|w| w == "hs" || w == "serie")) {
+            continue;
+        }
+        let first = year("?1", &entry)?;
+        let second = year("SELECT id FROM series_entry WHERE series_id = ?1 AND out_of_numbering = 0 AND number = '2' AND deleted_at IS NULL", &sid)?;
+        if !matches!((&first, &second), (Some(a), Some(b)) if a <= b) {
+            continue;
+        }
+        conn.execute(
+            "UPDATE series_entry SET number = '1', sort_key = 1, out_of_numbering = 0, updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![entry, db::now_ms()],
+        )?;
+        done.push(if title.is_empty() { titles[0].clone() } else { title });
+    }
+    Ok(done)
+}
+
 /// Réparation des rangements faits avant ces règles : un livre rangé seul sur un tome, ou sur un tome hors
 /// numérotation « 1-3 », est replacé selon `entries_for`. Un tome hors numérotation vidé est supprimé.
 /// Renvoie les titres déplacés.
@@ -671,6 +719,58 @@ impl Resolver {
 
     /// Tâche de fond du serveur : une couverture toutes les `pace`, une heure de pause si la BnF refuse,
     /// six heures quand il n'y a plus rien à chercher.
+    /// Couvertures possibles d'un livre, à choisir à la main : un poche réimprimé garde son ISBN et change de
+    /// couverture, aucune source ne sait laquelle on a. (source, adresse) ; les images absentes sont écartées par
+    /// l'appli, qui les charge elle-même.
+    pub async fn cover_candidates(&self, database: &db::Db, edition_id: &str) -> Result<Vec<(String, String)>> {
+        let eid = edition_id.to_string();
+        let (isbn, url): (Option<String>, Option<String>) =
+            with_db(database, move |c| Ok(c.query_row("SELECT isbn13, cover_url FROM edition WHERE id = ?1", [&eid], |r| Ok((r.get(0)?, r.get(1)?)))?)).await?;
+        let mut out: Vec<(String, String)> = Vec::new();
+        if let Some(i) = &isbn {
+            out.push(("Place des Libraires".into(), format!("https://images.epagine.fr/{}/{i}_1_75.jpg", &i[i.len() - 3..])));
+            out.push(("Open Library".into(), format!("https://covers.openlibrary.org/b/isbn/{i}-L.jpg?default=false")));
+            if let Ok(Some(g)) = sources::google_books(&self.http, i).await {
+                if let Some(u) = g.cover_url {
+                    out.push(("Google Livres".into(), u));
+                }
+            }
+        }
+        if let Some(u) = url {
+            let source = if u.contains("bnf.fr") { "BnF" } else if u.contains("google") { "Google Livres" } else { "Open Library" };
+            if !out.iter().any(|(_, x)| *x == u) {
+                out.push((source.into(), u));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Couverture choisie à la main (une source ou une photo) : enregistrée sous un nom neuf (les appareils ne
+    /// gardent pas l'ancienne en cache) et verrouillée : aucune source ne la remplacera.
+    pub async fn save_cover(&self, database: &db::Db, edition_id: &str, bytes: Vec<u8>) -> Result<String> {
+        let eid = edition_id.to_string();
+        let key: String = with_db(database, move |c| Ok(c.query_row("SELECT COALESCE(isbn13, id) FROM edition WHERE id = ?1", [&eid], |r| r.get(0))?)).await?;
+        let small = tokio::task::spawn_blocking(move || shrink(&bytes)).await??;
+        tokio::fs::create_dir_all(&self.covers_dir).await?;
+        let name = format!("{key}-{}.jpg", db::now_ms());
+        tokio::fs::write(self.covers_dir.join(&name), &small).await?;
+        let (eid, n) = (edition_id.to_string(), name.clone());
+        with_db(database, move |c| {
+            let locked: String = c.query_row("SELECT locked FROM edition WHERE id = ?1", [&eid], |r| r.get(0))?;
+            let mut locked: Vec<String> = serde_json::from_str(&locked).unwrap_or_default();
+            if !locked.iter().any(|f| f == "cover") {
+                locked.push("cover".into());
+            }
+            c.execute(
+                "UPDATE edition SET cover_path = ?2, locked = ?3, updated_at = ?4 WHERE id = ?1",
+                rusqlite::params![eid, n, serde_json::to_string(&locked)?, db::now_ms()],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(name)
+    }
+
     pub async fn cover_trickle(self, database: db::Db, pace: std::time::Duration) {
         loop {
             let pause = match self.fill_covers(&database, 30, pace, 200).await {
@@ -726,6 +826,13 @@ pub fn thumbnail(covers_dir: &std::path::Path, name: &str) -> Result<Option<Vec<
 }
 
 /// Réduit une image à 480 px de haut au plus et la réencode en JPEG.
+/// Adresse d'image qu'on accepte d'aller chercher pour une couverture choisie : les sources connues seulement.
+pub fn cover_host_allowed(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    u.scheme() == "https"
+        && matches!(u.host_str(), Some("images.epagine.fr" | "covers.openlibrary.org" | "catalogue.bnf.fr" | "books.google.com" | "books.googleusercontent.com"))
+}
+
 fn shrink(bytes: &[u8]) -> Result<Vec<u8>> {
     let img = image::load_from_memory(bytes)?;
     // Vignettes « image non disponible » des sources : trop petites pour être une vraie couverture.
@@ -909,6 +1016,33 @@ mod tests {
         assert!(relink_by_title(&c).unwrap().is_empty());
         assert_eq!(links(&diptyque), vec![d1.clone()]);
         assert_eq!(links(&sous_titre), vec![e1.clone()]);
+    }
+
+    /// Série qui commence au T.2 : le livre sans numéro paru avant est le T.1 ; pas un hors-série paru après.
+    #[test]
+    fn unnumbered_first_volume() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let ed = |isbn: &str, title: &str, year: &str| {
+            let id = db::new_id();
+            c.execute("INSERT INTO edition (id, isbn13, title, published, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, 0)", rusqlite::params![id, isbn, title, year]).unwrap();
+            id
+        };
+        let s = db::ensure_series(&c, "Les questions", "roman").unwrap();
+        let first = db::ensure_entry(&c, &s, None, Some("Le livre des questions"), true).unwrap();
+        db::link_entry_edition(&c, &first, &ed("9780000000300", "Le livre des questions", "2017")).unwrap();
+        let t2 = db::ensure_entry(&c, &s, Some("2"), Some("Le retour des questions"), false).unwrap();
+        db::link_entry_edition(&c, &t2, &ed("9780000000317", "Le retour des questions", "2019")).unwrap();
+        assert_eq!(number_first_volume(&c).unwrap().len(), 1);
+        let (n, oon): (String, i64) = c.query_row("SELECT number, out_of_numbering FROM series_entry WHERE id = ?1", [&first], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((n.as_str(), oon), ("1", 0));
+        assert!(number_first_volume(&c).unwrap().is_empty());
+
+        let s2 = db::ensure_series(&c, "Autre série", "bd").unwrap();
+        let later = db::ensure_entry(&c, &s2, None, Some("Le carnet"), true).unwrap();
+        db::link_entry_edition(&c, &later, &ed("9780000000324", "Le carnet", "2021")).unwrap();
+        let u2 = db::ensure_entry(&c, &s2, Some("2"), Some("Deux"), false).unwrap();
+        db::link_entry_edition(&c, &u2, &ed("9780000000331", "Deux", "2019")).unwrap();
+        assert!(number_first_volume(&c).unwrap().is_empty(), "paru après le T.2 : un hors-série");
     }
 
     #[test]

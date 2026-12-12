@@ -294,6 +294,9 @@ pub async fn refresh(database: &db::Db, http: &reqwest::Client, series_id: &str)
     for t in resolve::with_db(database, |c| resolve::attach_lone(c)).await.unwrap_or_default() {
         tracing::info!("« {t} » rangé par son titre");
     }
+    if let Err(e) = resolve::with_db(database, |c| resolve::number_first_volume(c).map(|_| ())).await {
+        tracing::warn!("premier tome sans numéro : {e:#}");
+    }
     // Les livres arrivés de la BnF au type deviné (« ill. » d'un coffret de poches) prennent celui de leur série.
     if let Err(e) = resolve::with_db(database, |c| resolve::align_all_types(c)).await {
         tracing::warn!("types alignés après mise à jour : {e:#}");

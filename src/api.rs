@@ -87,6 +87,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ops", post(ops))
         .route("/api/lookup/{code}", get(lookup))
         .route("/api/scans", get(scans))
+        .route(
+            "/api/covers/{id}",
+            get(cover_candidates).post(cover_from_url).put(cover_upload).layer(axum::extract::DefaultBodyLimit::max(12 << 20)),
+        )
         .route("/api/series/{id}/refresh", post(refresh_series))
         .route("/api/export.json", get(export_json))
         .route("/api/export.csv", get(export_csv))
@@ -221,10 +225,13 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
     // La fiche en ligne (BnF, Open Library, Google) est cherchée après coup, en arrière-plan : un scan en rafale
     // ne doit jamais attendre la BnF, que le régulateur de bnf.rs fait patienter plusieurs secondes par appel.
     let kind = op["kind"].as_str().unwrap_or_default().to_string();
-    let isbn = op["isbn"].as_str().and_then(isbn::normalize);
+    let isbn = op["isbn"].as_str().and_then(isbn::book_code);
     // Un scan « inconnu » fait hors ligne : la fiche est cherchée quand il arrive, pour la prochaine fois.
     let unknown_scan = kind == "scan" && op["verdict"].as_str() == Some("unknown");
-    let to_resolve = (matches!(kind.as_str(), "add_copy" | "confirm_copy") || unknown_scan).then(|| isbn.clone()).flatten();
+    // Un EAN qui n'est pas un ISBN : aucun catalogue à interroger.
+    let to_resolve = (matches!(kind.as_str(), "add_copy" | "confirm_copy") || unknown_scan)
+        .then(|| isbn.clone().filter(|i| isbn::normalize(i).is_some()))
+        .flatten();
 
     let is_add = kind == "add_copy";
     let op = op.clone();
@@ -302,7 +309,7 @@ fn edition_for(c: &Connection, isbn13: &str, op: &Value) -> Result<String> {
     }
     let id = db::new_id();
     let now = db::now_ms();
-    let title = op["edition"]["title"].as_str().map(str::to_string).unwrap_or_else(|| format!("ISBN {isbn13} (à compléter)"));
+    let title = op["edition"]["title"].as_str().map(str::to_string).unwrap_or_else(|| if isbn::normalize(isbn13).is_some() { format!("ISBN {isbn13} (à compléter)") } else { format!("Code-barre {isbn13} (à compléter)") });
     c.execute(
         "INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
         rusqlite::params![id, isbn13, title, now],
@@ -885,6 +892,30 @@ async fn lookup(_auth: Auth, State(st): State<AppState>, Path(code): Path<String
         }
     }
     Ok(Json(json!({ "isbn13": isbn13, "edition_id": id })).into_response())
+}
+
+async fn cover_candidates(_auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let list = st.resolver.cover_candidates(&st.db, &id).await?;
+    Ok(Json(json!({ "candidates": list.into_iter().map(|(source, url)| json!({ "source": source, "url": url })).collect::<Vec<_>>() })))
+}
+
+#[derive(Deserialize)]
+struct CoverUrl {
+    url: String,
+}
+
+async fn cover_from_url(_auth: Auth, State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<CoverUrl>) -> ApiResult<Response> {
+    if !resolve::cover_host_allowed(&b.url) {
+        return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": "source d'image inconnue" }))).into_response());
+    }
+    let bytes = st.resolver.http.get(&b.url).send().await?.error_for_status()?.bytes().await?;
+    let name = st.resolver.save_cover(&st.db, &id, bytes.to_vec()).await?;
+    Ok(Json(json!({ "cover_path": name })).into_response())
+}
+
+async fn cover_upload(_auth: Auth, State(st): State<AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+    let name = st.resolver.save_cover(&st.db, &id, body.to_vec()).await?;
+    Ok(Json(json!({ "cover_path": name })))
 }
 
 async fn refresh_series(_auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {

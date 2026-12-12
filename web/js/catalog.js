@@ -26,6 +26,16 @@ export function isbn13(code) {
   return null;
 }
 
+/** Code-barre d'un livre : son ISBN-13, ou à défaut un EAN-13 valide (livre offert, édition de club, vieux livre). */
+export function bookCode(code) {
+  const isbn = isbn13(code);
+  if (isbn) return isbn;
+  const c = String(code).replace(/[\s-]/g, '');
+  if (!/^\d{13}$/.test(c)) return null;
+  const sum = [...c.slice(0, 12)].reduce((a, d, i) => a + Number(d) * (i % 2 ? 3 : 1), 0);
+  return (10 - (sum % 10)) % 10 === Number(c[12]) ? c : null;
+}
+
 // Éditeurs : une seule graphie par maison (la BnF et l'import en ont plusieurs), et jamais une ville.
 const CITIES = new Set(['paris', 'bruxelles', 'marcinelle', 'grenoble', 'lyon', 'geneve', 'montreal', 'toulouse', 'tournai', 'issy les moulineaux']);
 const PUBLISHER_ALIAS = {
@@ -510,10 +520,10 @@ export class Catalog {
   }
 
   verdict(code) {
-    const isbn = isbn13(code);
+    const isbn = bookCode(code);
     if (!isbn) return { kind: 'invalid', code };
     const edition = this.byIsbn.get(isbn);
-    if (!edition) return { kind: 'unknown', isbn };
+    if (!edition) return { kind: 'unknown', isbn, noIsbn: !isbn13(isbn) };
     const entries = this.entriesOf(edition.id);
     const series = entries[0] ? this.series.get(entries[0].series_id) : null;
     const base = { isbn, edition, entry: entries[0] ?? null, series, next: series ? this.nextMissing(series.id) : null };
@@ -652,7 +662,7 @@ export class Catalog {
     query = bookshopForms(query);
     const out = { kind: 'texte', verdict: null, exact: null, series: [], mine: [], missing: [], near: [], number: null, seriesHit: null };
     const compact = String(query ?? '').replace(/[\s-]/g, '');
-    const isbn = /^\d{9}[\dxX]$|^\d{13}$/.test(compact) ? isbn13(compact) : null;
+    const isbn = /^\d{9}[\dxX]$|^\d{13}$/.test(compact) ? bookCode(compact) : null;
     if (isbn) {
       out.kind = 'isbn';
       out.verdict = this.verdict(isbn);

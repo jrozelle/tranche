@@ -238,6 +238,10 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : rangé sur le tome dont il porte le titre")),
         Err(e) => tracing::warn!("rangements par titre : {e:#}"),
     }
+    match resolve::with_db(&database, |c| resolve::number_first_volume(c)).await {
+        Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : premier tome d'une série qui commençait au T.2")),
+        Err(e) => tracing::warn!("premiers tomes sans numéro : {e:#}"),
+    }
     match resolve::with_db(&database, |c| resolve::attach_lone(c)).await {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : rangé dans sa série par son titre")),
         Err(e) => tracing::warn!("livres seuls rangés par leur titre : {e:#}"),

@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=37';
-import * as sync from './sync.js?v=37';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=37';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=37';
+import * as store from './store.js?v=38';
+import * as sync from './sync.js?v=38';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=38';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=38';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -424,7 +424,7 @@ function setMode(m) {
 
 /** Journal des scans (serveur) : le code lu, ce que l'app en a fait, l'exemplaire touché. */
 function logScan(code, verdict, { detail = null, copyId = null, scanMode = mode } = {}) {
-  sync.queue({ kind: 'scan', code, verdict, mode: scanMode, scanned_at: Date.now(), isbn: isbn13(code), detail, copy_id: copyId });
+  sync.queue({ kind: 'scan', code, verdict, mode: scanMode, scanned_at: Date.now(), isbn: bookCode(code), detail, copy_id: copyId });
 }
 
 /** « T.32 · Astérix et la rentrée gauloise » : le livre d'un exemplaire, pour le journal. */
@@ -434,6 +434,9 @@ function bookLabel(copy) {
   return `${en && /^\d/.test(en.number ?? '') ? `T.${en.number} · ` : ''}${ed?.title ?? '?'}`;
 }
 
+/** « ISBN » ou, pour un code-barre de livre qui n'en est pas un (livre offert, édition de club), « Code-barre ». */
+const codeName = (code) => (isbn13(code) ? 'ISBN' : 'Code-barre');
+
 function onCode(code) {
   if (assoc) return assocScan(code);
   const v = cat.verdict(code);
@@ -441,13 +444,16 @@ function onCode(code) {
   if (v.kind !== 'invalid') logScan(code, v.kind);
   feedback(v.kind);
   if (v.kind === 'invalid') {
-    toast(`Ce code n'est pas un ISBN (${h(code)})`);
+    toast(`Ce code-barre n’est pas celui d’un livre (${h(code)})`);
     return;
   }
   scanner?.pause();
   if (mode === 'ajouter') return openAddForm(v);
   showVerdict(v);
-  if (v.kind === 'unknown') resolveOnline(v.isbn);
+  if (v.kind === 'unknown' && v.noIsbn) {
+    // Pas un ISBN : aucun catalogue ne le connaît, la fiche se fait à la main.
+    $('#verdict .status').textContent = 'Code-barre sans ISBN (livre offert, édition de club, ancien livre) : ajoutez-le à la main.';
+  } else if (v.kind === 'unknown') resolveOnline(v.isbn);
 }
 
 async function resolveOnline(isbn) {
@@ -586,11 +592,11 @@ function nextAssoc() {
 
 async function assocScan(code, force = false) {
   let c = assocCurrent();
-  const isbn = isbn13(code);
+  const isbn = bookCode(code);
   if (!c) return;
   if (!isbn) {
     feedback('invalid');
-    return toast(`Ce code n'est pas un ISBN (${h(code)})`);
+    return toast(`Ce code-barre n’est pas celui d’un livre (${h(code)})`);
   }
   if (assoc.done.some((d) => d.isbn === isbn)) return feedback('beep');
   let v = cat.verdict(isbn);
@@ -873,16 +879,16 @@ function showVerdict(v) {
     actions.push(`<button class="btn primary" data-act="place">Préciser les tomes de l’intégrale</button>`);
     actions.push(`<button class="btn" data-act="back">Retour au scanner</button>`);
   } else {
-    actions.push(`<button class="btn primary" data-act="buy">Je l'achète</button>`);
+    actions.push(`<button class="btn primary" data-act="buy">${v.noIsbn ? 'Je l’ajoute' : 'Je l\'achète'}</button>`);
     actions.push(`<button class="btn" data-act="back">Retour au scanner</button>`);
   }
 
   el.innerHTML = `<div class="v-card">
     <div class="v-head"><span class="v-icon">${meta.icon}</span><span class="v-word">${h(meta.word)}</span></div>
     <div class="v-body">
-      ${ed ? cover(ed, 'big') : placeholder(`ISBN ${v.isbn}`, '', '', v.isbn, 'big')}
+      ${ed ? cover(ed, 'big') : placeholder(`${codeName(v.isbn)} ${v.isbn}`, '', '', v.isbn, 'big')}
       <div class="v-info">
-        <h2>${h(ed?.title ?? `ISBN ${v.isbn}`)}</h2>
+        <h2>${h(ed?.title ?? `${codeName(v.isbn)} ${v.isbn}`)}</h2>
         ${v.entry ? `<div class="sub">${h(seriesLabel(v.entry))}</div>` : ''}
         ${ed ? `<div class="sub">${h(authorsLine(ed.id))}</div>` : ''}
         ${v.kind === 'missing' ? (() => {
@@ -949,7 +955,7 @@ async function buy(v, fields = null, owner = me) {
   if (!editionId) {
     editionId = `local-${v.isbn}`;
     await store.putPending('edition', {
-      id: editionId, isbn13: v.isbn, title: fields?.title || `ISBN ${v.isbn}`, book_type: fields?.book_type ?? 'autre',
+      id: editionId, isbn13: v.isbn, title: fields?.title || `${codeName(v.isbn)} ${v.isbn}`, book_type: fields?.book_type ?? 'autre',
       created_at: Date.now(), updated_at: Date.now(),
     });
   }
@@ -1005,8 +1011,8 @@ function openAddForm(v) {
     : v.kind === 'owned_other' ? `<p class="warn">Ce tome est déjà possédé dans une autre édition.</p>` : '';
   openSheet(`
     <h2>Ajouter un livre</h2>
-    <div class="add-head">${ed ? cover(ed) : placeholder(`ISBN ${v.isbn}`, '', '', v.isbn)}
-      <div><div class="sub">ISBN ${h(v.isbn)}</div><div class="status sub">${ed ? h(authorsLine(ed.id)) : 'Recherche de la fiche…'}</div></div></div>
+    <div class="add-head">${ed ? cover(ed) : placeholder(`${codeName(v.isbn)} ${v.isbn}`, '', '', v.isbn)}
+      <div><div class="sub">${codeName(v.isbn)} ${h(v.isbn)}</div><div class="status sub">${ed ? h(authorsLine(ed.id)) : 'Recherche de la fiche…'}</div></div></div>
     ${ownedNote}
     <form id="add-form" class="form">
       <label>Titre<input name="title" value="${h(initial.title)}" required></label>
@@ -1069,7 +1075,7 @@ async function inventoryScan(code, v) {
   const mine = (v.copies ?? []).filter((c) => c.owner === owner);
   // Exemplaire importé (sans code-barre) ou à l'édition déduite : ce scan le confirme.
   const pending = mine.find((c) => !c.edition_verified);
-  const title = v.edition?.title ?? `ISBN ${v.isbn}`;
+  const title = v.edition?.title ?? `${codeName(v.isbn)} ${v.isbn}`;
   let item;
   if (pending && (v.kind === 'owned' || v.kind === 'owned_other')) {
     if (v.edition) await store.putPending('copy', { ...pending, edition_id: v.edition.id, edition_verified: 1, updated_at: Date.now() });
@@ -1585,7 +1591,7 @@ function verdictCard(v, a = null) {
   let cls = 'st-inconnu';
   let icon = '?';
   let title = 'Pas dans la bibliothèque';
-  let sub = v.edition ? h(v.edition.title) : v.isbn ? `ISBN ${h(v.isbn)}` : '';
+  let sub = v.edition ? h(v.edition.title) : v.isbn ? `${codeName(v.isbn)} ${h(v.isbn)}` : '';
   if (v.kind === 'owned') {
     cls = v.viaIntegrale ? 'st-integrale' : 'st-possede';
     icon = '✓';
@@ -2750,6 +2756,7 @@ function renderBookPage(editionId) {
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
       ${copies.map((c, i) => `<button role="menuitem" data-edit-copy="${h(c.id)}">${h(copyLabel(c, i, copies))}</button>`).join('')}
       <button role="menuitem" data-act="edit">Corriger la fiche</button>
+      <button role="menuitem" data-act="cover">Changer la couverture</button>
       ${entry ? `<button role="menuitem" data-act="editions">Autres éditions de ce tome (${others})</button>` : ''}
       ${mineUnverified && ed.isbn13 ? `<button role="menuitem" data-act="confirm-ed" title="À comparer au dos du livre">C’est bien celle-ci : ${h([publisher, year].filter(Boolean).join(' '))}${publisher || year ? ', ' : ''}EAN …${h(ed.isbn13.slice(-4))}</button>` : ''}
       ${mine && entries.length ? `<button role="menuitem" data-act="place">Changer le numéro de tome</button>` : ''}
@@ -2828,6 +2835,7 @@ function renderBookPage(editionId) {
     const item = e.target.closest('.manage-menu button');
     if (item) $('details.manage', page).open = false;
     if (e.target.closest('[data-act=edit]')) return openEditBook(ed.id);
+    if (e.target.closest('[data-act=cover]')) return openCoverSheet(ed);
     if (e.target.closest('[data-act=bought]')) return openBoughtSheet(ed, entry, s);
     if (e.target.closest('[data-act=place-doubt]')) return openPlaceSheet(doubt.ed, s.id);
     if (e.target.closest('[data-act=place]')) return openPlaceSheet(ed, entries[0].series_id);
@@ -3078,6 +3086,81 @@ function openCopySheet(ed, c) {
 }
 
 /** Correction d'une fiche : les champs changés sont verrouillés côté serveur contre les mises à jour automatiques. */
+/**
+ * Changer la couverture : celles des sources pour cet ISBN côte à côte (un poche réimprimé garde son ISBN et change
+ * de couverture), ou une photo du livre. Le choix est verrouillé côté serveur ; il faut être en ligne.
+ */
+async function openCoverSheet(ed) {
+  openSheet(`
+    <h2>Changer la couverture</h2>
+    <p class="sub">Un même ISBN peut changer de couverture au fil des réimpressions : touchez la vôtre, ou prenez le livre en photo.</p>
+    <div class="cover-picks" aria-live="polite"><p class="sub">${sync.state.online ? 'Recherche des couvertures…' : 'Hors ligne : réessayez une fois connecté.'}</p></div>
+    <div class="actions"><label class="btn primary cover-photo">Prendre en photo ou choisir une image<input type="file" accept="image/*" hidden></label><button class="btn" data-act="close">Fermer</button></div>`);
+  const sheet = $('#sheet');
+  const picks = $('.cover-picks', sheet);
+  const done = async (res) => {
+    await res.json();
+    closeSheet();
+    toast('Couverture changée');
+    await sync.sync();
+  };
+  const fail = (err) => toast(`Couverture non changée : ${h(err.message)}`);
+  sheet.onclick = async (e) => {
+    if (e.target.closest('[data-act=close]')) return closeSheet();
+    const pick = e.target.closest('[data-url]');
+    if (!pick) return;
+    picks.classList.add('busy');
+    try {
+      await done(await sync.api(`/api/covers/${encodeURIComponent(ed.id)}`, { method: 'POST', body: JSON.stringify({ url: pick.dataset.url }), timeout: 30000 }));
+    } catch (err) {
+      picks.classList.remove('busy');
+      fail(err);
+    }
+  };
+  sheet.onchange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    picks.classList.add('busy');
+    try {
+      // Réduite ici (une photo de téléphone pèse plusieurs Mo) ; le navigateur applique l'orientation de la photo.
+      const bmp = await createImageBitmap(file);
+      const k = Math.min(1, 1200 / bmp.height);
+      const cv = Object.assign(document.createElement('canvas'), { width: Math.round(bmp.width * k), height: Math.round(bmp.height * k) });
+      cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+      const blob = await new Promise((ok) => cv.toBlob(ok, 'image/jpeg', 0.85));
+      await done(await sync.api(`/api/covers/${encodeURIComponent(ed.id)}`, { method: 'PUT', body: blob, headers: { 'Content-Type': 'image/jpeg' }, timeout: 60000 }));
+    } catch (err) {
+      picks.classList.remove('busy');
+      fail(err);
+    }
+  };
+  if (!sync.state.online) return;
+  let list = [];
+  try {
+    list = (await (await sync.api(`/api/covers/${encodeURIComponent(ed.id)}`)).json()).candidates;
+  } catch (err) {
+    picks.innerHTML = `<p class="sub">${h(err.message)}</p>`;
+    return;
+  }
+  picks.innerHTML = list.map((c) => `<button class="cover-pick" data-url="${h(c.url)}" hidden><img alt="" src="${h(c.url)}" referrerpolicy="no-referrer"><span>${h(c.source)}</span></button>`).join('')
+    + '<p class="sub none">Aucune couverture trouvée : prenez le livre en photo.</p>';
+  // Une source qui ne connaît pas l'ISBN rend une erreur ou une vignette « pas d'image » : on ne la montre pas.
+  const settle = () => picks.classList.toggle('found', !!$('.cover-pick:not([hidden])', picks));
+  settle();
+  for (const b of picks.querySelectorAll('.cover-pick')) {
+    const img = $('img', b);
+    const check = () => {
+      b.hidden = !(img.naturalWidth >= 200 && img.naturalHeight >= 250);
+      settle();
+    };
+    if (img.complete) check();
+    else {
+      img.onload = check;
+      img.onerror = check;
+    }
+  }
+}
+
 function openEditBook(editionId) {
   const ed = cat.editions.get(editionId);
   const fields = [
@@ -3766,7 +3849,7 @@ function openManual() {
     results.innerHTML = `${verdictCard(a.verdict, a)}
       ${list.length ? `<ul class="list">${list.map(row).join('')}</ul>` : a.verdict ? '' : '<p class="empty">Aucun livre de ce nom chez nous.</p>'}
       ${a.near.length ? `<h3 class="cap">Résultats proches</h3><ul class="list near">${a.near.slice(0, 6).map(row).join('')}</ul>` : ''}
-      ${isbn && a.verdict.kind === 'unknown' ? `<h3 class="cap">Ajouter un livre par son ISBN</h3><ul class="list"><li data-isbn="${isbn}"><b>Chercher la fiche de l’ISBN ${isbn}</b></li></ul>` : ''}`;
+      ${isbn && a.verdict.kind === 'unknown' ? `<h3 class="cap">${a.verdict.noIsbn ? 'Code-barre sans ISBN' : 'Ajouter un livre par son ISBN'}</h3><ul class="list"><li data-isbn="${isbn}"><b>${a.verdict.noIsbn ? `Ajouter le livre au code-barre ${isbn}` : `Chercher la fiche de l’ISBN ${isbn}`}</b></li></ul>` : ''}`;
   };
   $('#manual-form').onsubmit = (e) => {
     e.preventDefault();
