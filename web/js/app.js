@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=38';
-import * as sync from './sync.js?v=38';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=38';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=38';
+import * as store from './store.js?v=39';
+import * as sync from './sync.js?v=39';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=39';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=39';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -3521,6 +3521,23 @@ function renderCollection() {
   }
   // Valeur à neuf : l'édition de référence de chaque tome (pas un tirage de luxe d'une autre édition).
   const value = cat.copies.reduce((a, c) => a + (cat.editions.get(c.edition_id)?.price_cents ?? 0), 0);
+  const noPrice = cat.copies.filter((c) => cat.editions.get(c.edition_id)?.price_cents == null).length;
+  // Détail de la valeur à neuf : par personne, par type ; les livres sans prix sont comptés à part.
+  const valueBy = (key) => {
+    const m = new Map();
+    for (const c of cat.copies) {
+      const k = key(c);
+      const r = m.get(k) ?? m.set(k, { cents: 0, n: 0, none: 0 }).get(k);
+      const p = cat.editions.get(c.edition_id)?.price_cents;
+      r.n++;
+      if (p == null) r.none++;
+      else r.cents += p;
+    }
+    return [...m].sort((a, b) => b[1].cents - a[1].cents);
+  };
+  const valueTable = (title, rows, label) => rows.length > 1
+    ? `<table class="vals"><caption class="cap">${title}</caption><tbody>${rows.map(([k, r]) => `<tr><th scope="row">${label(k)}</th><td class="sub">${r.n} livre${r.n > 1 ? 's' : ''}${r.none ? `, ${r.none} sans prix` : ''}</td><td><b>${euros(r.cents)}</b></td></tr>`).join('')}</tbody></table>`
+    : '';
   const spent = cat.copies.reduce((a, c) => a + (c.purchase_price_cents ?? 0), 0);
   const estimated = cat.copies.reduce((a, c) => a + (c.estimated_value_cents ?? 0), 0);
   // Les tâches de la personne connectée ; celles des autres membres du foyer tiennent en une ligne grise.
@@ -3546,7 +3563,9 @@ function renderCollection() {
     </section>
     <section class="panel">
       <h3>Valeurs</h3>
-      <p>Valeur à neuf <span class="sub">(prix éditeur)</span> <b>${euros(value)}</b></p>
+      <p>Valeur à neuf <span class="sub">(prix éditeur)</span> <b>${euros(value)}</b>${noPrice ? ` <span class="sub">· ${noPrice} livre${noPrice > 1 ? 's' : ''} sans prix connu</span>` : ''}</p>
+      ${valueTable('Par personne', valueBy((c) => c.owner), (o) => `${ownerBadge(o)} ${h(ownerName(o))}`)}
+      ${valueTable('Par type', valueBy((c) => cat.editions.get(c.edition_id)?.book_type ?? 'autre'), (t) => h(TYPES[t] ?? t))}
       ${spent ? `<p>Dépensé <b>${euros(spent)}</b></p>` : ''}
       ${estimated ? `<p>Valeur estimée <b>${euros(estimated)}</b></p>` : ''}
     </section>
