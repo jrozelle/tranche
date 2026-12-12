@@ -1,6 +1,6 @@
 //! API HTTP : authentification par Authelia, synchronisation, opérations, recherche en ligne, export.
 
-use crate::{db, isbn, push, resolve, series};
+use crate::{db, isbn, ocr, push, resolve, series, sources};
 use anyhow::{anyhow, bail, Result};
 use axum::{
     extract::{FromRequestParts, Path, Query, State},
@@ -90,6 +90,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/scans", get(scans))
         .route("/api/push", get(push_key).post(push_subscribe).delete(push_unsubscribe))
         .route("/api/push/test", post(push_test))
+        .route("/api/ocr", post(ocr_photo).layer(axum::extract::DefaultBodyLimit::max(12 << 20)))
+        .route("/api/search", get(search_online))
         .route(
             "/api/covers/{id}",
             get(cover_candidates).post(cover_from_url).put(cover_upload).layer(axum::extract::DefaultBodyLimit::max(12 << 20)),
@@ -138,7 +140,7 @@ fn users(c: &Connection) -> Result<Vec<Value>> {
 
 /// Tables copiées sur les appareils pour le fonctionnement hors ligne.
 const SYNCED: &[&str] =
-    &["edition", "contributor", "edition_contributor", "series", "series_entry", "series_entry_edition", "copy", "read_mark"];
+    &["edition", "contributor", "edition_contributor", "series", "series_entry", "series_entry_edition", "copy", "read_mark", "loan", "wish"];
 
 fn rows_as_json(c: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<Value>> {
     let mut st = c.prepare(sql)?;
@@ -258,6 +260,9 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
             "set_read" => set_read(&tx, &op, &user)?,
             "add_member" => add_member(&tx, &op)?,
             "announce_entry" => announce_entry(&tx, &op)?,
+            "set_wish" => set_wish(&tx, &op, &user)?,
+            "lend" => lend(&tx, &op, &user)?,
+            "return_loan" => return_loan(&tx, &op)?,
             other => bail!("opération inconnue « {other} »"),
         };
         tx.execute(
@@ -483,6 +488,74 @@ pub fn merge_imported(c: &Connection, copy_id: &str) -> Result<Option<String>> {
 }
 
 /// Lu / pas lu, pour la personne connectée. Pas lu efface la marque (supprimée, pour que la synchro la propage).
+/// Envie (ou plus d'envie) d'un livre, pour soi ou pour un autre membre du foyer (`for`, un enfant).
+fn set_wish(c: &Connection, op: &Value, me: &str) -> Result<Value> {
+    let edition_id = op["edition_id"].as_str().ok_or_else(|| anyhow!("edition_id manquant"))?;
+    let user = op["for"].as_str().unwrap_or(me);
+    if user != me {
+        anyhow::ensure!(user != "commun", "« commun » n'a pas d'envies");
+        check_owner(c, user)?;
+    }
+    let on = op["on"].as_bool().unwrap_or(true);
+    let now = db::now_ms();
+    if on {
+        let note = op["note"].as_str().map(str::trim).filter(|n| !n.is_empty());
+        c.execute(
+            "INSERT INTO wish (id, user, edition_id, note, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT (user, edition_id) DO UPDATE SET deleted_at = NULL, note = COALESCE(excluded.note, note), updated_at = excluded.updated_at",
+            rusqlite::params![op["wish_id"].as_str().map(str::to_string).unwrap_or_else(db::new_id), user, edition_id, note, now],
+        )?;
+    } else {
+        c.execute(
+            "UPDATE wish SET deleted_at = ?3, updated_at = ?3 WHERE user = ?1 AND edition_id = ?2 AND deleted_at IS NULL",
+            rusqlite::params![user, edition_id, now],
+        )?;
+    }
+    Ok(json!({ "edition_id": edition_id, "user": user, "on": on }))
+}
+
+/// Prêter un exemplaire : à qui (un nom libre), depuis quand, retour prévu facultatif (AAAA-MM-JJ). Un seul prêt
+/// en cours par exemplaire.
+fn lend(c: &Connection, op: &Value, user: &str) -> Result<Value> {
+    let loan_id = op["loan_id"].as_str().ok_or_else(|| anyhow!("loan_id manquant"))?;
+    let copy_id = op["copy_id"].as_str().ok_or_else(|| anyhow!("copy_id manquant"))?;
+    let borrower = op["borrower"].as_str().map(str::trim).filter(|b| !b.is_empty()).ok_or_else(|| anyhow!("à qui ?"))?;
+    anyhow::ensure!(borrower.chars().count() <= 80, "nom trop long");
+    let exists: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM copy WHERE id = ?1 AND deleted_at IS NULL)", [copy_id], |r| r.get(0))?;
+    anyhow::ensure!(exists, "exemplaire inconnu");
+    let open: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM loan WHERE copy_id = ?1 AND returned_at IS NULL AND deleted_at IS NULL AND id <> ?2)",
+        [copy_id, loan_id],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(!open, "ce livre est déjà prêté");
+    let due = op["due_at"].as_str().map(str::trim).filter(|d| !d.is_empty());
+    if let Some(d) = due {
+        anyhow::ensure!(d.len() == 10 && d.chars().enumerate().all(|(i, ch)| if i == 4 || i == 7 { ch == '-' } else { ch.is_ascii_digit() }), "date de retour invalide");
+    }
+    let now = db::now_ms();
+    let lent_at = op["lent_at"].as_i64().unwrap_or(now);
+    c.execute(
+        "INSERT INTO loan (id, copy_id, borrower, lent_at, due_at, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+         ON CONFLICT (id) DO NOTHING",
+        rusqlite::params![loan_id, copy_id, borrower, lent_at, due, user, now],
+    )?;
+    Ok(json!({ "loan_id": loan_id }))
+}
+
+/// Livre rendu (ou prêt annulé avec `cancel` : le prêt disparaît).
+fn return_loan(c: &Connection, op: &Value) -> Result<Value> {
+    let loan_id = op["loan_id"].as_str().ok_or_else(|| anyhow!("loan_id manquant"))?;
+    let now = db::now_ms();
+    if op["cancel"].as_bool() == Some(true) {
+        c.execute("UPDATE loan SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", rusqlite::params![loan_id, now])?;
+    } else {
+        let at = op["returned_at"].as_i64().unwrap_or(now);
+        c.execute("UPDATE loan SET returned_at = ?2, updated_at = ?3 WHERE id = ?1 AND returned_at IS NULL", rusqlite::params![loan_id, at, now])?;
+    }
+    Ok(json!({ "loan_id": loan_id }))
+}
+
 /// Tome annoncé, saisi à la main (aucune source fiable des sorties à venir) : numéro, titre facultatif, date de
 /// sortie (AAAA, AAAA-MM ou AAAA-MM-JJ). Il est « à paraître » jusqu'à cette date, puis « manquant », et l'alerte
 /// « nouveau tome » se déclenche à sa sortie pour qui a tout lu.
@@ -941,6 +1014,37 @@ async fn lookup(_auth: Auth, State(st): State<AppState>, Path(code): Path<String
     Ok(Json(json!({ "isbn13": isbn13, "edition_id": id })).into_response())
 }
 
+/// Photo d'une couverture ou d'une tranche : le texte lu, à chercher ensuite (catalogue local, puis en ligne).
+async fn ocr_photo(_auth: Auth, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+    let text = tokio::task::spawn_blocking(move || ocr::read_text(&body)).await??;
+    Ok(Json(json!({ "text": text })))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+}
+
+/// Recherche en ligne (Google Books, livres en français) d'un livre sans code-barre : titre, auteur, ISBN.
+async fn search_online(_auth: Auth, State(st): State<AppState>, Query(q): Query<SearchQuery>) -> ApiResult<Json<Value>> {
+    let q = q.q.split_whitespace().take(12).collect::<Vec<_>>().join(" ");
+    if q.chars().count() < 3 {
+        return Err(anyhow!("recherche trop courte").into());
+    }
+    let hits = sources::google_search(&st.resolver.http, &q).await?;
+    let mut seen = std::collections::HashSet::new();
+    let out: Vec<Value> = hits
+        .into_iter()
+        .filter(|(i, _)| isbn::normalize(i).is_some() && seen.insert(i.clone()))
+        .take(15)
+        .map(|(isbn13, p)| json!({
+            "isbn13": isbn13, "title": p.title, "subtitle": p.subtitle, "authors": p.authors,
+            "publisher": p.publisher, "published": p.published, "cover_url": p.cover_url,
+        }))
+        .collect();
+    Ok(Json(json!({ "results": out })))
+}
+
 async fn push_key(_auth: Auth, State(st): State<AppState>) -> Json<Value> {
     Json(json!({ "key": st.vapid.public_key() }))
 }
@@ -1198,6 +1302,35 @@ mod tests {
         set_read(&c, &json!({ "edition_id": ed, "for": "bob" }), "alice").unwrap();
         assert!(set_read(&c, &json!({ "edition_id": ed, "for": "inconnu" }), "alice").is_err());
         assert!(set_read(&c, &json!({ "edition_id": ed, "for": "commun" }), "alice").is_err());
+    }
+
+    #[test]
+    fn wishes() {
+        let c = base();
+        db::declare_user(&c, "bob", "Bob").unwrap();
+        let ed = edition(&c, None, "OPA");
+        set_wish(&c, &json!({ "edition_id": ed }), "alice").unwrap();
+        set_wish(&c, &json!({ "edition_id": ed, "for": "bob", "note": "pour Noël" }), "alice").unwrap();
+        set_wish(&c, &json!({ "edition_id": ed, "on": false }), "alice").unwrap();
+        set_wish(&c, &json!({ "edition_id": ed }), "alice").unwrap();
+        let n: i64 = c.query_row("SELECT count(*) FROM wish WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+        assert!(set_wish(&c, &json!({ "edition_id": ed, "for": "inconnu" }), "alice").is_err());
+    }
+
+    #[test]
+    fn loans() {
+        let c = base();
+        let ed = edition(&c, None, "OPA");
+        c.execute("INSERT INTO copy (id, edition_id, owner, status, created_at, updated_at) VALUES ('k', ?1, 'alice', 'possede', 0, 0)", [&ed]).unwrap();
+        lend(&c, &json!({ "loan_id": "l1", "copy_id": "k", "borrower": "Marc", "due_at": "2027-01-15" }), "alice").unwrap();
+        assert!(lend(&c, &json!({ "loan_id": "l2", "copy_id": "k", "borrower": "Léa" }), "alice").is_err(), "déjà prêté");
+        lend(&c, &json!({ "loan_id": "l1", "copy_id": "k", "borrower": "Marc" }), "alice").unwrap();
+        assert!(lend(&c, &json!({ "loan_id": "l3", "copy_id": "k", "borrower": "Léa", "due_at": "demain" }), "alice").is_err());
+        return_loan(&c, &json!({ "loan_id": "l1" })).unwrap();
+        lend(&c, &json!({ "loan_id": "l2", "copy_id": "k", "borrower": "Léa" }), "alice").unwrap();
+        let open: i64 = c.query_row("SELECT count(*) FROM loan WHERE returned_at IS NULL AND deleted_at IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(open, 1);
     }
 
     #[test]

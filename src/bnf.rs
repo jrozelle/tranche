@@ -204,6 +204,10 @@ fn parse_record(rec: roxmltree::Node) -> Notice {
         }
     }
     // Un titre propre vaut mieux qu'un titre égal à la série (« Lanfeust de Troy », $e « l'ivoire… »).
+    // Une simple mention de genre (« roman », « récit ») n'est pas un titre : on garde alors le titre, sans elle.
+    if n.subtitle.as_deref().is_some_and(is_genre) {
+        n.subtitle = None;
+    }
     if let (Some(s), Some(sub_t)) = (&n.series, &n.subtitle) {
         if crate::db::name_key(&s.title) == crate::db::name_key(&n.title) {
             n.title = sub_t.clone();
@@ -278,6 +282,16 @@ fn parse_price(s: &str) -> Option<i64> {
 
 /// Collection d'éditeur (« Le Livre de poche ; 37711 ») plutôt que série : un poche n'est pas le tome 37711
 /// d'une série. Reconnue à son nom, ou à un numéro qu'aucune série n'atteint.
+/// Mention de genre ou de forme de la notice (« roman », « nouvelles », « bande dessinée »), pas un titre.
+pub fn is_genre(t: &str) -> bool {
+    const GENRES: &[&str] = &[
+        "roman", "romans", "recit", "recits", "nouvelle", "nouvelles", "roman policier", "roman graphique", "thriller", "polar",
+        "bande dessinee", "bd", "album", "conte", "contes", "poemes", "poesie", "theatre", "essai", "biographie", "temoignage",
+        "roman jeunesse", "manga", "comics", "recueil", "chroniques", "memoires", "roman noir",
+    ];
+    GENRES.contains(&crate::db::name_key(t).as_str())
+}
+
 pub fn publisher_collection(title: &str, number: &str) -> bool {
     const NAMES: &[&str] = &[
         "le livre de poche", "livre de poche", "le livre de poche jeunesse", "pocket", "pocket jeunesse", "presses pocket",

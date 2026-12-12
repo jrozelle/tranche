@@ -47,8 +47,9 @@ impl Merged {
 pub fn merge(notice: Option<&bnf::Notice>, google: Option<&sources::Partial>, ol: Option<&sources::Partial>) -> Merged {
     let mut m = Merged::default();
     if let Some(n) = notice {
-        m.put("title", Some(n.title.clone().into()), "bnf");
-        m.put("subtitle", n.subtitle.clone().map(Into::into), "bnf");
+        // Un « titre » qui n'est qu'un genre : une autre source (ou rien) le remplace.
+        m.put("title", Some(n.title.clone()).filter(|t| !bnf::is_genre(t)).map(Into::into), "bnf");
+        m.put("subtitle", n.subtitle.clone().filter(|t| !bnf::is_genre(t)).map(Into::into), "bnf");
         m.put("publisher", n.publisher.clone().map(Into::into), "bnf");
         m.put("published", n.year.clone().map(Into::into), "bnf");
         m.put("pages", n.pages.map(Into::into), "bnf");
@@ -60,8 +61,8 @@ pub fn merge(notice: Option<&bnf::Notice>, google: Option<&sources::Partial>, ol
     }
     for (p, src) in [(google, "google"), (ol, "openlibrary")] {
         let Some(p) = p else { continue };
-        m.put("title", p.title.clone().map(Into::into), src);
-        m.put("subtitle", p.subtitle.clone().map(Into::into), src);
+        m.put("title", p.title.clone().filter(|t| !bnf::is_genre(t)).map(Into::into), src);
+        m.put("subtitle", p.subtitle.clone().filter(|t| !bnf::is_genre(t)).map(Into::into), src);
         m.put("publisher", p.publisher.clone().map(Into::into), src);
         m.put("published", p.published.clone().map(Into::into), src);
         m.put("pages", p.pages.map(Into::into), src);
@@ -517,6 +518,44 @@ pub fn drop_publisher_collections(conn: &Connection) -> Result<Vec<String>> {
     Ok(done)
 }
 
+/// Titres enregistrés avant la règle des genres : une fiche intitulée « roman » (la BnF met le genre en sous-titre
+/// d'un livre qui porte le nom de sa série) reprend le nom de sa série ; un sous-titre « roman » disparaît.
+/// Un titre corrigé à la main ne bouge pas. Renvoie les titres corrigés.
+pub fn fix_genre_titles(conn: &Connection) -> Result<Vec<String>> {
+    let eds: Vec<(String, String, Option<String>, String)> = conn
+        .prepare("SELECT id, title, subtitle, locked FROM edition WHERE deleted_at IS NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = Vec::new();
+    for (id, title, subtitle, locked) in eds {
+        let locked: Vec<String> = serde_json::from_str(&locked).unwrap_or_default();
+        let now = db::now_ms();
+        if subtitle.as_deref().is_some_and(bnf::is_genre) && !locked.iter().any(|f| f == "subtitle") {
+            conn.execute("UPDATE edition SET subtitle = NULL, updated_at = ?2 WHERE id = ?1", rusqlite::params![id, now])?;
+        }
+        if !bnf::is_genre(&title) || locked.iter().any(|f| f == "title") {
+            continue;
+        }
+        let series: Option<(String, String)> = conn
+            .query_row(
+                "SELECT s.name, en.id FROM series_entry_edition l JOIN series_entry en ON en.id = l.entry_id AND en.deleted_at IS NULL
+                   JOIN series s ON s.id = en.series_id AND s.deleted_at IS NULL
+                  WHERE l.edition_id = ?1 AND l.deleted_at IS NULL LIMIT 1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((name, entry)) = series else { continue };
+        conn.execute("UPDATE edition SET title = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![id, name, now])?;
+        let entry_title: Option<String> = conn.query_row("SELECT title FROM series_entry WHERE id = ?1", [&entry], |r| r.get(0))?;
+        if entry_title.as_deref().is_none_or(bnf::is_genre) {
+            conn.execute("UPDATE series_entry SET title = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![entry, name, now])?;
+        }
+        done.push(name);
+    }
+    Ok(done)
+}
+
 /// Série qui commence au T.2 : la BnF ne numérote souvent pas le premier volume, publié avant qu'on sache qu'il
 /// y aurait une suite. Le seul livre sans numéro de la série (ni intégrale ni hors-série), paru au plus tard avec le
 /// T.2, devient le T.1. Renvoie les titres numérotés.
@@ -561,6 +600,33 @@ pub fn number_first_volume(conn: &Connection) -> Result<Vec<String>> {
             rusqlite::params![entry, db::now_ms()],
         )?;
         done.push(if title.is_empty() { titles[0].clone() } else { title });
+    }
+    // Série sans aucun tome numéroté dont le seul livre sans numéro porte son nom : c'est le premier tome
+    // (le roman qui a donné son nom à la série). Les autres tomes, s'ils existent, arriveront numérotés après lui.
+    let eponymous: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT e.id, s.name, COALESCE(e.title, '') FROM series s
+               JOIN series_entry e ON e.series_id = s.id AND e.deleted_at IS NULL AND e.out_of_numbering = 1 AND e.number IS NULL
+              WHERE s.deleted_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM series_entry r WHERE r.series_id = s.id AND r.deleted_at IS NULL AND r.out_of_numbering = 0)
+                AND (SELECT count(*) FROM series_entry o WHERE o.series_id = s.id AND o.deleted_at IS NULL AND o.out_of_numbering = 1) = 1",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (entry, name, title) in eponymous {
+        let titles: Vec<String> = conn
+            .prepare("SELECT ed.title FROM series_entry_edition l JOIN edition ed ON ed.id = l.edition_id WHERE l.entry_id = ?1 AND l.deleted_at IS NULL")?
+            .query_map([&entry], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let key = db::name_key(&name);
+        if titles.is_empty() || !titles.iter().chain([&title]).all(|t| db::name_key(t) == key) {
+            continue;
+        }
+        conn.execute(
+            "UPDATE series_entry SET number = '1', sort_key = 1, out_of_numbering = 0, updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![entry, db::now_ms()],
+        )?;
+        done.push(name);
     }
     Ok(done)
 }
@@ -1190,6 +1256,29 @@ mod tests {
         let u2 = db::ensure_entry(&c, &s2, Some("2"), Some("Deux"), false).unwrap();
         db::link_entry_edition(&c, &u2, &ed("9780000000331", "Deux", "2019")).unwrap();
         assert!(number_first_volume(&c).unwrap().is_empty(), "paru après le T.2 : un hors-série");
+
+        // Série d'un seul livre qui porte son nom : T.1 ; un autre titre : on ne sait pas.
+        let s3 = db::ensure_series(&c, "Le Grand Roman", "roman").unwrap();
+        let e3 = db::ensure_entry(&c, &s3, None, Some("Le grand roman"), true).unwrap();
+        db::link_entry_edition(&c, &e3, &ed("9780000000348", "Le grand roman", "2010")).unwrap();
+        let s4 = db::ensure_series(&c, "Les enquêtes", "roman").unwrap();
+        let e4 = db::ensure_entry(&c, &s4, None, Some("La soif de vivre"), true).unwrap();
+        db::link_entry_edition(&c, &e4, &ed("9780000000355", "La soif de vivre", "2017")).unwrap();
+        assert_eq!(number_first_volume(&c).unwrap(), vec!["Le Grand Roman".to_string()]);
+    }
+
+    #[test]
+    fn genre_title_repaired() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let s = db::ensure_series(&c, "Le Silo", "roman").unwrap();
+        let e = db::ensure_entry(&c, &s, None, Some("roman"), true).unwrap();
+        let id = db::new_id();
+        c.execute("INSERT INTO edition (id, title, subtitle, created_at, updated_at) VALUES (?1, 'roman', 'roman', 0, 0)", [&id]).unwrap();
+        db::link_entry_edition(&c, &e, &id).unwrap();
+        assert_eq!(fix_genre_titles(&c).unwrap().len(), 1);
+        let (t, st): (String, Option<String>) = c.query_row("SELECT title, subtitle FROM edition WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((t.as_str(), st), ("Le Silo", None));
+        assert_eq!(number_first_volume(&c).unwrap().len(), 1, "puis T.1, livre éponyme");
     }
 
     #[test]

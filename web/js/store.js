@@ -2,8 +2,8 @@
 // Le téléphone garde tout : le verdict en magasin ne dépend jamais du réseau.
 
 const DB_NAME = 'tranche';
-const DB_VERSION = 3; // 2 : read_mark (livres lus) ; 3 : synchro complète forcée (marques manquées en v2)
-export const TABLES = ['edition', 'contributor', 'edition_contributor', 'series', 'series_entry', 'series_entry_edition', 'copy', 'read_mark'];
+const DB_VERSION = 4; // 2 : read_mark (livres lus) ; 3 : synchro complète forcée (marques manquées en v2) ; 4 : prêts et envies
+export const TABLES = ['edition', 'contributor', 'edition_contributor', 'series', 'series_entry', 'series_entry_edition', 'copy', 'read_mark', 'loan', 'wish'];
 
 let dbp;
 

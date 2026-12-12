@@ -1369,3 +1369,34 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 .read-by .btn { width: 100%; justify-content: flex-start; gap: .5rem; }
 
 .nowrap { white-space: nowrap; }
+
+/* Prêts */
+.pill.lent { background: color-mix(in srgb, var(--accent) 85%, black); color: var(--accent-fg); }
+.loan-line { margin: .4rem 0; }
+.loan-line.late b, .loans .late b { color: var(--missing); }
+.list.loans li { display: flex; align-items: center; gap: .7rem; }
+.list.loans li > div { flex: 1; min-width: 0; }
+
+/* Envies */
+.btn.is-wished { color: var(--accent); border-color: var(--accent); }
+.buy-wishes { margin: 0 0 1.4rem; }
+.buy-wishes h3 { margin-top: 0; }
+.wish-group h4 { display: flex; align-items: center; gap: .5rem; margin: .8rem 0 .4rem; }
+.wish-group h4 .link { margin-left: auto; font-size: .85rem; }
+
+/* Statistiques : barres d'une seule série, valeurs écrites, grille et axes absents */
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem 2rem; }
+.stat-block h4 { margin: .6rem 0 .5rem; }
+.hbars { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.hbars li { display: grid; grid-template-columns: minmax(0, 9.5rem) 1fr 2.2rem; align-items: center; gap: .6rem; font-size: .88rem; }
+.hb-l { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hb-t { height: 8px; }
+.hb-b { display: block; height: 8px; border-radius: 0 4px 4px 0; background: var(--accent); }
+.hb-n { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+.hbars li:hover .hb-l, .hbars li:hover .hb-n { color: var(--fg); }
+.mcols { display: grid; grid-template-columns: repeat(12, 1fr); gap: 2px; align-items: end; height: 120px; }
+.mc { display: grid; grid-template-rows: auto 1fr auto; height: 100%; align-items: end; text-align: center; }
+.mc-n { font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.mc-b { display: block; width: 70%; margin: 0 auto; min-height: 0; border-radius: 4px 4px 0 0; background: var(--accent); align-self: end; }
+.mc-l { font-size: .68rem; color: var(--muted); padding-top: 3px; white-space: nowrap; }
+.mc:hover .mc-n, .mc:hover .mc-l { color: var(--fg); }

@@ -236,6 +236,47 @@ pub async fn notify_new_tomes(database: &db::Db, http: &reqwest::Client, vapid: 
     Ok(sent)
 }
 
+/// Prêts dont la date de retour est passée : un rappel au propriétaire du livre, une seule fois.
+pub async fn notify_overdue_loans(database: &db::Db, http: &reqwest::Client, vapid: &Vapid) -> Result<usize> {
+    let due: Vec<(String, String, String, String, String)> = resolve::with_db(database, |c| {
+        let mut q = c.prepare(
+            "SELECT l.id, k.owner, l.borrower, l.due_at, e.title FROM loan l
+               JOIN copy k ON k.id = l.copy_id AND k.deleted_at IS NULL JOIN edition e ON e.id = k.edition_id
+              WHERE l.deleted_at IS NULL AND l.returned_at IS NULL AND l.reminded_at IS NULL
+                AND l.due_at IS NOT NULL AND l.due_at < date('now')",
+        )?;
+        Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?)
+    })
+    .await?;
+    let mut sent = 0;
+    for (loan, owner, borrower, due_at, title) in due {
+        let o = owner.clone();
+        let subs = resolve::with_db(database, move |c| subscriptions(c, Some(&o))).await?;
+        let payload = json!({
+            "title": format!("Retour attendu : {title}"),
+            "body": format!("Prêté à {borrower}, à rendre le {due_at}."),
+            "url": "/#/collection",
+            "tag": format!("pret-{loan}"),
+        });
+        for sub in &subs {
+            match send(http, vapid, sub, &payload).await {
+                Ok(Sent::Ok) => sent += 1,
+                Ok(Sent::Gone) => {
+                    let e = sub.endpoint.clone();
+                    resolve::with_db(database, move |c| unsubscribe(c, &e)).await?;
+                }
+                Err(e) => tracing::warn!("rappel de prêt à {owner} : {e:#}"),
+            }
+        }
+        resolve::with_db(database, move |c| {
+            c.execute("UPDATE loan SET reminded_at = ?2 WHERE id = ?1", rusqlite::params![loan, db::now_ms()])?;
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(sent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

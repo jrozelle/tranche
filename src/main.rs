@@ -6,6 +6,7 @@ mod db;
 mod import;
 mod isbn;
 mod libraires;
+mod ocr;
 mod push;
 mod resolve;
 mod series;
@@ -247,8 +248,12 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : un seul tome, pas une intégrale")),
         Err(e) => tracing::warn!("plages minces : {e:#}"),
     }
+    match resolve::with_db(&database, |c| resolve::fix_genre_titles(c)).await {
+        Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : titre qui n'était qu'un genre, remplacé")),
+        Err(e) => tracing::warn!("titres de genre : {e:#}"),
+    }
     match resolve::with_db(&database, |c| resolve::number_first_volume(c)).await {
-        Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : premier tome d'une série qui commençait au T.2")),
+        Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : sans numéro, devient le T.1 de sa série")),
         Err(e) => tracing::warn!("premiers tomes sans numéro : {e:#}"),
     }
     match resolve::with_db(&database, |c| resolve::attach_lone(c)).await {
@@ -270,6 +275,11 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
                     Ok(0) => {}
                     Ok(n) => tracing::info!("{n} notification(s) de nouveau tome envoyée(s)"),
                     Err(e) => tracing::warn!("notifications : {e:#}"),
+                }
+                match push::notify_overdue_loans(&db, &http, &v).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!("{n} rappel(s) de prêt envoyé(s)"),
+                    Err(e) => tracing::warn!("rappels de prêt : {e:#}"),
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(480)).await;
             }

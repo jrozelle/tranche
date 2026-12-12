@@ -43,6 +43,9 @@ const PUBLISHER_ALIAS = {
   'blake et mortimer': 'Éditions Blake et Mortimer', 'blake mortimer': 'Éditions Blake et Mortimer',
   'dargaud benelux': 'Dargaud Benelux', urban: 'Urban Comics', 'urban comics': 'Urban Comics',
   'panini comics': 'Panini', 'panini france': 'Panini', lombard: 'Le Lombard', 'le lombard': 'Le Lombard',
+  // La Librairie générale française publie Le Livre de poche : un seul éditeur pour le lecteur.
+  'librairie generale francaise': 'Le Livre de poche', lgf: 'Le Livre de poche', 'lgf le livre de poche': 'Le Livre de poche',
+  'le livre de poche': 'Le Livre de poche', 'livre de poche': 'Le Livre de poche', 'presse pocket': 'Pocket', 'presses pocket': 'Pocket',
 };
 
 /** « les Éd. du Lombard » → « Le Lombard » ; « Paris » (le lieu, pris pour l'éditeur) → null. */
@@ -94,6 +97,13 @@ export class Catalog {
     for (const s of data.series.filter(live)) this.series.set(s.id, s);
     // Livres lus : édition → (personne → marque).
     this.reads = new Map();
+    // Envies : par édition, les personnes qui la veulent.
+    this.wishes = (data.wish ?? []).filter(live);
+    this.wishByEdition = new Map();
+    for (const w of this.wishes) (this.wishByEdition.get(w.edition_id) ?? this.wishByEdition.set(w.edition_id, new Map()).get(w.edition_id)).set(w.user, w);
+    // Prêts en cours, par exemplaire.
+    this.loans = new Map();
+    for (const l of (data.loan ?? []).filter(live)) if (!l.returned_at) this.loans.set(l.copy_id, l);
     for (const r of (data.read_mark ?? []).filter(live)) (this.reads.get(r.edition_id) ?? this.reads.set(r.edition_id, new Map()).get(r.edition_id)).set(r.user, r);
     for (const en of data.series_entry.filter(live)) {
       this.entries.set(en.id, en);
