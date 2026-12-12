@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=46';
-import * as sync from './sync.js?v=46';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=46';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=46';
+import * as store from './store.js?v=47';
+import * as sync from './sync.js?v=47';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=47';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=47';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -2767,19 +2767,20 @@ function renderBookPage(editionId) {
   const readBy = alsoRead.length ? `<span class="read-note">Lu par ${alsoRead.map((u) => h(ownerName(u))).join(', ')}</span>` : '';
   // Envie : pour soi d'un toucher ; pour un autre membre du foyer par « Envie de… ».
   const wishedBy = [...(cat.wishByEdition.get(ed.id)?.keys() ?? [])];
-  const wishBtn = !me || mine ? '' : `<button class="btn${wishedBy.includes(me) ? ' is-wished' : ''}" data-act="wish" aria-pressed="${wishedBy.includes(me)}">${wishedBy.includes(me) ? '♥ Envie' : '♡ Envie'}</button>`;
+  const wishBtn = !me || mine ? '' : `<button class="link${wishedBy.includes(me) ? ' is-wished' : ''}" data-act="wish" aria-pressed="${wishedBy.includes(me)}">${wishedBy.includes(me) ? '♥ Dans mes envies' : '♡ Envie'}</button>`;
   const wishNote = wishedBy.filter((u) => u !== me).length ? `<span class="read-note">Envie de ${wishedBy.filter((u) => u !== me).map((u) => h(ownerName(u))).join(', ')}</span>` : '';
   const readBtn = !me ? '' : rm && !ownRead
     ? `<span class="read-note">✓ Lu dans ${h(displayTitle(cat.editions.get(rm.edition_id)))}</span>`
     : `<button class="btn${rm ? ' is-read' : ''}" data-act="read" aria-pressed="${!!rm}" title="${rm ? 'Lu le ' + readDate(rm) + ' : toucher pour marquer pas lu' : 'Marquer comme lu'}">${rm ? '✓ Lu' : 'Marquer lu'}</button>`;
   const manage = `<details class="manage"><summary class="btn">⋯ Gérer</summary><div class="manage-menu" role="menu">
+      ${copies.some((c) => !cat.loans.has(c.id)) ? '<button role="menuitem" data-act="lend">Prêter…</button>' : ''}
+      ${me && users.length > 1 ? '<button role="menuitem" data-act="read-by">Lu par…</button>' : ''}
+      ${me && !mine && users.length > 1 ? '<button role="menuitem" data-act="wish-for">Envie de…</button>' : ''}
+      <button role="menuitem" data-act="share">Partager la fiche…</button>
+      <hr role="separator">
       ${copies.map((c, i) => `<button role="menuitem" data-edit-copy="${h(c.id)}">${h(copyLabel(c, i, copies))}</button>`).join('')}
       <button role="menuitem" data-act="edit">Corriger la fiche</button>
-      ${copies.some((c) => !cat.loans.has(c.id)) ? '<button role="menuitem" data-act="lend">Prêter…</button>' : ''}
-      ${me && !mine && users.length > 1 ? '<button role="menuitem" data-act="wish-for">Envie de…</button>' : ''}
-      ${me && users.length > 1 ? '<button role="menuitem" data-act="read-by">Lu par…</button>' : ''}
       <button role="menuitem" data-act="cover">Changer la couverture</button>
-      <button role="menuitem" data-act="share">Partager la fiche…</button>
       ${entry ? `<button role="menuitem" data-act="editions">Autres éditions de ce tome (${others})</button>` : ''}
       ${mineUnverified && ed.isbn13 ? `<button role="menuitem" data-act="confirm-ed" title="À comparer au dos du livre">C’est bien celle-ci : ${h([publisher, year].filter(Boolean).join(' '))}${publisher || year ? ', ' : ''}EAN …${h(ed.isbn13.slice(-4))}</button>` : ''}
       ${mine && entries.length ? `<button role="menuitem" data-act="place">Changer le numéro de tome</button>` : ''}
@@ -2843,7 +2844,9 @@ function renderBookPage(editionId) {
         ${copiesHtml}
         ${loansHtml}
         ${!mine ? `<p class="price-line${oldOnly ? ' wrap' : ''}">${oldOnly ? h(oldEditionNote(ed)) : priceLine(ed, { ean: false })}</p>${ean && !oldOnly ? `<p class="ean-line">EAN <button class="ean" data-act="copy-ean" title="Copier l’EAN">${h(ean)}</button></p>` : ''}<p class="shop-line"><a class="link" href="${h(bookshopUrl(ed, entry, s))}" target="_blank" rel="noopener">Voir chez un libraire ↗</a></p>` : ''}
-        <div class="actions book-actions">${buyActions}${wishBtn}${readBtn}${readBy}${wishNote}${manage}</div>
+        ${mine
+          ? `<div class="actions book-actions">${buyActions}${readBtn}${readBy}${manage}</div>`
+          : `<div class="actions book-actions">${buyActions}${manage}</div><p class="sub-actions">${[wishBtn, readBtn.replace('class="btn', 'class="link'), readBy, wishNote].filter(Boolean).join('<span aria-hidden="true">·</span>')}</p>`}
         ${!mine && others ? `<p class="others-line"><button class="link" data-act="editions">Autres éditions de ce tome (${others})</button></p>` : ''}
         <div class="meta">${chips}</div>
         ${techline}
@@ -2969,7 +2972,9 @@ function manageAsSheet(e, page) {
 
 function openManageSheet(sum) {
   const items = $$('.manage-menu button', sum.parentElement);
-  openSheet(`<h2>Gérer</h2><div class="sheet-menu">${items.map((b, i) => `<button class="btn" data-mi="${i}">${b.innerHTML}</button>`).join('')}</div>`);
+  // Les séparateurs du menu (actions courantes, puis corrections) se retrouvent dans la feuille.
+  const nodes = $$('.manage-menu > button, .manage-menu > hr', sum.parentElement);
+  openSheet(`<h2>Gérer</h2><div class="sheet-menu">${nodes.map((n) => (n.tagName === 'HR' ? '<hr>' : `<button class="btn" data-mi="${items.indexOf(n)}">${n.innerHTML}</button>`)).join('')}</div>`);
   sheetReturn = sum;
   $('#sheet').onclick = (ev) => {
     const mi = ev.target.closest('[data-mi]')?.dataset.mi;
@@ -3480,22 +3485,25 @@ function renderBuy() {
   const totalLine = n && (n - unpriced) * 2 >= n
     ? `<details class="buy-total"><summary>${n} album${n > 1 ? 's' : ''} · environ ${euros(Math.round(total / 1000) * 1000)}</summary><p class="sub">${euros(total)} aux prix neufs actuels${nEst ? ` ; ${nEst} prix estimé${nEst > 1 ? 's' : ''} d’après les autres tomes de la série` : ''}${unpriced ? ` ; ${unpriced} sans prix` : ''}. Hors titres à identifier et tomes à vérifier.</p></details>`
     : n ? '<p class="sub buy-total">Prix à vérifier en librairie.</p>' : '';
-  const seg = Object.entries(BUY_VIEWS).map(([k, l]) => `<button data-buyview="${k}" class="${view === k ? 'on' : ''}" aria-pressed="${view === k}">${l}</button>`).join('');
+  // Envies : un onglet à côté des vues d'achat (pas en tête : en magasin, on vient pour la liste d'achat).
+  const wishes = openWishes();
+  const nWishes = [...wishes.values()].reduce((a, l) => a + l.length, 0);
+  const wishView = prefs.buyView === 'envies' && nWishes > 0;
+  const seg = [...Object.entries(BUY_VIEWS), ...(nWishes ? [['envies', `Envies (${nWishes})`]] : [])]
+    .map(([k, l]) => { const on = wishView ? k === 'envies' : view === k; return `<button data-buyview="${k}" class="${on ? 'on' : ''}" aria-pressed="${on}">${l}</button>`; }).join('');
   const copyBtns = inBasket.length
     ? `<button class="btn primary" data-a="copy-basket">Copier le panier (${inBasket.length})</button><button class="link" data-a="copy">Copier toute la liste</button>`
     : `<button class="btn" data-a="copy">Copier la liste</button>${navigator.share ? '<button class="btn" data-a="share">Partager</button>' : ''}`;
-  const wishes = openWishes();
-  const wishHtml = wishes.size
-    ? `<section class="buy-wishes"><h3>Envies</h3>${[...wishes].map(([u, items]) => `<div class="wish-group"><h4>${ownerBadge(u)} ${h(ownerName(u))} <span class="sub">${items.length}</span><button class="link" data-share-wishes="${h(u)}">${navigator.share ? 'Envoyer' : 'Copier'} en texte</button><button class="link" data-share-link="${h(u)}">Lien</button></h4>
-        <ul class="list">${items.map(({ ed }) => `<li data-edition="${h(ed.id)}">${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${[cat.publisherOf(ed), ed.current_price_cents > 0 ? euros(ed.current_price_cents) : ed.price_cents > 0 ? euros(ed.price_cents) : ''].filter(Boolean).map(h).join(' · ')}</div></div></li>`).join('')}</ul></div>`).join('')}</section>`
+  const wishHtml = wishView
+    ? `<section class="buy-wishes">${[...wishes].map(([u, items]) => `<div class="wish-group"><h4>${ownerBadge(u)} ${h(ownerName(u))} <span class="sub">${items.length}</span><button class="link" data-share-wishes="${h(u)}">${navigator.share ? 'Envoyer' : 'Copier'} en texte</button><button class="link" data-share-link="${h(u)}">Lien</button></h4>
+        <ul class="list">${items.map(({ ed }) => `<li data-edition="${h(ed.id)}">${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${[seriesLabel(cat.entriesOf(ed.id)[0], ed), cat.publisherOf(ed), ed.current_price_cents > 0 ? euros(ed.current_price_cents) : ed.price_cents > 0 ? euros(ed.price_cents) : ''].filter(Boolean).map(h).join(' · ')}</div></div></li>`).join('')}</ul></div>`).join('')}</section>`
     : '';
   el.innerHTML = `<div class="buy">
-    ${wishHtml}
-    <div class="buy-head">${sumLine}<div class="buy-tools">${allGroups.length ? `<div class="buy-actions">${copyBtns}</div>` : ''}<div class="seg buy-seg" role="group" aria-label="Affichage">${seg}</div></div></div>
-    ${pending.length ? `<p class="buy-pending sub"><span class="tone-doute">À préciser avant d’acheter :</span> ${pending.map((g) => `<button class="link" data-series="${h(g.s.id)}">${label(g.s)}</button>${g.verify.length ? ` (${g.verify.length} à vérifier)` : g.unknown.length ? ` (${g.unknown.length} à identifier)` : ''}`).join(' · ')}</p>` : ''}
+    <div class="buy-head">${wishView ? `<p class="buy-sum"><b>${nWishes}</b> envie${nWishes > 1 ? 's' : ''} · pour les cadeaux ou vos prochains achats</p>` : sumLine}<div class="buy-tools">${allGroups.length && !wishView ? `<div class="buy-actions">${copyBtns}</div>` : ''}<div class="seg buy-seg" role="group" aria-label="Affichage">${seg}</div></div></div>
+    ${wishView ? wishHtml : `${pending.length ? `<p class="buy-pending sub"><span class="tone-doute">À préciser avant d’acheter :</span> ${pending.map((g) => `<button class="link" data-series="${h(g.s.id)}">${label(g.s)}</button>${g.verify.length ? ` (${g.verify.length} à vérifier)` : g.unknown.length ? ` (${g.unknown.length} à identifier)` : ''}`).join(' · ')}</p>` : ''}
     ${groups.length ? `<div class="buy-cols">${groups.map(group).join('')}</div>` : allGroups.length ? `<p class="empty">Rien à acheter${q ? ` pour « ${h(q)} »` : ''} dans cette vue.${q ? ' <button class="link" data-a="unfilter">Voir toute la liste</button>' : ''}</p>` : '<p class="empty">Rien à acheter : toutes les séries suivies sont à jour.</p>'}
     ${totalLine}
-    ${ignored ? `<p class="sub" style="margin-top:1.5rem">${ignored} série${ignored > 1 ? 's' : ''} que vous ne complétez pas ${ignored > 1 ? 'sont ignorées' : 'est ignorée'} (réglage dans la page de la série).</p>` : ''}
+    ${ignored ? `<p class="sub" style="margin-top:1.5rem">${ignored} série${ignored > 1 ? 's' : ''} que vous ne complétez pas ${ignored > 1 ? 'sont ignorées' : 'est ignorée'} (réglage dans la page de la série).</p>` : ''}`}
     ${inBasket.length ? `<div class="basket-bar"><span><span><b>${inBasket.length}</b> livre${inBasket.length > 1 ? 's' : ''}${basketCents ? ` · ≈ ${euros(basketCents)}` : ''}</span><span class="sub basket-note">Panier de cet appareil</span></span><button class="btn primary" data-a="bought">J’ai acheté ${inBasket.length > 1 ? `ces ${inBasket.length} livres` : 'ce livre'}</button></div>` : ''}
   </div>`;
   el.classList.toggle('with-bar', inBasket.length > 0);
@@ -3624,13 +3632,13 @@ function statsHtml() {
   const firstCopy = new Map();
   for (const c of cat.copies) if (!firstCopy.has(c.edition_id) || c.created_at < firstCopy.get(c.edition_id)) firstCopy.set(c.edition_id, c.created_at);
   const reads = me ? [...cat.reads.values()].map((m) => m.get(me)).filter(Boolean).map((m) => m.read_at).filter(Boolean) : [];
-  return `<section class="panel stats"><h3>Statistiques</h3><div class="stat-grid">
+  return `<section class="panel stats"><details${ui.statsOpen ? ' open' : ''}><summary><h3>Statistiques</h3><span class="sub">éditeurs, auteurs, années, ajouts et lectures</span></summary><div class="stat-grid">
     ${hbars(`Éditeurs <span class="sub">${pubs.length}</span>`, top(pubs), eds.length)}
     ${hbars(`Auteurs <span class="sub">${authors.length}</span>`, top(authors), eds.length)}
     ${hbars('Années de parution', decades, eds.length)}
     ${monthCols('Livres ajoutés, par mois', [...firstCopy.values()])}
     ${monthCols('Vos lectures, par mois', reads)}
-  </div></section>`;
+  </div></details></section>`;
 }
 
 // --- Valeurs : valeur à neuf (prix éditeur) par personne, par type, et l'un dans l'autre ---
@@ -4054,6 +4062,7 @@ function renderCollection() {
   $('#go-assoc')?.addEventListener('click', openConfirmSheet);
   $('#add-member')?.addEventListener('click', openAddMember);
   $('#go-loans')?.addEventListener('click', openLoansSheet);
+  $('.panel.stats details')?.addEventListener('toggle', (e) => (ui.statsOpen = e.target.open));
   if (pushSupported()) renderPushState();
   for (const tr of $$('.vals [data-val]', el)) tr.addEventListener('click', () => openValueSheet(tr.dataset.val));
   for (const tr of $$('.vals [data-val]', el)) tr.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), openValueSheet(tr.dataset.val)));

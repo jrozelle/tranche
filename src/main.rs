@@ -224,6 +224,10 @@ async fn main() -> Result<()> {
     }
 }
 
+async fn with_db_types(db: &db::Db) -> Result<Vec<String>> {
+    resolve::with_db(db, |c| resolve::guess_unknown_types(c)).await
+}
+
 async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
     use tower_http::services::ServeDir;
     let web = std::env::var_os("TRANCHE_WEB").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("web"));
@@ -234,6 +238,26 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
         tokio::spawn(resolver.clone().cover_trickle(database.clone(), std::time::Duration::from_secs(pace)));
         // Fiches détaillées des libraires (résumé, format, dimensions) : un appel toutes les 6 s.
         tokio::spawn(libraires::details_trickle(database.clone(), resolver.http.clone(), std::time::Duration::from_secs(6)));
+        // Prix manquants des livres possédés : une recherche par livre, une seule fois, 20 s entre deux.
+        let (r, db) = (resolver.clone(), database.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            // D'abord Google (fiches incomplètes : éditeur, résumé, pages, auteurs), puis le prix à la BnF.
+            match r.complete_from_google(&db, std::time::Duration::from_secs(2)).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("{n} fiche(s) complétée(s) par Google Books"),
+                Err(e) => tracing::warn!("fiches à compléter : {e:#}"),
+            }
+            match r.fill_missing_prices(&db, std::time::Duration::from_secs(20)).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("{n} prix manquant(s) retrouvé(s)"),
+                Err(e) => tracing::warn!("prix manquants : {e:#}"),
+            }
+            // Le type d'une fiche tout juste complétée (éditeur de photographie…) se déduit maintenant.
+            if let Ok(v) = with_db_types(&db).await {
+                v.iter().for_each(|t| tracing::info!("« {t} » : type déduit de sa collection ou de son éditeur"));
+            }
+        });
         // Séries jamais passées par la BnF : une toutes les 3 minutes.
         tokio::spawn(series::refresh_trickle(database.clone(), resolver.http.clone(), std::time::Duration::from_secs(180)));
     }
@@ -260,6 +284,10 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
     match resolve::with_db(&database, |c| resolve::attach_lone(c)).await {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : rangé dans sa série par son titre")),
         Err(e) => tracing::warn!("livres seuls rangés par leur titre : {e:#}"),
+    }
+    match resolve::with_db(&database, |c| resolve::guess_unknown_types(c)).await {
+        Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : type déduit de sa collection ou de son éditeur")),
+        Err(e) => tracing::warn!("types inconnus : {e:#}"),
     }
     match resolve::with_db(&database, |c| resolve::align_all_types(c)).await {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : type aligné sur sa série")),

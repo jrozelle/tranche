@@ -1404,3 +1404,15 @@ li.in-basket .basket-chk .ic { fill: color-mix(in srgb, var(--accent) 35%, trans
 
 .share-url input { width: 100%; font-size: .9rem; padding: .6rem; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
 .link.danger { color: var(--missing); }
+
+/* Menu Gérer : actions courantes, puis corrections */
+.manage-menu hr, .sheet-menu hr { border: 0; border-top: 1px solid var(--line); margin: .35rem 0; width: 100%; }
+/* Fiche d'un livre qu'on n'a pas : envie et lecture en liens, sous les boutons d'achat */
+.sub-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .7rem; margin: .7rem 0 0; color: var(--muted); }
+.sub-actions .link.is-wished, .link.is-read { color: var(--accent); }
+
+.panel.stats summary { display: flex; align-items: baseline; gap: .7rem; cursor: pointer; list-style: none; }
+.panel.stats summary::-webkit-details-marker { display: none; }
+.panel.stats summary h3 { margin: 0; }
+.panel.stats summary::after { content: '›'; margin-left: auto; color: var(--muted); transition: transform .15s; }
+.panel.stats details[open] summary::after { transform: rotate(90deg); }

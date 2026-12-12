@@ -327,6 +327,45 @@ pub fn align_type(conn: &Connection, edition_id: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Livres de type inconnu (« autre », aucune source n'a donné de type) hors série : la collection ou l'éditeur
+/// le disent souvent. Une collection « roman », « policier », « thriller »… ou un poche d'au moins 150 pages est un
+/// roman ; un éditeur de beaux livres (Taschen, Rizzoli…) fait un beau livre. Renvoie les titres typés.
+pub fn guess_unknown_types(conn: &Connection) -> Result<Vec<String>> {
+    let eds: Vec<(String, String, Option<String>, Option<String>, Option<i64>, String)> = conn
+        .prepare(
+            "SELECT e.id, e.title, e.collection, e.publisher, e.pages, e.locked FROM edition e
+              WHERE e.deleted_at IS NULL AND e.book_type = 'autre' AND json_extract(e.sources, '$.book_type') IS NULL
+                AND EXISTS (SELECT 1 FROM copy k WHERE k.edition_id = e.id AND k.deleted_at IS NULL)",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    const NOVEL: &[&str] = &["roman", "romans", "policier", "policiers", "thriller", "thrillers", "polar", "polars", "noir", "suspense", "science fiction", "fantasy", "litterature"];
+    const POCHE: &[&str] = &["pocket", "presse pocket", "presses pocket", "livre de poche", "le livre de poche", "lgf", "j ai lu", "folio", "points", "10 18", "babel"];
+    const ART: &[&str] = &["taschen", "rizzoli", "phaidon", "assouline", "thames", "chene"];
+    const PHOTO: &[&str] = &["aperture", "steidl", "delpire", "xavier barral", "kehrer", "mack"];
+    let mut done = Vec::new();
+    for (id, title, collection, publisher, pages, locked) in eds {
+        if serde_json::from_str::<Vec<String>>(&locked).unwrap_or_default().iter().any(|f| f == "book_type") {
+            continue;
+        }
+        let col = db::name_key(collection.as_deref().unwrap_or(""));
+        let publ = db::name_key(publisher.as_deref().unwrap_or(""));
+        let has = |text: &str, list: &[&str]| list.iter().any(|w| format!(" {text} ").contains(&format!(" {w} ")));
+        let ty = if has(&col, NOVEL) || ((has(&col, POCHE) || has(&publ, POCHE)) && pages.is_some_and(|p| p >= 150)) {
+            "roman"
+        } else if has(&publ, PHOTO) {
+            "photo"
+        } else if has(&publ, ART) {
+            "beau_livre"
+        } else {
+            continue;
+        };
+        conn.execute("UPDATE edition SET book_type = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![id, ty, db::now_ms()])?;
+        done.push(title);
+    }
+    Ok(done)
+}
+
 /// Au démarrage et après chaque mise à jour de série : chaque livre rangé au type deviné s'aligne sur sa série. Renvoie les titres changés.
 pub fn align_all_types(conn: &Connection) -> Result<Vec<String>> {
     let eds: Vec<(String, String)> = conn
@@ -936,6 +975,134 @@ impl Resolver {
         Ok(name)
     }
 
+    /// Livres possédés sans aucun prix : une recherche à la BnF (prix en euros ou en francs) puis chez Google
+    /// (prix en euros), une seule fois par livre, `pace` entre deux livres. Renvoie le nombre de prix trouvés.
+    pub async fn fill_missing_prices(&self, database: &db::Db, pace: std::time::Duration) -> Result<usize> {
+        let todo: Vec<(String, String)> = with_db(database, |c| {
+            Ok(c.prepare(
+                "SELECT DISTINCT e.id, e.isbn13 FROM edition e JOIN copy k ON k.edition_id = e.id AND k.deleted_at IS NULL
+                  WHERE e.deleted_at IS NULL AND e.isbn13 LIKE '97%' AND e.price_cents IS NULL AND COALESCE(e.current_price_cents, 0) = 0
+                    AND json_extract(e.sources, '$.price_checked') IS NULL LIMIT 20",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+        .await?;
+        let mut found = 0;
+        for (id, isbn) in todo {
+            tokio::time::sleep(pace).await;
+            let bnf_price = match bnf::Client::new(self.http.clone()).by_isbn(&isbn).await {
+                Ok(n) => n.and_then(|n| n.price_cents),
+                Err(e) => {
+                    tracing::warn!("prix manquant {isbn}, BnF : {e:#} ; reprise au prochain démarrage");
+                    return Ok(found);
+                }
+            };
+            let (price, src) = match bnf_price {
+                Some(p) => (Some(p), "bnf"),
+                None => (sources::google_books(&self.http, &isbn).await.ok().flatten().and_then(|g| g.price_cents), "google"),
+            };
+            found += price.is_some() as usize;
+            with_db(database, move |c| {
+                let (sources, locked): (String, String) = c.query_row("SELECT sources, locked FROM edition WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let mut sources = serde_json::from_str::<Map<String, Value>>(&sources).unwrap_or_default();
+                sources.insert("price_checked".into(), Value::from(db::now_ms()));
+                let locked = serde_json::from_str::<Vec<String>>(&locked).unwrap_or_default().iter().any(|f| f == "price_cents");
+                if let (Some(p), false) = (price, locked) {
+                    sources.insert("price_cents".into(), Value::from(src));
+                    c.execute("UPDATE edition SET price_cents = ?2, updated_at = ?3 WHERE id = ?1 AND price_cents IS NULL", rusqlite::params![id, p, db::now_ms()])?;
+                }
+                c.execute("UPDATE edition SET sources = ?2 WHERE id = ?1", rusqlite::params![id, serde_json::to_string(&sources)?])?;
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(found)
+    }
+
+    /// Fiches de livres possédés jamais complétées par Google (résolues avant la clé, ou par Open Library seul) :
+    /// une requête chacune, une seule fois ; seuls les champs vides se remplissent, jamais un champ verrouillé.
+    /// Les auteurs aussi, si la fiche n'en a aucun. Renvoie le nombre de fiches complétées.
+    pub async fn complete_from_google(&self, database: &db::Db, pace: std::time::Duration) -> Result<usize> {
+        let todo: Vec<(String, String)> = with_db(database, |c| {
+            Ok(c.prepare(
+                "SELECT DISTINCT e.id, e.isbn13 FROM edition e JOIN copy k ON k.edition_id = e.id AND k.deleted_at IS NULL
+                  WHERE e.deleted_at IS NULL AND e.isbn13 LIKE '97%'
+                    AND json_extract(e.sources, '$.google_checked') IS NULL
+                    AND (e.publisher IS NULL OR e.description IS NULL OR e.pages IS NULL OR e.pages = 0
+                         OR NOT EXISTS (SELECT 1 FROM edition_contributor ec WHERE ec.edition_id = e.id AND ec.deleted_at IS NULL))
+                  LIMIT 200",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+        .await?;
+        let mut done = 0;
+        for (id, isbn) in todo {
+            tokio::time::sleep(pace).await;
+            let g = match sources::google_books(&self.http, &isbn).await {
+                Ok(g) => g,
+                Err(e) => {
+                    tracing::warn!("fiches à compléter, Google : {e:#} ; reprise au prochain démarrage");
+                    return Ok(done);
+                }
+            };
+            let changed = with_db(database, move |c| {
+                let (srcs, locked): (String, String) = c.query_row("SELECT sources, locked FROM edition WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let mut srcs = serde_json::from_str::<Map<String, Value>>(&srcs).unwrap_or_default();
+                let locked = serde_json::from_str::<Vec<String>>(&locked).unwrap_or_default();
+                srcs.insert("google_checked".into(), Value::from(db::now_ms()));
+                let mut n = 0;
+                if let Some(g) = &g {
+                    let fields: [(&str, Option<Value>); 5] = [
+                        ("publisher", g.publisher.clone().map(Value::from)),
+                        ("description", g.description.clone().map(Value::from)),
+                        ("pages", g.pages.filter(|p| *p > 0).map(Value::from)),
+                        ("published", g.published.clone().map(Value::from)),
+                        ("price_cents", g.price_cents.map(Value::from)),
+                    ];
+                    for (f, v) in fields {
+                        let Some(v) = v else { continue };
+                        if locked.iter().any(|l| l == f) {
+                            continue;
+                        }
+                        let empty = format!("({f} IS NULL OR {f} = '' OR {f} = 0)");
+                        let sql = format!("UPDATE edition SET {f} = ?2, updated_at = ?3 WHERE id = ?1 AND {empty}");
+                        let bind = match v {
+                            Value::String(t) => rusqlite::types::Value::Text(t),
+                            Value::Number(n) => rusqlite::types::Value::Integer(n.as_i64().unwrap_or_default()),
+                            _ => continue,
+                        };
+                        if c.execute(&sql, rusqlite::params![id, bind, db::now_ms()])? > 0 {
+                            srcs.insert(f.into(), Value::from("google"));
+                            n += 1;
+                        }
+                    }
+                    let no_author: bool = c.query_row(
+                        "SELECT NOT EXISTS (SELECT 1 FROM edition_contributor WHERE edition_id = ?1 AND deleted_at IS NULL)",
+                        [&id],
+                        |r| r.get(0),
+                    )?;
+                    if no_author && !g.authors.is_empty() {
+                        for (i, a) in g.authors.iter().enumerate() {
+                            let cid = db::ensure_contributor(c, a)?;
+                            c.execute(
+                                "INSERT INTO edition_contributor (id, edition_id, contributor_id, role, position, created_at, updated_at) VALUES (?1, ?2, ?3, 'auteur', ?4, ?5, ?5)",
+                                rusqlite::params![db::new_id(), id, cid, i as i64, db::now_ms()],
+                            )?;
+                        }
+                        n += 1;
+                    }
+                }
+                c.execute("UPDATE edition SET sources = ?2 WHERE id = ?1", rusqlite::params![id, serde_json::to_string(&srcs)?])?;
+                Ok(n)
+            })
+            .await?;
+            done += (changed > 0) as usize;
+        }
+        Ok(done)
+    }
+
     pub async fn cover_trickle(self, database: db::Db, pace: std::time::Duration) {
         loop {
             let pause = match self.fill_covers(&database, 30, pace, 200).await {
@@ -1265,6 +1432,24 @@ mod tests {
         let e4 = db::ensure_entry(&c, &s4, None, Some("La soif de vivre"), true).unwrap();
         db::link_entry_edition(&c, &e4, &ed("9780000000355", "La soif de vivre", "2017")).unwrap();
         assert_eq!(number_first_volume(&c).unwrap(), vec!["Le Grand Roman".to_string()]);
+    }
+
+    #[test]
+    fn unknown_type_from_collection() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let mk = |t: &str, col: Option<&str>, publ: Option<&str>, pages: Option<i64>| {
+            let id = db::new_id();
+            c.execute("INSERT INTO edition (id, title, collection, publisher, pages, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)", rusqlite::params![id, t, col, publ, pages]).unwrap();
+            c.execute("INSERT INTO copy (id, edition_id, owner, status, created_at, updated_at) VALUES (?1, ?2, 'alice', 'possede', 0, 0)", [db::new_id(), id.clone()]).unwrap();
+            id
+        };
+        mk("Un polar", Some("Thrillers"), None, Some(428));
+        mk("Un poche", Some("POCKET"), Some("Presse Pocket"), Some(475));
+        mk("Une maison", None, Some("Rizzoli Publications"), None);
+        mk("Un petit livre", Some("Poches Jouvence"), Some("Jouvence"), Some(141));
+        let mut got = guess_unknown_types(&c).unwrap();
+        got.sort();
+        assert_eq!(got, vec!["Un poche", "Un polar", "Une maison"]);
     }
 
     #[test]
