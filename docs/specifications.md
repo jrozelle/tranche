@@ -281,7 +281,8 @@ L'inventaire BD déjà fait (166 albums, dont un doublon) est importé tel quel 
 4. **Lot 3, V1** : en partie fait.
    - Fait : exemplaires multiples et doublons ; prix et valeur (valeur à neuf par personne et par type, prix moyens) ; suivi des sorties (tomes découverts à la BnF, trous comblés par Google Books, tomes annoncés saisis à la main) avec l'alerte « nouveau tome » dans la Bibliothèque et en notification Web Push (à la place de Ntfy) ; panier et budget d'achat, intégrales comprises.
    - Fait aussi : prêts (rappel de retard par notification), liste d'envies par personne, partagée en texte.
-   - Reste : partage de la liste d'envies par un lien public (exige une exception dans Authelia), supervision complète.
+   - Fait aussi : liens publics en lecture seule pour une liste d'envies, une fiche ou une série (exception Authelia limitée à `/partage/<jeton>`).
+   - Reste : supervision complète.
    - Écartés : emplacements, champs personnalisés (seules les marques EO, dédicace, tirage de tête et ex-libris existent, dans les notes).
 5. **Lot 4, V2** : en partie fait.
    - Fait : statut de lecture « lu » par personne, y compris pour les enfants (« Lu par… ») ; couverture prise en photo.

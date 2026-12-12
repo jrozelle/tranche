@@ -28,7 +28,8 @@ Ce qu'il sait faire :
 - **Estimer la valeur** de la collection à neuf, par personne et par type, avec les prix moyens.
 - **Choisir la couverture** de son édition parmi les sources, ou la prendre en photo.
 - **Prêter un livre** : à qui, retour prévu, rappel en cas de retard.
-- **Noter ses envies** (et celles des enfants) et envoyer la liste pour les cadeaux.
+- **Noter ses envies** (et celles des enfants) et les partager pour les cadeaux.
+- **Partager une fiche, une série ou une liste d'envies** par un lien public en lecture seule.
 - **Retrouver un livre sans code-barre** en photographiant sa couverture ou sa tranche.
 - **Voir des statistiques** : éditeurs, auteurs, années de parution, ajouts et lectures par mois.
 
@@ -62,7 +63,8 @@ Tranche n'a pas de mots de passe. Traefik fait passer chaque requête par le mid
 - chaque compte est créé à sa première visite ; son identifiant Authelia sert de propriétaire (`alice`, `bob`) ;
 - un membre du foyer sans compte (un enfant) s'ajoute depuis la Collection, ou avec `tranche user-add` : il peut posséder des livres et avoir ses lectures, sans se connecter ;
 - le groupe `admins` donne le rôle d'administrateur ;
-- **Tranche fait confiance à ces en-têtes** : le conteneur ne doit être joignable que par Traefik, sans port publié.
+- **Tranche fait confiance à ces en-têtes** : le conteneur ne doit être joignable que par Traefik, sans port publié ;
+- seules les pages `/partage/…` se passent de connexion (voir Partage).
 
 Session expirée : le verdict, la recherche et les ajouts continuent hors ligne ; l'application propose **Se reconnecter** (`/api/login`, qui passe par la page d'Authelia et revient à l'accueil) et envoie ensuite ce qui attendait. Avec une session courte (inactivité de 5 minutes), cocher « Se souvenir de moi » évite de se reconnecter à chaque passage.
 
@@ -144,6 +146,15 @@ Le serveur passe en tâche de fond les séries jamais mises à jour, puis chaque
 **Prêts.** « Prêter… » (menu Gérer de la fiche) : à qui, et une date de retour facultative. La fiche, les cartes (« Prêté ») et le filtre « Prêtés » le montrent ; la Collection liste les prêts, retards en tête. Le lendemain de la date prévue, le propriétaire reçoit un rappel par notification.
 
 **Envies.** « Envie » sur la fiche d'un livre qu'on n'a pas, « Envie de… » pour un autre membre du foyer. Les envies, par personne, sont en tête d'À acheter ; « Envoyer la liste » les partage en texte (titre, série, éditeur, EAN, prix). Une envie disparaît quand le livre arrive.
+
+**Partage.** « Partager la fiche… », « Partager la série… » (menus Gérer) et « Lien » sur une liste d'envies créent une page en lecture seule à `/partage/<jeton>` (24 octets tirés au hasard), ouverte sans connexion : la fiche d'un livre, une série avec les tomes qu'on a et ceux qui manquent, ou les envies encore à combler. Ni propriétaires ni prix payés ; seules les couvertures affichées sont servies. Un lien par objet, qu'on peut retirer. Derrière Authelia, il faut une règle `bypass` limitée à ces adresses, avant la règle de Tranche :
+
+```yaml
+    - domain: tranche.example.com
+      policy: bypass
+      resources:
+      - '^/partage/[A-Za-z0-9_-]{32}(/c/[A-Za-z0-9._-]+)?$'
+```
 
 **Livre sans code-barre.** Dans « Chercher un livre », « Lire une photo » envoie une photo de la couverture ou de la tranche ; le serveur en lit le texte avec Tesseract (droit, puis tourné d'un quart de tour dans les deux sens pour une tranche) et la recherche le prend, dans le catalogue puis en ligne (Google Books). Un résultat s'ajoute comme un scan.
 
