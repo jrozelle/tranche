@@ -1715,3 +1715,5 @@ body:has(#sheet:not([hidden])) .toast { top: calc(var(--safe-t) + .8rem); bottom
 .buy-next .buy-item { padding-left: 0; }
 /* Panier et cœur : même axe vertical partout (l'ancienne marge négative du panier de la page série le décalait) */
 .list li .line-acts > .basket-chk, .list li .line-acts > .wish-chk { margin: 0; width: 44px; height: 44px; display: grid; place-items: center; }
+/* Rangées d'actions : boutons et liens centrés sur la même ligne (« lu le … » était collé en haut) */
+.actions, .book-actions, .series-actions, .buy-actions, .sub-actions, .reading-btns { align-items: center; }
