@@ -19,7 +19,11 @@ Ce qu'il sait faire :
 - **Répondre tout de suite** : vous l'avez, vous l'avez dans une autre édition, ou il vous manque.
 - **Suivre les séries** : tomes possédés, rangés dans une intégrale, manquants ou à paraître, d'après la BnF.
 - **Préparer les achats** : liste des albums manquants par série, avec le prix neuf actuel et un budget.
-- **Partager une bibliothèque** à plusieurs, chaque livre ayant son propriétaire.
+- **Partager une bibliothèque** à plusieurs, chaque livre ayant son propriétaire, y compris des membres du foyer sans compte (les enfants).
+- **Marquer les livres lus**, par personne, et signaler « le nouveau tome de ta série est sorti » quand toute la série est lue.
+- **Collectionner en intégrales** : une série peut attendre l'intégrale suivante plutôt que les albums à l'unité.
+- **Estimer la valeur** de la collection à neuf, par personne et par type, avec les prix moyens.
+- **Choisir la couverture** de son édition parmi les sources, ou la prendre en photo.
 
 Les captures viennent d'une copie de démonstration, les noms des propriétaires y sont fictifs.
 
@@ -35,20 +39,21 @@ cargo build --release
 T=target/release/tranche
 
 $T import-xlsx "Inventaire BD.xlsx" --owner alice   # alice = identifiant Authelia
-$T user-add bob Bob                          # facultatif : pour la proposer comme propriétaire avant sa première visite
+$T user-add bob Bob                                  # facultatif : propriétaire avant sa première visite, ou membre sans compte
 $T refresh-series                                    # récupère les tomes des séries à la BnF (quelques minutes)
 $T serve                                             # http://0.0.0.0:8080
 ```
 
 En local, sans Authelia : `TRANCHE_DEV_USER=alice target/release/tranche serve` (tout visiteur est alors cet utilisateur).
 
-Sur le téléphone : ouvrir l'adresse dans Safari, se connecter sur la page d'Authelia en cochant **Se souvenir de moi**, puis **Partager → Sur l'écran d'accueil**. Installée sur l'écran d'accueil, l'application garde sa copie locale ; dans un simple onglet Safari, iOS peut l'effacer au bout de quelques jours sans visite. L'application de l'écran d'accueil a ses propres cookies : on s'y connecte une fois de plus.
+Sur le téléphone : ouvrir l'adresse dans Safari, se connecter sur la page d'Authelia en cochant **Se souvenir de moi**, puis **Partager → Sur l'écran d'accueil**. Installée sur l'écran d'accueil, l'application garde sa copie locale ; dans un simple onglet Safari, iOS peut l'effacer au bout de quelques jours sans visite. L'application de l'écran d'accueil a ses propres cookies : on s'y connecte une fois de plus. La barre d'état y est opaque : sous une barre translucide, iOS 26 floute le haut de la page.
 
 ### Comptes : Authelia
 
 Tranche n'a pas de mots de passe. Traefik fait passer chaque requête par le middleware forward-auth d'Authelia, qui ajoute `Remote-User`, `Remote-Name` et `Remote-Groups` :
 
 - chaque compte est créé à sa première visite ; son identifiant Authelia sert de propriétaire (`alice`, `bob`) ;
+- un membre du foyer sans compte (un enfant) se déclare avec `tranche user-add` : il peut posséder des livres, sans se connecter ;
 - le groupe `admins` donne le rôle d'administrateur ;
 - **Tranche fait confiance à ces en-têtes** : le conteneur ne doit être joignable que par Traefik, sans port publié.
 
@@ -61,8 +66,8 @@ Session expirée : le verdict, la recherche et les ajouts continuent hors ligne 
 | `TRANCHE_DATA` | `./data` | Base SQLite et couvertures |
 | `TRANCHE_WEB` | `./web` | Fichiers de l'application |
 | `TRANCHE_ADDR` | `0.0.0.0:8080` | Adresse d'écoute |
-| `TRANCHE_GOOGLE_KEY` | aucune | Clé Google Books. Sans clé, Google refuse vite (erreur 429) ; la BnF et Open Library suffisent pour l'essentiel |
-| `TRANCHE_COVER_PACE` | `30` | Secondes entre deux appels à la BnF pour les couvertures (tâche de fond du serveur ; `0` la coupe). La BnF bloque toute l'adresse IP, prod comprise, au-delà d'une trentaine d'appels rapprochés |
+| `TRANCHE_GOOGLE_KEY` | aucune | Clé Google Books. Sans clé, Google refuse vite (erreur 429). Elle sert à compléter les fiches, à reconnaître les intégrales et à combler les tomes que la BnF ne connaît pas |
+| `TRANCHE_COVER_PACE` | `30` | Secondes entre deux appels à la BnF pour les couvertures. `0` coupe toutes les tâches de fond (couvertures, fiches des libraires, mise à jour des séries). La BnF bloque toute l'adresse IP, prod comprise, au-delà d'une trentaine d'appels rapprochés |
 | `TRANCHE_DEV_USER` | aucune | Développement seulement : remplace Authelia. Ne jamais la définir en production |
 
 ### Déploiement
@@ -96,15 +101,32 @@ Sauvegarder le volume `/data` (la base est en mode WAL : `sqlite3 tranche.db ".b
 | Déjà possédé | vert | Cette édition est dans la bibliothèque |
 | Déjà possédé, autre édition | vert-bleu | Le tome est possédé sous un autre ISBN (réédition), ou il vient de l'inventaire importé sans code-barre : « C'est bien le mien » associe alors l'ISBN |
 | Il vous manque ce tome | orange | Tome connu d'une série, pas possédé |
-| Inconnu | gris | Cherché en ligne si possible ; sinon le scan est envoyé plus tard et résolu par le serveur |
+| Inconnu | gris | Cherché en ligne si possible ; sinon le scan est envoyé plus tard et résolu par le serveur. Un EAN-13 qui n'est pas un ISBN (livre offert, édition de club) s'ajoute à la main |
+
+Sans code-barre lisible, l'ISBN se tape au clavier, sur téléphone comme sur ordinateur. Le journal des scans (Collection) garde ce qui a été scanné, quand, et la fiche obtenue.
 
 Chaque verdict a son propre son : iOS ne permet pas la vibration depuis le web.
 
 **Séries.** La BnF n'a pas d'index « tomes de cette série » : `refresh-series` cherche le nom de la série dans le catalogue, restreint aux éditeurs déjà connus de la série et au français, et garde les notices dont la zone 461 porte ce nom. Chaque notice devient une édition liée au tome, rééditions comprises. C'est ce qui permet de reconnaître hors ligne un livre importé sans ISBN, et de signaler un tome manquant. Les intégrales (« 1-3 ») et variantes (« 29 bis ») sont hors numérotation. La BnF ne numérote pas toujours un tome (édition originale sans numéro, réédition dans une autre collection) : `refresh-series` complète alors d'après Wikidata (« partie de la série » avec un numéro), qui ne fournit que le numéro, le titre et l'année. Un livre scanné sans numéro de tome se range au tome qui porte son titre, s'il est seul à le porter. `tranche wikidata` fait ce complément pour toutes les séries sans appeler la BnF.
 
+Règles générales appliquées à toutes les séries (au démarrage du serveur et après chaque mise à jour) :
+
+- **Intégrales.** Une notice « 1-3 » (coffret, intégrale) est rangée sur les tomes 1 à 3. Une intégrale que la BnF numérote comme un tome est reconnue par son titre chez Google Books, ou parce qu'elle porte le nom de la série et fait au moins 1,8 fois le plus gros tome. Un livre au nom de la série, aussi épais que tous ses tomes réunis, est l'intégrale de la série. « 3 vol. » est un coffret, pas un livre de 3 pages.
+- **Le titre l'emporte sur le numéro** quand la BnF suit un autre découpage que la série (six volumes pour trois tomes, réédition numérotée à part), seulement sans ambiguïté : un seul tome porte ce titre, ce n'est ni le nom de la série ni une partie du titre d'un autre tome (diptyques).
+- **Tomes manquants à la BnF.** Les trous de numérotation des séries suivies sont cherchés tome par tome chez Google Books : ISBN français, même éditeur, numéro dans le titre.
+- **Premier tome sans numéro.** Dans une série qui commence au T.2, le seul livre sans numéro paru avant le T.2 est le T.1.
+- **Types.** Un type seulement deviné (« ill. » dans la notice d'un poche) prend celui de la majorité des livres possédés de sa série. « Jeunesse » est deviné pour un livre illustré d'au plus 80 pages d'un éditeur jeunesse, ou pour un public de 0 à 5 ans selon la BnF.
+- **Collections d'éditeur** (poches, numéros au-delà de 500) : ce ne sont pas des séries.
+
+Le serveur passe en tâche de fond les séries jamais mises à jour, puis chaque série suivie tous les 30 jours ; un tome découvert ainsi alimente l'alerte « nouveau tome ».
+
 **Synchronisation.** Le téléphone envoie des opérations idempotentes (`/api/ops`, chacune avec son `op_id`) puis reçoit tout ce qui a changé depuis sa dernière synchronisation (`/api/sync?since=`). Rien n'est effacé : les suppressions sont marquées (`deleted_at`). Les champs corrigés à la main sont verrouillés contre les mises à jour automatiques.
 
-**Couvertures.** Prises à la BnF (ARK de la notice), réduites à 480 px. Le serveur les récupère seul, une toutes les `TRANCHE_COVER_PACE` secondes, livres possédés d'abord, avec une heure de pause au premier refus. Un livre importé sans code-barre montre la couverture d'une autre édition du même tome. `refresh-series` renseigne l'adresse des couvertures sans appel supplémentaire ; `fetch-covers` force un passage (même rythme). Un fichier `covers/<isbn>.jpg` déjà présent est repris tel quel.
+**Couvertures.** Cherchées par ISBN chez Place des Libraires, puis Open Library, puis à la BnF (ARK de la notice), réduites à 480 px. Le serveur les récupère seul, une toutes les `TRANCHE_COVER_PACE` secondes, livres possédés d'abord, avec une heure de pause au premier refus. Un livre sans couverture montre celle d'une autre édition du même tome, signalée comme telle. Un poche réimprimé garde son ISBN et change de couverture : « Changer la couverture » (menu Gérer de la fiche) montre côte à côte celles des sources, ou prend une photo ; le choix est verrouillé. `refresh-series` renseigne l'adresse des couvertures sans appel supplémentaire ; `fetch-covers` force un passage (même rythme). Un fichier `covers/<isbn>.jpg` déjà présent est repris tel quel.
+
+**Lu.** Chaque personne marque ses lectures ; un album lu dans son intégrale l'est aussi. Une série entièrement lue dont un nouveau tome paraît remonte en tête de la Bibliothèque.
+
+**Valeurs.** Valeur à neuf au prix éditeur, par personne et par type ; chaque ligne se détaille dans l'autre dimension, avec le prix moyen des livres dont le prix est connu.
 
 **Univers.** Plusieurs séries d'un même monde (Descender et Ascender, le monde de Troy) se rangent ensemble : champ « Univers » de la page série, ou `tranche universe "Monde de Troy" "Lanfeust de Troy" "Trolls de Troy"`. La bibliothèque les montre comme une collection.
 
