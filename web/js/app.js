@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=55';
-import * as sync from './sync.js?v=55';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=55';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=55';
+import * as store from './store.js?v=58';
+import * as sync from './sync.js?v=58';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=58';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=58';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1855,7 +1855,7 @@ function libraryItems() {
     .map(({ x }) => x);
 }
 
-const SORTS = { serie: 'Par série', titre: 'Par titre', auteur: 'Par auteur', recent: 'Ajouts récents' };
+const SORTS = { serie: 'Par série', titre: 'Par titre', auteur: 'Par auteur', recent: 'Récents' };
 const FILTERS = {
   type: { label: 'Type', all: 'Tous les types', opts: () => Object.entries(TYPES).filter(([k]) => cat.copies.some((c) => cat.editions.get(c.edition_id)?.book_type === k)) },
   owner: { label: 'Propriétaire', all: 'Tous les propriétaires', opts: () => [...users.map((u) => [u.name, ownerName(u.name)]), ['commun', 'Commun']] },
@@ -1902,7 +1902,7 @@ function renderLibrary() {
         <div id="lib-todo"></div>
         <div class="toolbar"><span class="count" id="lib-count"></span>
           <div class="tools">
-            <div class="seg who-seg" id="f-who" role="group" aria-label="Livres affichés" hidden><button data-who="me">Mes livres</button><button data-who="">Tout le foyer</button></div>
+            <div class="seg who-seg" id="f-who" role="group" aria-label="Livres affichés" hidden><button data-who="me">Mes livres</button><button data-who=""><span class="wide-only">Tout le foyer</span><span class="narrow-only">Foyer</span></button></div>
             <label class="sort-sel"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h13M3 12h9M3 18h5M18 9v11M15 17l3 3 3-3"/></svg><select id="f-sort" aria-label="Tri">${Object.entries(SORTS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
             ${Object.entries(FILTERS).map(([k, f]) => `<select id="f-${k}" class="wide-only" aria-label="${f.label}"></select>`).join('')}
             <button class="fbtn narrow-only" id="f-open">Filtres</button>
@@ -2052,10 +2052,13 @@ function renderLibraryResults() {
     sel.value = ui[k];
     sel.classList.toggle('active', !!ui[k]);
   }
-  const nActive = ['type', 'owner', 'status', 'lu'].filter((k) => ui[k]).length;
-  // « Mes livres / Tout le foyer » : le filtre de propriétaire le plus courant, à un toucher.
+  // « Mes livres / Tout le foyer » : le filtre de propriétaire le plus courant, à un toucher. Quand il le montre
+  // déjà (« Mes livres »), ni pastille ni compte de filtres en plus : un seul endroit pour un même réglage.
   const who = $('#f-who');
   who.hidden = !me || !sharedHousehold();
+  const ownerInSeg = !who.hidden && ui.owner === me;
+  const shownFilters = ['type', 'owner', 'status', 'lu'].filter((k) => ui[k] && !(k === 'owner' && ownerInSeg));
+  const nActive = shownFilters.length;
   for (const b of $$('button', who)) {
     const on = b.dataset.who === 'me' ? ui.owner === me : !ui.owner;
     b.classList.toggle('on', on);
@@ -2068,8 +2071,7 @@ function renderLibraryResults() {
   $('#lib-chips').hidden = searching;
   $('#f-vue').hidden = ui.sort !== 'serie';
   for (const b of $$('#f-vue button')) b.classList.toggle('on', b.dataset.vue === ui.vue);
-  $('#lib-chips').innerHTML = ['type', 'owner', 'status', 'lu']
-    .filter((k) => ui[k])
+  $('#lib-chips').innerHTML = shownFilters
     .map((k) => `<button class="fchip" data-unfilter="${k}" aria-label="Retirer le filtre ${h(filterLabel(k))}">${h(filterLabel(k))} <span aria-hidden="true">✕</span></button>`)
     .join('');
   // Bandeau « À faire » : seulement pour qui a des livres à confirmer ou à ranger.
@@ -2151,7 +2153,7 @@ function renderLibraryResults() {
       sub: h(integ ? `${s.name} · Intégrale${numbersIn(ed.id, s.id) ? ` ${numbersIn(ed.id, s.id)}` : ''}` : `${s.name} · T.${entry.number}${before ? ` · il manque aussi ${before} tome${before > 1 ? 's' : ''} avant` : ''}`),
     })).join(''))
     : '') + (cont.length
-    ? shelfOf('<h2>Continuer</h2>', cont.map(({ ed, why }) => bookCard({ ed, entry: cat.entriesOf(ed.id).find((e) => !e.out_of_numbering) ?? cat.entriesOf(ed.id)[0] ?? null, copies: cat.copiesOf(ed.id) }, 'shelf', why)).join(''))
+    ? shelfOf('<h2>Continuer</h2>', cont.map(({ ed, why }) => bookCard({ ed, entry: cat.entriesOf(ed.id).find((e) => !e.out_of_numbering) ?? cat.entriesOf(ed.id)[0] ?? null, copies: cat.copiesOf(ed.id) }, '', why)).join(''))
     : '') + (recent.length >= 4 && onlyOwner && ui.sort !== 'recent'
     ? shelfOf('<h2>Ajoutés récemment</h2>', recent.map((x) => bookCard(x)).join(''))
     : '');
@@ -3987,6 +3989,8 @@ function hbars(title, rows, total) {
 
 /** Colonnes par mois (12 derniers mois), une seule série ; le nombre au survol et au-dessus des colonnes non vides. */
 function monthCols(title, stamps) {
+  // Texte brut (il peut contenir le nom d'un membre) : échappé ici, une fois pour tous les appelants.
+  title = h(title);
   const now = new Date();
   const months = Array.from({ length: 12 }, (_, i) => new Date(now.getFullYear(), now.getMonth() - 11 + i, 1));
   const key = (d) => `${d.getFullYear()}-${d.getMonth()}`;
@@ -3997,7 +4001,7 @@ function monthCols(title, stamps) {
   }
   const max = Math.max(1, ...counts.values());
   if (![...counts.values()].some(Boolean)) return '';
-  return `<div class="stat-block"><h4 class="cap">${title}</h4><div class="mcols" role="img" aria-label="${h(title)} : ${months.map((m) => `${m.toLocaleDateString('fr-FR', { month: 'long' })} ${counts.get(key(m))}`).join(', ')}">${months.map((m) => {
+  return `<div class="stat-block"><h4 class="cap">${title}</h4><div class="mcols" role="img" aria-label="${title} : ${months.map((m) => `${m.toLocaleDateString('fr-FR', { month: 'long' })} ${counts.get(key(m))}`).join(', ')}">${months.map((m) => {
     const n = counts.get(key(m));
     const lbl = m.toLocaleDateString('fr-FR', { month: 'short', year: m.getMonth() === 0 || m === months[0] ? '2-digit' : undefined }).replace('.', '');
     return `<div class="mc" title="${h(m.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' }))} : ${n}"><span class="mc-n">${n || ''}</span><span class="mc-b" style="height:${(n / max) * 100}%"></span><span class="mc-l">${h(lbl)}</span></div>`;

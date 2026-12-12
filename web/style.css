@@ -855,9 +855,12 @@ body[data-view=scan] main { height: 100%; }
 }
 @media (max-width: 699px) {
   .toolbar { flex-wrap: nowrap; }
-  .toolbar .count { flex-basis: auto; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .tools { overflow: visible; }
-  .sort-sel select { max-width: 8.5rem; }
+  /* Pas la place pour le compte à côté de « Mes livres / Foyer », du tri et des filtres : il s'écrasait en « 2… ». */
+  .toolbar .count { display: none; }
+  /* La barre passe à la ligne plutôt que de déborder : sur iPhone, la police est plus large qu'ailleurs, et
+     « Mes livres » en gras une fois choisi l'élargit encore (la page défilait de côté). */
+  .tools { overflow: visible; flex-wrap: wrap; row-gap: .4rem; min-width: 0; flex: 1; }
+  .sort-sel select { max-width: 11rem; }
   #f-vue { display: none; }
   .strip { grid-auto-columns: 25vw; }
   .actions .fchip { margin: 0; }

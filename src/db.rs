@@ -157,6 +157,16 @@ pub fn declare_user(conn: &Connection, name: &str, display: &str) -> Result<()> 
 }
 
 /// Série par nom ; créée si besoin.
+/// Nom affiché d'un membre : sans caractère de contrôle ni chevron (« < », « > » : pas de balise possible, même
+/// si un affichage oubliait d'échapper), espaces resserrés, 40 caractères au plus. Vide : None.
+pub fn clean_display(s: &str) -> Option<String> {
+    let cleaned: String = s.chars().filter(|c| !c.is_control() && !matches!(c, '<' | '>')).collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = cleaned.chars().take(40).collect();
+    let cleaned = cleaned.trim().to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
 /// Nom de série tel qu'affiché : sans guillemets autour (« "Millénium" » dans certaines notices).
 pub fn clean_series_name(name: &str) -> String {
     let t = name.trim();
@@ -308,6 +318,15 @@ mod tests {
         assert_eq!(sort_key("HS"), None);
         assert!(is_regular_number("12") && is_regular_number("1/2"));
         assert!(!is_regular_number("1-3") && !is_regular_number("29 bis") && !is_regular_number("HS"));
+    }
+
+    #[test]
+    fn display_names_cleaned() {
+        assert_eq!(clean_display("  Léa  ").as_deref(), Some("Léa"));
+        assert_eq!(clean_display("<img src=x onerror=alert(1)>").as_deref(), Some("img src=x onerror=alert(1)"));
+        assert_eq!(clean_display("Ana\tïs\n").as_deref(), Some("Anaïs"));
+        assert_eq!(clean_display("<>").as_deref(), None);
+        assert_eq!(clean_display(&"x".repeat(80)).map(|d| d.chars().count()), Some(40));
     }
 
     #[test]

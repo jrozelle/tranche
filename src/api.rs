@@ -86,7 +86,7 @@ impl FromRequestParts<AppState> for Auth {
             .or_else(|| std::env::var("TRANCHE_DEV_USER").ok())
             .ok_or_else(unauthorized)?
             .to_lowercase();
-        let display = header_str(parts, "Remote-Name").unwrap_or_else(|| user.clone());
+        let display = header_str(parts, "Remote-Name").and_then(|d| db::clean_display(&d)).unwrap_or_else(|| user.clone());
         let groups: Vec<String> = header_str(parts, "Remote-Groups").map(|g| g.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
         // Rôle d'après les groupes du mandataire (la source de vérité dans ce mode).
         let role = if groups.contains(&state.auth.admin_group) || std::env::var("TRANCHE_DEV_USER").is_ok() {
@@ -722,7 +722,8 @@ fn rename_member(c: &Connection, op: &Value, proxy: bool) -> Result<Value> {
     // En mode proxy, le nom d'un compte vient du mandataire et serait réécrit à sa visite suivante.
     let account: bool = c.query_row("SELECT last_login_at IS NOT NULL FROM user WHERE name = ?1", [name], |r| r.get(0)).optional()?.unwrap_or(false);
     anyhow::ensure!(!(proxy && account), "ce nom vient d'Authelia : changez-le là-bas");
-    let display = op["display"].as_str().map(str::trim).filter(|d| !d.is_empty() && d.chars().count() <= 40).ok_or_else(|| anyhow!("nom invalide"))?;
+    let display = op["display"].as_str().filter(|d| d.trim().chars().count() <= 40).and_then(db::clean_display).ok_or_else(|| anyhow!("nom invalide"))?;
+    let display = display.as_str();
     c.execute("UPDATE user SET display = ?2, updated_at = ?3 WHERE name = ?1", rusqlite::params![name, display, db::now_ms()])?;
     Ok(json!({ "name": name, "display": display }))
 }
@@ -730,8 +731,9 @@ fn rename_member(c: &Connection, op: &Value, proxy: bool) -> Result<Value> {
 /// Membre du foyer sans compte (un enfant) : il peut posséder des livres et avoir ses lectures. Son identifiant
 /// est tiré du prénom (« Éloïse » → « eloise ») ; un compte Authelia du même identifiant le reprendrait.
 fn add_member(c: &Connection, op: &Value) -> Result<Value> {
-    let display = op["display"].as_str().map(str::trim).filter(|d| !d.is_empty()).ok_or_else(|| anyhow!("prénom manquant"))?;
-    anyhow::ensure!(display.chars().count() <= 40, "prénom trop long");
+    anyhow::ensure!(op["display"].as_str().is_none_or(|d| d.trim().chars().count() <= 40), "prénom trop long");
+    let display = op["display"].as_str().and_then(db::clean_display).ok_or_else(|| anyhow!("prénom manquant"))?;
+    let display = display.as_str();
     let name: String = db::name_key(display).chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     anyhow::ensure!(!name.is_empty() && name != "commun", "prénom invalide");
     let exists: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM user WHERE name = ?1)", [&name], |r| r.get(0))?;

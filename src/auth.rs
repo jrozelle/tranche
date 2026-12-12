@@ -222,7 +222,7 @@ pub fn setup_admin(c: &Connection, login: &str, display: &str, password: &str) -
     anyhow::ensure!(needs_setup(c)?, "l'installation est déjà faite");
     let name = clean_login(login).ok_or_else(|| anyhow!("identifiant invalide (lettres, chiffres, . - _)"))?;
     let hash = hash_password(password)?;
-    let display = if display.trim().is_empty() { name.clone() } else { display.trim().to_string() };
+    let display = db::clean_display(display).unwrap_or_else(|| name.clone());
     let now = db::now_ms();
     c.execute(
         "INSERT INTO user (id, name, display, role, password_hash, created_at, updated_at) VALUES (?1, ?2, ?3, 'admin', ?4, ?5, ?5)
@@ -298,7 +298,7 @@ pub fn accept_invite(c: &Connection, token: &str, login: &str, display: &str, pa
         Some(m) => {
             c.execute(
                 "UPDATE user SET password_hash = ?2, role = ?3, display = COALESCE(NULLIF(?4, ''), display), updated_at = ?5 WHERE name = ?1",
-                rusqlite::params![m, hash, role, display.trim(), now],
+                rusqlite::params![m, hash, role, db::clean_display(display).unwrap_or_default(), now],
             )?;
             m
         }
@@ -306,7 +306,7 @@ pub fn accept_invite(c: &Connection, token: &str, login: &str, display: &str, pa
             let name = clean_login(login).ok_or_else(|| anyhow!("identifiant invalide (lettres, chiffres, . - _)"))?;
             let taken: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM user WHERE name = ?1)", [&name], |r| r.get(0))?;
             anyhow::ensure!(!taken, "identifiant déjà pris");
-            let display = if display.trim().is_empty() { name.clone() } else { display.trim().to_string() };
+            let display = db::clean_display(display).unwrap_or_else(|| name.clone());
             c.execute(
                 "INSERT INTO user (id, name, display, role, password_hash, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
                 rusqlite::params![db::new_id(), name, display, role, hash, now],
@@ -384,9 +384,15 @@ pub async fn oidc_identity(http: &reqwest::Client, cfg: &Oidc, ep: &Endpoints, c
     let access = tok["access_token"].as_str().ok_or_else(|| anyhow!("pas de jeton d'accès"))?;
     let info: Value = http.get(&ep.userinfo).bearer_auth(access).send().await?.error_for_status()?.json().await?;
     let sub = info["sub"].as_str().ok_or_else(|| anyhow!("identité sans « sub »"))?.to_string();
-    let login = info["preferred_username"].as_str().or(info["email"].as_str().and_then(|e| e.split('@').next())).unwrap_or(&sub);
+    // L'identifiant du fournisseur ; à défaut l'e-mail, seulement s'il est vérifié (sinon n'importe qui pourrait
+    // se présenter « alice@ailleurs » et tomber sur le compte « alice »).
+    let verified_email = info["email_verified"].as_bool() == Some(true);
+    let login = info["preferred_username"]
+        .as_str()
+        .or(if verified_email { info["email"].as_str().and_then(|e| e.split('@').next()) } else { None })
+        .ok_or_else(|| anyhow!("le fournisseur d'identité n'envoie ni « preferred_username » ni e-mail vérifié"))?;
     let name = clean_login(login).ok_or_else(|| anyhow!("identifiant OIDC inutilisable : {login}"))?;
-    let display = info["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(&name).to_string();
+    let display = info["name"].as_str().and_then(db::clean_display).unwrap_or_else(|| name.clone());
     let groups = info["groups"].as_array().map(|g| g.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
     Ok((name, display, groups, sub))
 }
@@ -396,6 +402,12 @@ pub async fn oidc_identity(http: &reqwest::Client, cfg: &Oidc, ep: &Endpoints, c
 pub fn oidc_account(c: &Connection, cfg: &Oidc, name: &str, display: &str, groups: &[String], sub: &str) -> Result<String> {
     if !cfg.allowed_groups.is_empty() {
         anyhow::ensure!(groups.iter().any(|g| cfg.allowed_groups.contains(g)), "votre compte n'a pas accès à Tranche");
+    }
+    // Un compte déjà lié à une identité du fournisseur (sub) ne se laisse pas prendre par une autre qui aurait le même
+    // identifiant (compte recréé, renommé…) ; un membre sans compte, lui, devient ce compte au premier passage.
+    let linked: Option<Option<String>> = c.query_row("SELECT oidc_sub FROM user WHERE name = ?1", [name], |r| r.get(0)).optional()?;
+    if let Some(Some(known)) = linked {
+        anyhow::ensure!(known == sub, "ce compte est déjà lié à une autre identité du fournisseur");
     }
     let admin = groups.iter().any(|g| *g == cfg.admin_group);
     let now = db::now_ms();
@@ -409,8 +421,14 @@ pub fn oidc_account(c: &Connection, cfg: &Oidc, name: &str, display: &str, group
 }
 
 /// Adresse de retour après connexion : un chemin de Tranche seulement (jamais un autre site).
+/// Ni espace, ni tabulation, ni retour à la ligne : un navigateur les retire avant de lire l'adresse (« /\t/ailleurs »
+/// deviendrait « //ailleurs », un autre site).
 pub fn safe_next(next: &str) -> String {
-    if next.starts_with('/') && !next.starts_with("//") && !next.contains('\\') { next.to_string() } else { "/".into() }
+    let path_only = next.starts_with('/')
+        && !next.starts_with("//")
+        && !next.contains('\\')
+        && !next.chars().any(|c| c.is_control() || c.is_whitespace());
+    if path_only { next.to_string() } else { "/".into() }
 }
 
 // --- Rôles ---
@@ -534,5 +552,11 @@ mod tests {
         assert!(oidc_take(&c, &state).unwrap().is_none(), "usage unique");
         assert_eq!(safe_next("//evil.example"), "/");
         assert_eq!(safe_next("https://evil.example"), "/");
+        assert_eq!(safe_next("/\t/evil.example"), "/", "tabulation retirée par le navigateur");
+        assert_eq!(safe_next("/\n/evil.example"), "/");
+        assert_eq!(safe_next("/ /evil.example"), "/");
+        // Une autre identité du fournisseur ne reprend pas un compte déjà lié.
+        assert!(oidc_account(&c, &cfg, "alice", "Alice", &["famille".into()], "autre-sub").is_err());
+        assert!(oidc_account(&c, &cfg, "alice", "Alice", &["famille".into()], "s1").is_ok());
     }
 }
