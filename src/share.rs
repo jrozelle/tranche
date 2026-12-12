@@ -373,7 +373,7 @@ pub fn page_for(c: &Connection, token: &str, giver: Option<&Giver>, message: Opt
             }
             let who_line = match giver {
                 Some(g) => format!(
-                    r#"<form method="post" class="giver">Vous êtes <b>{}</b> · <button name="a" value="forget" class="lnk">Ce n’est pas moi</button></form>"#,
+                    r#"<form method="post" class="giver">Vous êtes <b>{}</b>&nbsp;· <button name="a" value="forget" class="lnk">Ce n’est pas moi</button></form>"#,
                     esc(&g.name)
                 ),
                 None => r#"<form method="post" class="giver ask"><p class="q">Vous voulez offrir un livre ?</p><label>Votre prénom <input name="name" maxlength="40" autocomplete="given-name" required></label><button name="a" value="giver" class="btn">Continuer</button><span class="m">Vous verrez ce que d’autres ont déjà réservé et pourrez réserver à votre tour. La personne qui reçoit ne voit rien.</span></form>"#.to_string(),
@@ -440,14 +440,14 @@ pub fn page_for(c: &Connection, token: &str, giver: Option<&Giver>, message: Opt
     let html = format!(
         r#"<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer"><title>{t}</title><style>{CSS}</style></head>
-<body><main>{body}<p class="f">Partagé depuis Tranche, le catalogue de livres d'un foyer.</p></main></body></html>"#,
+<body><main>{body}<p class="f">Partagé depuis Tranche, le catalogue de livres d’un foyer.</p></main></body></html>"#,
         t = esc(&title)
     );
     Ok(Some((html, covers)))
 }
 
 const CSS: &str = "
-:root{color-scheme:light dark;--bg:#f6f4ef;--fg:#1d1d1f;--mut:#6b6b70;--line:#e2ded5;--ok:#2f8f58;--miss:#c06414;--card:#fff}
+:root{color-scheme:light dark;--bg:#f6f4ef;--fg:#1d1d1f;--mut:#6b6b70;--line:#e2ded5;--ok:#2f8f58;--miss:#a3520f;--card:#fff}
 @media (prefers-color-scheme:dark){:root{--bg:#16171b;--fg:#ececef;--mut:#a0a3ab;--line:#33363e;--card:#1e2025}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif}
 main{max-width:760px;margin:0 auto;padding:1.5rem 1rem 3rem}h1{font-size:1.5rem;margin:.2rem 0 .4rem}
@@ -459,8 +459,8 @@ main{max-width:760px;margin:0 auto;padding:1.5rem 1rem 3rem}h1{font-size:1.5rem;
 .hero{display:flex;gap:1.2rem;align-items:flex-start}.d{margin-top:1.2rem;white-space:pre-line}
 .tag{font-weight:600}.ok .tag{color:var(--ok)}.miss .tag{color:var(--miss)}.f{margin-top:2.5rem;color:var(--mut);font-size:.8rem}
 h2{font-size:1.1rem;margin:1.6rem 0 .6rem}.note{font-style:italic}
-.btn{font:inherit;font-weight:600;padding:.45rem .9rem;border-radius:8px;border:1px solid var(--line);background:var(--fg);color:var(--bg);cursor:pointer;min-height:40px}
-.lnk{font:inherit;background:none;border:0;color:var(--miss);text-decoration:underline;cursor:pointer;padding:.2rem}
+.btn{font:inherit;font-weight:600;padding:.45rem .9rem;border-radius:8px;border:1px solid var(--line);background:var(--fg);color:var(--bg);cursor:pointer;min-height:44px}
+.lnk{font:inherit;font-weight:600;background:none;border:0;color:var(--miss);text-decoration:none;cursor:pointer;padding:0 .2rem;min-height:44px}
 .gift{display:flex;gap:.5rem;align-items:center;margin:.4rem 0 0}.gift.taken,.gift.mine span{color:var(--ok);font-weight:600}
 .giver,.check{display:flex;flex-wrap:wrap;gap:.5rem;align-items:end;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.8rem;margin:0 0 1rem}
 .check{margin-top:1.6rem}.giver label,.check label{display:flex;flex-direction:column;gap:.3rem;flex:1 1 220px;font-weight:600}

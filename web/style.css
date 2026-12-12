@@ -423,9 +423,9 @@ a { color: var(--accent); }
   padding: calc(var(--safe-t) + 1.2rem) 1.2rem calc(var(--safe-b) + 1.2rem);
   display: flex; flex-direction: column; gap: 1rem;
 }
-.verdict.ok { background: #1c7a45; }
-.verdict.ok-other { background: #1f6f64; }
-.verdict.missing { background: #b8621f; }
+.verdict.ok { background: #176b3c; }
+.verdict.ok-other { background: #1a6159; }
+.verdict.missing { background: #9a5019; }
 .verdict.unknown { background: #4a4e56; }
 .v-head { display: flex; align-items: center; gap: .8rem; }
 .v-icon { display: grid; place-items: center; width: 60px; height: 60px; border-radius: 50%; background: rgb(255 255 255 / .2); font-size: 2rem; font-weight: 800; flex: none; }
@@ -433,7 +433,7 @@ a { color: var(--accent); }
 .v-body { display: flex; gap: 1rem; align-items: flex-start; }
 .v-body .cover { width: 110px; flex: none; }
 .v-info h2 { font-size: 1.25rem; }
-.verdict .sub { color: rgb(255 255 255 / .85); }
+.verdict .sub { color: rgb(255 255 255 / .93); }
 .verdict .owner { box-shadow: 0 0 0 2px rgb(255 255 255 / .6); }
 .verdict .have { margin: .2rem 0 0; font-size: .95rem; }
 .next { background: rgb(0 0 0 / .18); border-radius: 12px; padding: .8rem 1rem; font-size: 1.05rem; }
@@ -1068,9 +1068,9 @@ details.manage > summary::-webkit-details-marker { display: none; }
 @media (min-width: 700px) {
   .verdict { background: rgb(0 0 0 / .6) !important; display: grid; place-items: center; padding: 1.5rem; }
   .verdict .v-card { width: min(640px, 100%); min-height: 0; max-height: calc(100vh - 3rem); overflow-y: auto; border-radius: 16px; padding: 1.4rem; box-shadow: 0 20px 60px rgb(0 0 0 / .6); }
-  .verdict.ok .v-card { background: #1c7a45; }
-  .verdict.ok-other .v-card { background: #1f6f64; }
-  .verdict.missing .v-card { background: #b8621f; }
+  .verdict.ok .v-card { background: #176b3c; }
+  .verdict.ok-other .v-card { background: #1a6159; }
+  .verdict.missing .v-card { background: #9a5019; }
   .verdict.unknown .v-card { background: #4a4e56; }
   .verdict .v-word { font-size: 1.4rem; }
   .verdict .v-actions .btn { min-height: 46px; font-size: 1rem; }
@@ -1259,9 +1259,9 @@ details.manage > summary::-webkit-details-marker { display: none; }
 .mini-more { color: #fff; text-decoration: underline; align-self: flex-start; padding: .2rem 0; font-size: .9rem; }
 @media (max-width: 699px) {
   .verdict .v-actions { position: sticky; bottom: calc(-1 * (var(--safe-b) + 1.2rem)); padding: .6rem 0 calc(var(--safe-b) + .6rem); background: inherit; margin-bottom: calc(-1 * (var(--safe-b) + 1.2rem)); }
-  .verdict.ok .v-actions { background: #1c7a45; }
-  .verdict.ok-other .v-actions { background: #1f6f64; }
-  .verdict.missing .v-actions { background: #b8621f; }
+  .verdict.ok .v-actions { background: #176b3c; }
+  .verdict.ok-other .v-actions { background: #1a6159; }
+  .verdict.missing .v-actions { background: #9a5019; }
   .verdict.unknown .v-actions { background: #4a4e56; }
 }
 #view-scan:has(#inventory-bar:not([hidden])) .pill-btn { bottom: calc(var(--tab-h) + var(--safe-b) + 10rem); }
@@ -1555,7 +1555,7 @@ h1, h2, h3, .v-word, .v-info h2 { text-wrap: balance; }
 p, .sub, .state-big, .by, .buy-sum { text-wrap: pretty; }
 
 /* Un seul style de lien en ligne : accent, graisse 600, taille du texte voisin, soulignement au survol */
-.link { font-size: inherit; font-weight: 600; text-decoration: none; }
+.link { text-decoration: none; }
 .link:hover, .link:focus-visible { text-decoration: underline; }
 .read-date { color: var(--muted); font-weight: 500; }
 .read-date:hover { color: var(--fg); }
@@ -1638,3 +1638,62 @@ legend { padding: 0; font-size: .83rem; color: var(--muted); font-weight: 400; m
   .tabbar::before { padding-left: .8rem; }
   .side-search { padding-left: 0; padding-right: 0; }
 }
+/* Résultats en ligne : la ligne ouvre la fiche, seul le cœur à droite ; lignes sans image alignées */
+.list.online li { display: flex; align-items: center; gap: var(--s3); }
+.list.online li > div { flex: 1; min-width: 0; }
+.ph-mini { display: block; width: 40px; aspect-ratio: 2 / 3; border-radius: 4px; background: var(--surface); border: 1px solid var(--line); flex: none; }
+.list.online .cover.small { width: 40px; flex: none; }
+.ok-line { color: var(--ok); }
+
+/* --- Passe e2e v64 --- */
+/* Liens qui gardent leur rôle : « Voir la série » du verdict souligné (sur fond coloré), petits liens discrets */
+.mini-more { text-decoration: underline; color: inherit; }
+.read-date { font-size: .88rem; }
+.wish-note-edit { font-size: .85rem; font-weight: 500; }
+.in-series .shelf-h .more { min-height: 44px; display: inline-flex; align-items: center; }
+
+/* À acheter, en-tête : « Pour moi / Tout le foyer » et les vues de même largeur, un seul écart */
+@media (max-width: 699px) {
+  .buy .buy-who, .buy .who-seg.buy-who { display: flex; width: 100%; }
+  .buy .buy-who button { flex: 1 1 0; }
+}
+.buy-head { margin-top: var(--s3); }
+/* Verdict sur ordinateur : la bande de tomes en ligne souple (une grille y laissait une rangée orpheline) */
+@media (min-width: 700px) { .mini { display: flex; flex-wrap: wrap; } }
+
+/* Barre du panier : une ligne, touchable (elle ouvre le panier commun) */
+.basket-bar { padding: .4rem .4rem .4rem .6rem; }
+.basket-sum { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; flex: 1; border: 0; background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer; padding: .3rem .4rem; border-radius: 8px; min-height: 44px; justify-content: center; }
+.basket-sum:hover { background: var(--surface); }
+.basket-sum .basket-note { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.basket-bar .btn { flex: none; white-space: nowrap; }
+.basket-list li { display: flex; align-items: center; gap: var(--s3); }
+.basket-list li > div { flex: 1; min-width: 0; }
+
+/* Lecteur : pas de panier */
+body.role-lecteur .basket-chk { visibility: hidden; pointer-events: none; }
+body.role-lecteur .basket-bar { display: none; }
+
+/* Pastille de provenance : coupée proprement */
+.pill.reading { display: inline-block; line-height: 22px; }
+
+/* iPad : le fil d'Ariane n'écrase plus la recherche */
+@media (min-width: 700px) {
+  .top-search { min-width: 240px; }
+  .back { max-width: 38vw; }
+}
+
+/* Fiche : un rythme vertical régulier ; En cours / À lire discrets tant qu'ils ne sont pas actifs */
+.book-page .state-line, .book-page .book-actions { margin-top: var(--s4); }
+.reading-btns .link { color: var(--muted); font-weight: 500; }
+.reading-btns .link.on { color: var(--accent); font-weight: 600; text-decoration: none; }
+
+/* Cibles tactiles restantes */
+@media (pointer: coarse) {
+  summary { min-height: 44px; padding-block: .6rem; box-sizing: border-box; }
+  .meta .chip, .ean, .price-line .ean { min-height: 44px; display: inline-flex; align-items: center; }
+  .seg button { min-height: 42px; }
+}
+
+/* Le toast ne recouvre pas une feuille ouverte : il passe en haut */
+body:has(#sheet:not([hidden])) .toast { top: calc(var(--safe-t) + .8rem); bottom: auto; }

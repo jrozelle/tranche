@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=64';
-import * as sync from './sync.js?v=64';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=64';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=64';
+import * as store from './store.js?v=65';
+import * as sync from './sync.js?v=65';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=65';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=65';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -127,7 +127,10 @@ function firstCover(tiles) {
 
 /** Carte de grille : couverture, pastilles, titre, ligne grise. */
 function card({ attrs, cov, pills = '', title, sub = '', cls = '' }) {
-  return `<button class="card ${cls}" ${attrs}><span class="cv"><span class="cvi">${cov}${pills}</span></span><span class="t">${h(title)}</span>${sub ? `<span class="a">${sub}</span>` : ''}</button>`;
+  // Nom accessible : titre puis sous-titre, pas le texte collé des pastilles (« 8ManqueThe blade… »).
+  const plain = sub.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  const label = [title, plain].filter(Boolean).join(', ');
+  return `<button class="card ${cls}" ${attrs} aria-label="${h(label)}"><span class="cv"><span class="cvi">${cov}${pills}</span></span><span class="t">${h(title)}</span>${sub ? `<span class="a">${sub}</span>` : ''}</button>`;
 }
 
 function ownerName(o) {
@@ -424,6 +427,8 @@ async function reload() {
   rebuildBasket(data.basket ?? []);
   users = (await store.getMeta('users')) ?? [];
   gifts = (await store.getMeta('gifts')) ?? [];
+  // Lecteur : consulter seulement ; le panier commun n'est pas à lui (cases masquées, le serveur refuse aussi).
+  document.body.classList.toggle('role-lecteur', myRole() === 'lecteur');
   // Une fois par appareil (aussi pour qui avait déjà réglé le filtre avant les profils) : un membre qui a une
   // petite part des livres du foyer voit les siens ; « Tout le foyer » reste à un toucher.
   if (!prefs.profileSet && me && cat.copies.length) {
@@ -994,11 +999,11 @@ function showVerdict(v) {
     if (canEdit()) actions.push(`<button class="link" data-act="buy">Je l’achète quand même</button>`);
   } else if (ed && me && cat.wishByEdition.get(ed.id)?.has(me)) {
     // Déjà dans les envies : on le dit, au lieu de proposer de l'y remettre.
-    if (canEdit()) actions.push(`<button class="btn primary" data-act="buy">Je l'achète</button>`);
+    if (canEdit()) actions.push(`<button class="btn primary" data-act="buy">Je l’achète</button>`);
     actions.push(`<button class="btn is-wished" disabled>♥ Dans mes envies</button>`);
     actions.push(`<button class="btn" data-act="back">Retour au scanner</button>`);
   } else {
-    if (canEdit()) actions.push(`<button class="btn primary" data-act="buy">${v.noIsbn ? 'Je l’ajoute' : 'Je l\'achète'}</button>`);
+    if (canEdit()) actions.push(`<button class="btn primary" data-act="buy">${v.noIsbn ? 'Je l’ajoute' : 'Je l’achète'}</button>`);
     // En magasin : le noter pour plus tard ou pour un cadeau, sans l'acheter.
     if (me && !v.noIsbn) actions.push(`<button class="btn" data-act="wish">♡ Envie</button>`);
     actions.push(`<button class="btn" data-act="back">Retour au scanner</button>`);
@@ -1041,6 +1046,8 @@ function showVerdict(v) {
     <div class="v-actions">${actions.join('')}</div></div>`;
   el.hidden = false;
   verdictHash = location.hash;
+  // Le focus entre dans le verdict (lecteur d'écran, clavier) : sur sa première action, sans faire défiler.
+  requestAnimationFrame(() => $('.v-actions button', el)?.focus({ preventScroll: true }));
   el.onclick = (e) => {
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (act === 'back') closeVerdict();
@@ -1650,7 +1657,7 @@ function renderTop() {
   const q = $('#q');
   if (q && document.activeElement !== q && q.value !== ui.search) q.value = ui.search;
   syncClear();
-  $('#q').placeholder = route.kind === 'serieslist' ? 'Nom de série, ou série + n°' : route.kind === 'buy' ? (wide() ? 'Filtrer la liste' : 'Filtrer la liste (série, éditeur, titre)') : wide() ? 'Titre, série, ISBN…' : 'Titre, série + n°, auteur ou ISBN';
+  $('#q').placeholder = route.kind === 'serieslist' ? 'Nom de série, ou série + n°' : route.kind === 'buy' ? (wide() ? 'Filtrer la liste' : 'Filtrer la liste') : wide() ? 'Titre, série, ISBN…' : 'Titre, série + n°, auteur ou ISBN';
 }
 
 function syncClear() {
@@ -3039,7 +3046,11 @@ function renderBookPage(editionId) {
     const e = entries.find((x) => x.series_id === sid);
     const link = `<button class="link" data-series="${h(se.id)}" data-entry="${h(e.id)}">${h(se.name)}</button>`;
     const k = cat.kindOf(e, ed);
-    const dl = de(se.name).slice(0, -se.name.length) + link; // « d’Astérix », « de Thorgal », le nom en lien
+    // « d’Astérix », « de Thorgal », le nom en lien ; article contracté : « des » + lien « Questions cons ».
+    const d = de(se.name);
+    const art = se.name.match(/^(?:les|le|la)\s+(.*)$/i);
+    const dl = d.endsWith(se.name) ? d.slice(0, -se.name.length) + link
+      : art ? `${d.slice(0, d.length - art[1].length)}<button class="link" data-series="${h(se.id)}" data-entry="${h(e.id)}">${h(art[1])}</button>` : `${link}`;
     const label = ns.includes('-') || ns.includes(',')
       ? `Intégrale${/^integrale \d+$/.test(normalize(e.number)) ? ` ${h(e.number.replace(/\D/g, ''))}` : ''} · tomes ${h(ns.replace('-', ' à '))} ${dl}`
       : ns ? `Tome ${h(ns)} ${dl}`
@@ -3128,7 +3139,7 @@ function renderBookPage(editionId) {
       ${canEdit() ? `${copies.map((c, i) => `<button role="menuitem" data-edit-copy="${h(c.id)}">${h(copyLabel(c, i, copies))}</button>`).join('')}
       <button role="menuitem" data-act="edit">Corriger la fiche</button>
       <button role="menuitem" data-act="cover">Changer la couverture</button>` : ''}
-      ${entry ? `<button role="menuitem" data-act="editions">Autres éditions de ce tome (${others})</button>` : ''}
+      ${entry && others ? `<button role="menuitem" data-act="editions">Autres éditions de ce tome (${others})</button>` : ''}
       ${mineUnverified && ed.isbn13 ? `<button role="menuitem" data-act="confirm-ed" title="À comparer au dos du livre">C’est bien celle-ci : ${h([publisher, year].filter(Boolean).join(' '))}${publisher || year ? ', ' : ''}EAN …${h(ed.isbn13.slice(-4))}</button>` : ''}
       ${mine && canEdit() && entries.length ? `<button role="menuitem" data-act="place">Changer le numéro de tome</button>` : ''}
     </div></details>`;
@@ -3193,7 +3204,7 @@ function renderBookPage(editionId) {
         ${!mine ? `<p class="price-line${oldOnly ? ' wrap' : ''}">${oldOnly ? h(oldEditionNote(ed)) : priceLine(ed, { ean: false })}</p>${ean && !oldOnly ? `<p class="ean-line">EAN <button class="ean" data-act="copy-ean" title="Copier l’EAN">${h(ean)}</button></p>` : ''}<p class="shop-line"><a class="link" href="${h(bookshopUrl(ed, entry, s))}" target="_blank" rel="noopener">Voir chez un libraire ↗</a></p>` : ''}
         ${mine
           ? `<div class="actions book-actions">${buyActions}${readBtn}${readDateBtn}${readingBtns}${readBy}${manage}</div>`
-          : `<div class="actions book-actions">${buyActions}${manage}</div><p class="sub-actions">${[wishBtn, readBtn.replace('class="btn', 'class="link'), readBy, wishNote].filter(Boolean).join('<span aria-hidden="true">·</span>')}</p>`}
+          : `<div class="actions book-actions">${buyActions}${manage}</div><p class="sub-actions">${[wishBtn, readBtn.replace('class="btn', 'class="link'), readDateBtn, readBy, wishNote].filter(Boolean).join('<span aria-hidden="true">·</span>')}</p>`}
         ${!mine && others ? `<p class="others-line"><button class="link" data-act="editions">Autres éditions de ce tome (${others})</button></p>` : ''}
         <div class="meta">${chips}</div>
         ${techline}
@@ -3725,7 +3736,36 @@ function buyGroups({ household = false } = {}) {
 const intBudget = (ed) => (ed?.current_price_cents > 0 ? { cents: ed.current_price_cents, est: false } : ed?.price_cents > 0 ? { cents: ed.price_cents, est: false } : null);
 
 /** Panier : tomes (id de tome) et intégrales (« ed:<édition> ») pas encore possédés. */
-/** « Panier commun · rempli par Bob et vous » : qui a mis quoi (le panier est partagé par le foyer). */
+/** Le contenu du panier commun (aussi ce qui n'est pas dans la vue « Pour moi »), chaque article retirable. */
+function openBasketSheet(groups, keys) {
+  const rows = [];
+  for (const g of groups) {
+    for (const t of [...g.holes, ...g.after]) if (keys.includes(t.entry.id)) {
+      const ed = cat.isBundle(t.edition) ? null : t.edition;
+      const b = tomeBudget(ed, g.s.id);
+      rows.push({ key: t.entry.id, title: `${g.s.name} T.${t.entry.number}`, sub: [entryTitle(t.entry, g.s), b && `${b.est ? '≈ ' : ''}${euros(b.cents)}`, ed?.isbn13 && `EAN ${ed.isbn13}`].filter(Boolean).join('\u00a0· '), ed, by: basketBy.get(t.entry.id) });
+    }
+  }
+  for (const k of keys.filter((x) => x.startsWith('ed:'))) {
+    const ed = cat.editions.get(k.slice(3));
+    if (ed) rows.push({ key: k, title: displayTitle(ed), sub: [intBudget(ed) && euros(intBudget(ed).cents), ed.isbn13 && `EAN ${ed.isbn13}`].filter(Boolean).join('\u00a0· '), ed, by: basketBy.get(k) });
+  }
+  const render = () => rows.filter((r) => basket.has(r.key)).map((r) => `<li>${cover(r.ed, 'small')}<div><b>${h(r.title)}</b><div class="sub">${h(r.sub)}${r.by ? `\u00a0· ${r.by === me ? 'vous' : h(ownerName(r.by))}` : ''}</div></div><button class="btn small" data-rm="${h(r.key)}">Retirer</button></li>`).join('');
+  openSheet(`<h2>Panier commun</h2><p class="sub">Ce que le foyer a mis au panier, même hors de votre vue.</p><ul class="list basket-list" id="basket-list">${render()}</ul><div class="actions"><button class="btn" data-act="close">Fermer</button></div>`);
+  $('#sheet').onclick = (e) => {
+    if (e.target.closest('[data-act=close]')) return closeSheet();
+    const k = e.target.closest('[data-rm]')?.dataset.rm;
+    if (!k) return;
+    basket.delete(k);
+    saveBasket();
+    updateBasketBadge();
+    const html = render();
+    if (!html) return closeSheet();
+    $('#basket-list').innerHTML = html;
+  };
+}
+
+/** « Panier commun · rempli par Bob et vous » : qui a mis quoi (le panier est partagé par le foyer). */
 function basketWho(keys) {
   const by = [...new Set(keys.map((k) => basketBy.get(k)).filter(Boolean))];
   if (!by.length) return 'Panier commun du foyer';
@@ -3838,7 +3878,7 @@ function wishChk(ed, label) {
   // Pas d'édition connue : un emplacement vide de même taille (la colonne d'actions ne se décale jamais).
   if (!ed || !me) return '<span class="wish-chk empty" aria-hidden="true"></span>';
   const on = !!cat.wishByEdition.get(ed.id)?.has(me);
-  return `<button type="button" class="wish-chk${on ? ' on' : ''}" data-wish-ed="${h(ed.id)}" aria-pressed="${on}" aria-label="${on ? 'Retirer des envies' : 'Envie'} : ${h(label)}" title="${on ? 'Dans vos envies' : 'Envie'}">${HEART_ICON}</button>`;
+  return `<button type="button" class="wish-chk${on ? ' on' : ''}" data-wish-ed="${h(ed.id)}" aria-pressed="${on}" aria-label="Envie : ${h(label)}" title="${on ? 'Dans vos envies' : 'Envie'}">${HEART_ICON}</button>`;
 }
 const BASKET_ICON = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h14l-1.2 11.1a1 1 0 0 1-1 .9H7.2a1 1 0 0 1-1-.9zM9 8V6a3 3 0 0 1 6 0v2"/></svg>';
 
@@ -3937,9 +3977,9 @@ function renderBuy() {
   const sumLine = n || nUnknown
     ? `<p class="buy-sum"><b>${n}</b> ${word}${n > 1 ? 's' : ''} à acheter${n && (n - unpriced) * 2 >= n ? ` · environ <b>${euros(Math.round(total / 1000) * 1000).replace(/,00(?=\s*€)/, '')}</b>` : ''}${q ? ` pour « ${h(q)} »` : ''}${nUnknown ? ` · ${nUnknown} à identifier` : ''}${nVerify ? ` · <span class="tone-doute">${nVerify} à vérifier</span>` : ''}</p>`
     : '';
-  const totalLine = n && (n - unpriced) * 2 >= n
+  const totalLine = n > 6 && (n - unpriced) * 2 >= n
     ? `<details class="buy-total"><summary>${n} ${word}${n > 1 ? 's' : ''} · environ ${euros(Math.round(total / 1000) * 1000).replace(/,00(?=\s*€)/, '')}</summary><p class="sub">${euros(total)} aux prix neufs actuels${nEst ? ` ; ${nEst} prix estimé${nEst > 1 ? 's' : ''} d’après les autres tomes de la série` : ''}${unpriced ? ` ; ${unpriced} sans prix` : ''}. Hors titres à identifier et tomes à vérifier.</p></details>`
-    : n ? '<p class="sub buy-total">Prix à vérifier en librairie.</p>' : '';
+    : n > 6 ? '<p class="sub buy-total">Prix à vérifier en librairie.</p>' : '';
   // Envies : un onglet à côté des vues d'achat (pas en tête : en magasin, on vient pour la liste d'achat).
   const wishes = new Map([...openWishes()].sort(([a], [b]) => (b === (ui.owner || me)) - (a === (ui.owner || me))));
   const nWishes = [...wishes.values()].reduce((a, l) => a + l.length, 0);
@@ -3951,7 +3991,7 @@ function renderBuy() {
     ? `<button class="link" data-a="copy-basket">Copier le panier (${inBasket.length})</button><button class="link" data-a="copy">Copier la liste</button>`
     : `<button class="link" data-a="copy">Copier la liste</button>${navigator.share ? '<button class="link" data-a="share">Partager</button>' : ''}`;
   const wishHtml = wishView
-    ? `<section class="buy-wishes">${wishes.size > 1 || (wishes.size && sharedHousehold()) ? `<p class="wish-family sub">Une page pour les envies de toute la famille, où chacun réserve ce qu’il offre sans que la personne qui reçoit le voie&nbsp;: <button class="link" data-share-link="*">créer le lien</button></p>` : ''}${[...wishes].map(([u, items]) => `<div class="wish-group"><h4>${ownerBadge(u)} ${h(ownerName(u))} <span class="sub">${items.length}</span><button class="link" data-share-wishes="${h(u)}">${navigator.share ? 'Envoyer' : 'Copier'} en texte</button><button class="link" data-share-link="${h(u)}">Lien</button></h4>
+    ? `<section class="buy-wishes">${wishes.size > 1 || (wishes.size && sharedHousehold()) ? `<p class="wish-family sub">Une page pour les envies de toute la famille, où chacun réserve ce qu’il offre sans que la personne qui reçoit le voie&nbsp;: <button class="link" data-share-link="*">le lien de la famille</button></p>` : ''}${[...wishes].map(([u, items]) => `<div class="wish-group"><h4>${ownerBadge(u)} ${h(ownerName(u))} <span class="sub">${items.length}</span><button class="link" data-share-wishes="${h(u)}">${navigator.share ? 'Envoyer' : 'Copier'} en texte</button><button class="link" data-share-link="${h(u)}">Lien</button></h4>
         <ul class="list">${items.map(({ ed }) => {
           const w = cat.wishByEdition.get(ed.id)?.get(u);
           const gift = u !== me ? gifts.find((g) => g.recipient === u && g.edition_id === ed.id) : null;
@@ -3966,7 +4006,7 @@ function renderBuy() {
     ${groups.length ? (view === 'prochains' ? `<ul class="list buy-next">${groups.map(nextRow).join('')}</ul>` : `<div class="buy-cols">${groups.map(group).join('')}</div>`) : allGroups.length ? `<p class="empty">Rien à acheter${q ? ` pour « ${h(q)} »` : ''} dans cette vue.${q ? ' <button class="link" data-a="unfilter">Voir toute la liste</button>' : ''}</p>` : (cat.copies.length ? '<p class="empty">Rien à acheter : toutes les séries suivies sont à jour.</p>' : '<p class="empty">Rien à acheter pour l’instant : les tomes qui manquent à vos séries apparaîtront ici dès vos premiers livres scannés.</p>')}
     ${totalLine}
     ${ignored ? `<p class="sub" style="margin-top:1.5rem">${ignored} série${ignored > 1 ? 's' : ''} que vous ne complétez pas ${ignored > 1 ? 'sont ignorées' : 'est ignorée'} (réglage dans la page de la série).</p>` : ''}`}
-    ${inBasket.length ? `<div class="basket-bar"><span><span><b>${inBasket.length}</b> livre${inBasket.length > 1 ? 's' : ''}${basketCents ? ` · ≈ ${euros(basketCents)}` : ''}</span><span class="sub basket-note">${basketWho(inBasket)}</span></span><button class="btn primary" data-a="bought">J’ai acheté ${inBasket.length > 1 ? `ces ${inBasket.length} livres` : 'ce livre'}</button></div>` : ''}
+    ${inBasket.length ? `<div class="basket-bar"><button class="basket-sum" data-a="basket-open" aria-label="Voir le panier"><span><b>${inBasket.length}</b> livre${inBasket.length > 1 ? 's' : ''}${basketCents ? ` · ≈ ${euros(basketCents)}` : ''} <span aria-hidden="true">›</span></span><span class="sub basket-note">${basketWho(inBasket)}</span></button><button class="btn primary" data-a="bought">${inBasket.length > 1 ? 'Tout acheté' : 'Acheté'}</button></div>` : ''}
   </div>`;
   el.classList.toggle('with-bar', inBasket.length > 0);
   el.onchange = (e) => {
@@ -4068,6 +4108,7 @@ function renderBuy() {
       }
       return;
     }
+    if (a === 'basket-open') return openBasketSheet(basketGroups, inBasket);
     if (a === 'bought') {
       const ids = [...inBasket];
       basket.clear();
@@ -4359,8 +4400,13 @@ function openOnlineInfo(isbn, back = null) {
   const title = [r.title, r.subtitle].filter(Boolean).join(' — ') || isbn;
   // Même titre ailleurs dans la bibliothèque : une autre édition (à comparer avant d'acheter celle-ci).
   const key = normalize(r.title ?? '');
+  // Même livre : même titre ET même sous-titre quand le résultat en a un (sinon « Le secret de l'espadon » 1, 2 et 3,
+  // trois tomes d'un même titre, passaient pour des éditions du livre cherché).
+  const sub = normalize(r.subtitle ?? '');
   const others = key.length >= 3 ? [...new Set(cat.copies.map((c) => c.edition_id))].map((id) => cat.editions.get(id))
-    .filter((e) => e && e.isbn13 !== isbn && (normalize(e.title) === key || normalize(displayTitle(e)) === key)).slice(0, 3) : [];
+    .filter((e) => e && e.isbn13 !== isbn && (normalize(e.title) === key || normalize(displayTitle(e)) === key))
+    .filter((e) => !sub || normalize(e.subtitle ?? '') === sub || cat.entriesOf(e.id).some((en) => normalize(entryTitle(en, cat.series.get(en.series_id)) ?? '') === sub))
+    .slice(0, 3) : [];
   const read = known && me ? cat.readOf(known.id, me) : null;
   const wished = known && cat.wishByEdition.get(known.id)?.has(me);
   const facts = [r.publisher, r.published && (/^\d{4}-\d{2}-\d{2}/.test(r.published) ? frDate(r.published) : r.published), r.pages > 4 && `${r.pages} pages`, r.price_cents > 0 && euros(r.price_cents)].filter(Boolean);
@@ -4371,11 +4417,12 @@ function openOnlineInfo(isbn, back = null) {
         ${langName(r.language) ? `<p class="warn">Édition ${h(langName(r.language))}</p>` : ''}
         <p class="sub">EAN <b class="ean" data-ean="${h(isbn)}" role="button" tabindex="0" title="Copier l’EAN">${h(isbn)}</b></p></div></div>
     ${owned ? `<p class="v-read-plain">✓ Cette édition est dans la bibliothèque. <button class="link" data-act="open-known">Voir la fiche</button></p>` : ''}
-    ${others.length ? `<div class="oinfo-others"><p><b>Déjà dans la bibliothèque, autre édition :</b></p><ul>${others.map((e) => `<li><button class="link" data-open-ed="${h(e.id)}">${h(displayTitle(e))}</button> <span class="sub">${h([cat.publisherOf(e), yearOf(e) || '', e.pages > 4 ? `${e.pages} p.` : ''].filter(Boolean).join(' · '))}</span></li>`).join('')}</ul></div>` : ''}
+    ${others.length ? `<div class="oinfo-others"><p><b>Déjà dans la bibliothèque, autre édition :</b></p><ul>${others.map((e) => `<li><button class="link" data-open-ed="${h(e.id)}">${h(displayTitle(e))}</button> <span class="sub">${h([seriesLabel(cat.entriesOf(e.id)[0], e), cat.publisherOf(e), yearOf(e) || '', e.pages > 4 ? `${e.pages} p.` : ''].filter(Boolean).join(' · '))}</span></li>`).join('')}</ul></div>` : ''}
     ${read ? `<p class="v-read-plain">✓ ${h(readNote(read))}</p>` : ''}
     ${r.description ? `<details class="oinfo-desc"><summary>Lire le résumé ›</summary><p>${h(r.description)}</p></details>` : ''}
     ${r.categories?.length ? `<p class="sub">${h(r.categories.join(' · '))}</p>` : ''}
-    <p class="sub">Fiche Google Books : elle sera complétée par la BnF à l’ajout.</p>
+    ${known ? '' : '<p class="sub">Fiche Google Books : elle sera complétée par la BnF à l’ajout.</p>'}
+    ${!owned && me && canEdit() && users.length > 1 ? '<p><button class="link" data-act="wish-for">Envie pour quelqu’un d’autre…</button></p>' : ''}
     <div class="actions">${owned ? '' : `${me ? `<button class="btn" data-act="wish" ${wished ? 'disabled' : ''}>${wished ? '♥ Dans mes envies' : '♡ Envie'}</button>` : ''}${me && !read ? '<button class="btn" data-act="read">Je l’ai lu</button>' : ''}${canEdit() ? '<button class="btn primary" data-act="add">Ajouter</button>' : ''}`}</div>`);
   $('#sheet').onclick = async (e) => {
     const a = e.target.closest('[data-act]')?.dataset.act;
@@ -4398,6 +4445,11 @@ function openOnlineInfo(isbn, back = null) {
       return back ? back() : closeSheet();
     }
     if (a === 'read') return openReadElsewhere(known ? { ed: known } : { isbn, title: r.title }, back);
+    if (a === 'wish-for') {
+      const who = await pickPerson('Envie de qui ?');
+      if (who) await wishByIsbn(isbn, who);
+      return back ? back() : closeSheet();
+    }
     if (a === 'add') return openAddForm(cat.verdict(isbn), { title: r.title });
   };
 }
@@ -4442,8 +4494,10 @@ async function searchOnlineInto(out, q, { cachedOnly = false } = {}) {
         const ed = cat.byIsbn.get(r.isbn13);
         const owned = ed && cat.copiesOf(ed.id).length;
         const wished = ed && cat.wishByEdition.get(ed.id)?.has(me);
-        return `<li data-oinfo="${h(r.isbn13)}" class="online-row">${r.cover_url ? `<img class="cover small" alt="" loading="lazy" referrerpolicy="no-referrer" src="${h(r.cover_url)}">` : ''}<div><b>${h(r.title ?? r.isbn13)}</b><div class="sub">${h([r.authors?.join(', '), r.publisher, r.published?.slice(0, 4)].filter(Boolean).join(' · '))}${langName(r.language) ? ` · <span class="warn">${h(langName(r.language))}</span>` : ''}</div></div>
-          <span class="online-acts">${owned ? '<span class="state-tag st-possede">✓ Vous l’avez</span>' : `${me ? `<button class="btn small${wished ? ' is-wished' : ''}" data-owish="${h(r.isbn13)}" ${wished ? 'disabled' : ''} aria-label="Envie : ${h(r.title ?? '')}">${wished ? '♥' : '♡'}</button>${users.length > 1 ? `<button class="btn small" data-owish-for="${h(r.isbn13)}" aria-label="Envie pour quelqu’un d’autre : ${h(r.title ?? '')}" title="Envie pour quelqu’un d’autre">♡…</button>` : ''}` : ''}<button class="btn small" data-oadd="${h(r.isbn13)}" aria-label="Ajouter : ${h(r.title ?? '')}">Ajouter</button>${me && !(cat.byIsbn.get(r.isbn13) && cat.readOf(cat.byIsbn.get(r.isbn13).id, me)) ? `<button class="btn small" data-oread="${h(r.isbn13)}" aria-label="Lu sans l’avoir : ${h(r.title ?? '')}" title="Je l’ai lu (emprunté, bibliothèque…)">Lu</button>` : ''}`}</span></li>`;
+        const readM = ed && me ? cat.readOf(ed.id, me) : null;
+        // Une ligne = la fiche (toucher ouvre le détail, avec Ajouter / Je l'ai lu) ; seul le cœur reste à portée de pouce.
+        return `<li data-oinfo="${h(r.isbn13)}" class="online-row">${r.cover_url ? `<img class="cover small" alt="" loading="lazy" referrerpolicy="no-referrer" src="${h(r.cover_url)}">` : '<span class="cover small ph-mini" aria-hidden="true"></span>'}<div><b>${h(r.title ?? r.isbn13)}</b><div class="sub">${h([r.authors?.join(', '), r.publisher, r.published?.slice(0, 4)].filter(Boolean).join('\u00a0· '))}${langName(r.language) ? `\u00a0· <span class="warn">${h(langName(r.language))}</span>` : ''}</div>${owned ? '<div class="sub ok-line">✓ Vous l’avez</div>' : readM ? `<div class="sub ok-line">✓ ${h(readNote(readM))}</div>` : ''}</div>
+          ${owned || !me ? '' : `<button type="button" class="wish-chk${wished ? ' on' : ''}" data-owish="${h(r.isbn13)}" ${wished ? 'disabled' : ''} aria-pressed="${!!wished}" aria-label="Envie : ${h(r.title ?? '')}" title="${wished ? 'Dans vos envies' : 'Envie'}">${HEART_ICON}</button>`}</li>`;
       }).join('')}</ul>`
       : '<p class="sub">Rien trouvé en ligne.</p>';
   } catch (err) {
@@ -4471,7 +4525,9 @@ function pickPerson(title) {
 async function wishByIsbn(isbn, who = me) {
   const known = cat.byIsbn.get(isbn);
   if (known) return setWish(known, true, who);
-  await sync.queue({ kind: 'set_wish', isbn, on: true, ...(who !== me ? { for: who } : {}) });
+  // Fiche pas encore au catalogue : le titre vu dans la recherche la nomme d'emblée (la BnF la complétera).
+  const title = onlineTitle(isbn);
+  await sync.queue({ kind: 'set_wish', isbn, on: true, ...(title ? { edition: { title } } : {}), ...(who !== me ? { for: who } : {}) });
   await sync.sync();
   await reload();
   toast(`Ajouté aux envies${who !== me ? ` ${h(de(ownerName(who)))}` : ''}${sync.state.online ? '' : ' : la fiche arrivera à la prochaine synchro'}`);
@@ -4760,7 +4816,7 @@ function renderCollection() {
       <p class="big-line"><span class="big-num">${books}</span> livre${books > 1 ? 's' : ''}${cat.copies.length !== books ? ` <span class="sub" title="Un livre possédé en double compte pour deux exemplaires">(${cat.copies.length} exemplaires, doublons compris)</span>` : ''} · <b>${owned.length}</b> séries · <b>${ajour}</b> à jour</p>
       <p>${Object.entries(byOwner).map(([o, n]) => `<span class="nowrap">${ownerBadge(o)} ${h(ownerName(o))} <b>${n}</b></span>`).join(' · ')}${cat.copies.length !== books ? ' <span class="sub">exemplaires</span>' : ''}</p>
 
-      <p class="sub">${Object.entries(byType).sort((x, y) => y[1] - x[1]).map(([t, n]) => `${h(TYPES[t] ?? t)} : ${n}`).join(' · ')}</p>
+      <p class="sub">${Object.entries(byType).sort((x, y) => y[1] - x[1]).map(([t, n]) => `<span class="nowrap">${h(TYPES[t] ?? t)} : ${n}</span>`).join(' · ')}</p>
     </section>
     <div class="panel-stack">
     <section class="panel">
@@ -5070,7 +5126,7 @@ function openReadElsewhere(target, done = null) {
     if (target.ed) {
       await setRead(target.ed, true, me, true, at, source);
     } else {
-      await sync.queue({ kind: 'set_read', isbn: target.isbn, read: true, read_at: at, source });
+      await sync.queue({ kind: 'set_read', isbn: target.isbn, read: true, read_at: at, source, ...(target.title ? { edition: { title: target.title } } : {}) });
       await sync.sync();
       await reload();
     }
