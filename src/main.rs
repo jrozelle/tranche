@@ -234,6 +234,10 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
         // Séries jamais passées par la BnF : une toutes les 3 minutes.
         tokio::spawn(series::refresh_trickle(database.clone(), resolver.http.clone(), std::time::Duration::from_secs(180)));
     }
+    match resolve::with_db(&database, |c| resolve::attach_lone(c)).await {
+        Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : rangé dans sa série par son titre")),
+        Err(e) => tracing::warn!("livres seuls rangés par leur titre : {e:#}"),
+    }
     match resolve::with_db(&database, |c| resolve::align_all_types(c)).await {
         Ok(v) => v.iter().for_each(|t| tracing::info!("« {t} » : type aligné sur sa série")),
         Err(e) => tracing::warn!("types alignés sur les séries : {e:#}"),

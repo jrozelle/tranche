@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=35';
-import * as sync from './sync.js?v=35';
-import { Catalog, isbn13, normalize, surname } from './catalog.js?v=35';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=35';
+import * as store from './store.js?v=36';
+import * as sync from './sync.js?v=36';
+import { Catalog, isbn13, normalize, surname } from './catalog.js?v=36';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=36';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -2216,8 +2216,10 @@ function renderSeriesPage(seriesId) {
     seen.add(id);
     return true;
   });
-  const numbered = cardsOf(owned.filter((t) => t.regular && !(t.inIntegrale && !t.single)));
-  const integrales = cardsOf(owned.filter((t) => t.inIntegrale && !t.single));
+  // Un tome possédé à l'unité ET dans une intégrale : deux cartes, l'album d'un côté, l'intégrale de l'autre.
+  const isMulti = (c) => cat.numbersOf(c.edition_id, seriesId).length > 1;
+  const numbered = cardsOf(owned.filter((t) => t.regular && t.single).map((t) => ({ ...t, copies: t.copies.filter((c) => !isMulti(c)) })));
+  const integrales = cardsOf(owned.filter((t) => t.inIntegrale).map((t) => ({ ...t, copies: t.copies.filter(isMulti) })));
   const unplacedInt = st.unplaced.filter((u) => u.kind === 'integrale');
   const noNumber = st.unplaced.filter((u) => u.kind === 'autre');
   const hsList = st.unplaced.filter((u) => u.kind === 'hs');

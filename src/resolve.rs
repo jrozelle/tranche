@@ -204,9 +204,57 @@ pub fn attach_by_title(conn: &Connection, edition_id: &str) -> Result<Option<Str
         .filter(|(_, t)| db::name_key(t) == key)
         .map(|(id, _)| id)
         .collect();
-    let [entry] = hits.as_slice() else { return Ok(None) };
-    db::link_entry_edition(conn, entry, edition_id)?;
-    Ok(Some(entry.clone()))
+    if let [entry] = hits.as_slice() {
+        db::link_entry_edition(conn, entry, edition_id)?;
+        return Ok(Some(entry.clone()));
+    }
+    if hits.is_empty() {
+        return attach_whole_series(conn, edition_id, &key);
+    }
+    Ok(None)
+}
+
+/// Un livre qui porte le nom d'une série (« X » ou « X - Intégrale »), sans être le titre d'un de ses tomes, est
+/// l'édition en un volume de toute la série quand il en a l'épaisseur : au moins 1,8 fois le plus épais des tomes et
+/// 60 % de leurs pages cumulées (un grand format tasse le texte). Sans pages connues, il faut le mot « intégrale ».
+/// Il est rangé sur tous les tomes numérotés. Renvoie le premier.
+fn attach_whole_series(conn: &Connection, edition_id: &str, key: &str) -> Result<Option<String>> {
+    let (title, pages): (String, Option<i64>) =
+        conn.query_row("SELECT title, pages FROM edition WHERE id = ?1", [edition_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let said = says_integrale(&title);
+    let bare: String = key.split(' ').filter(|w| *w != "integrale").collect::<Vec<_>>().join(" ");
+    let series: Vec<String> = conn
+        .prepare("SELECT id FROM series WHERE deleted_at IS NULL AND name_key = ?1")?
+        .query_map([&bare], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let [sid] = series.as_slice() else { return Ok(None) };
+    // Tomes numérotés et l'épaisseur de leur plus grosse édition connue (None si aucune n'a de pages).
+    let tomes: Vec<(String, Option<i64>)> = conn
+        .prepare(
+            "SELECT e.id, (SELECT max(o.pages) FROM series_entry_edition l JOIN edition o ON o.id = l.edition_id
+                            WHERE l.entry_id = e.id AND l.deleted_at IS NULL AND o.deleted_at IS NULL AND o.id <> ?2)
+               FROM series_entry e WHERE e.series_id = ?1 AND e.deleted_at IS NULL AND e.out_of_numbering = 0",
+        )?
+        .query_map([sid, edition_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if tomes.len() < 2 {
+        return Ok(None);
+    }
+    let thick = match (pages, tomes.iter().map(|(_, p)| *p).collect::<Option<Vec<i64>>>()) {
+        (Some(p), Some(each)) => {
+            let max = each.iter().copied().max().unwrap_or(0);
+            let sum: i64 = each.iter().sum();
+            p * 10 >= max * 18 && p * 10 >= sum * 6
+        }
+        _ => false,
+    };
+    if !thick && !said {
+        return Ok(None);
+    }
+    for (entry, _) in &tomes {
+        db::link_entry_edition(conn, entry, edition_id)?;
+    }
+    Ok(tomes.first().map(|(e, _)| e.clone()))
 }
 
 /// Livres possédés rangés dans aucune série : chacun tente sa chance par son titre. À relancer quand une série
@@ -654,6 +702,36 @@ mod tests {
         assert_eq!(attach_by_title(&c, &ambigu).unwrap(), None, "deux séries ont ce titre");
         let court = ed("9780000000019", "Zoé");
         assert_eq!(attach_by_title(&c, &court).unwrap(), None);
+    }
+
+    /// Le livre au nom de la série, aussi épais que tous ses tomes réunis, est l'intégrale : rangé sur chacun.
+    #[test]
+    fn whole_series_in_one_volume() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let ed = |isbn: &str, title: &str, pages: Option<i64>| {
+            let id = db::new_id();
+            c.execute(
+                "INSERT INTO edition (id, isbn13, title, pages, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, 0)",
+                rusqlite::params![id, isbn, title, pages],
+            )
+            .unwrap();
+            id
+        };
+        let s = db::ensure_series(&c, "Contes perdus", "roman").unwrap();
+        let mut entries = Vec::new();
+        for (n, t, p) in [("1", "Premier âge", 251), ("2", "Deuxième âge", 158), ("3", "Troisième âge", 218)] {
+            let e = db::ensure_entry(&c, &s, Some(n), Some(t), false).unwrap();
+            db::link_entry_edition(&c, &e, &ed(&format!("97800000000{n}"), t, Some(p))).unwrap();
+            entries.push(e);
+        }
+        let mince = ed("9780000000101", "Contes perdus", Some(300));
+        assert_eq!(attach_by_title(&c, &mince).unwrap(), None, "pas plus épais qu'un tome : c'est peut-être le T.1");
+        let gros = ed("9780000000118", "Les Contes perdus", Some(552));
+        assert_eq!(attach_by_title(&c, &gros).unwrap(), Some(entries[0].clone()));
+        let n: i64 = c.query_row("SELECT count(*) FROM series_entry_edition WHERE edition_id = ?1", [&gros], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+        let dit = ed("9780000000125", "Contes perdus - Intégrale", None);
+        assert!(attach_by_title(&c, &dit).unwrap().is_some(), "le mot intégrale suffit sans pages");
     }
 
     #[test]
