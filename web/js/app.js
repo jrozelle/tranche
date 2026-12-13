@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=69';
-import * as sync from './sync.js?v=69';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=69';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=69';
+import * as store from './store.js?v=70';
+import * as sync from './sync.js?v=70';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=70';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=70';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -3488,12 +3488,12 @@ function openCopySheet(ed, c) {
  * Changer la couverture : celles des sources pour cet ISBN côte à côte (un poche réimprimé garde son ISBN et change
  * de couverture), ou une photo du livre. Le choix est verrouillé côté serveur ; il faut être en ligne.
  */
-async function openCoverSheet(ed) {
+async function openCoverSheet(ed, { after } = {}) {
   openSheet(`
     <h2>Changer la couverture</h2>
     <p class="sub">Un même ISBN peut changer de couverture au fil des réimpressions : touchez la vôtre, ou prenez le livre en photo.</p>
     <div class="cover-picks" aria-live="polite"><p class="sub">${sync.state.online ? 'Recherche des couvertures…' : 'Hors ligne : réessayez une fois connecté.'}</p></div>
-    <div class="actions"><label class="btn primary cover-photo">Prendre en photo ou choisir une image<input type="file" accept="image/*" hidden></label><button class="btn" data-act="close">Fermer</button></div>`);
+    <div class="actions"><label class="btn primary cover-photo">Prendre en photo ou choisir une image<input type="file" accept="image/*" hidden></label><button class="btn" data-act="close">${after ? 'Retour' : 'Fermer'}</button></div>`);
   const sheet = $('#sheet');
   const picks = $('.cover-picks', sheet);
   const done = async (res) => {
@@ -3501,10 +3501,14 @@ async function openCoverSheet(ed) {
     closeSheet();
     toast('Couverture changée');
     await sync.sync();
+    if (after) {
+      await reload();
+      after();
+    }
   };
   const fail = (err) => toast(`Couverture non changée : ${h(err.message)}`);
   sheet.onclick = async (e) => {
-    if (e.target.closest('[data-act=close]')) return closeSheet();
+    if (e.target.closest('[data-act=close]')) return after ? after() : closeSheet();
     const pick = e.target.closest('[data-url]');
     if (!pick) return;
     picks.classList.add('busy');
@@ -4815,7 +4819,7 @@ function renderCollection() {
   const draftList = draftEditions();
   const drafts = draftList.length;
   const draftsBy = Object.entries(draftList.reduce((a, d) => ((a[d.owner] = (a[d.owner] ?? 0) + 1), a), {}));
-  const noCover = new Set(cat.copies.map((c) => c.edition_id).filter((id) => !cat.coverOf(cat.editions.get(id)))).size;
+  const noCover = noCoverEditions().length;
   const ago = st.lastSync ? Math.round((Date.now() - st.lastSync) / 60000) : null;
   el.innerHTML = `<div class="panels">
     <section class="panel summary">
@@ -4830,9 +4834,10 @@ function renderCollection() {
       ${todo.unverified ? `<div class="todo-row"><span><b>${todo.unverified}</b> livre${todo.unverified > 1 ? 's' : ''} à confirmer <span class="sub">(édition exacte : scanner le code-barre)</span></span><button class="btn small primary" id="go-assoc">Confirmer par étagère</button></div>` : ''}
       ${unplaced.length ? `<div class="todo-row"><span><b>${unplaced.length}</b> livre${unplaced.length > 1 ? 's' : ''} sans numéro de tome <span class="sub">(intégrales : tomes à préciser)</span></span><button class="btn small" id="go-unplaced">Préciser</button></div>` : ''}
       ${drafts ? `<div class="todo-row"><span><b>${drafts}</b> fiche${drafts > 1 ? 's' : ''} à compléter <span class="sub">(titre provisoire${draftsBy.length > 1 || draftsBy[0]?.[0] !== me ? ` : ${draftsBy.map(([o, n]) => `${h(ownerName(o))} ${n}`).join(', ')}` : ''})</span></span>${canEdit() ? '<button class="btn small" id="go-drafts">Compléter</button>' : ''}</div>` : ''}
+      ${noCover ? `<div class="todo-row"><span><b>${noCover}</b> livre${noCover > 1 ? 's' : ''} sans couverture <span class="sub">(le serveur en cherche encore ; sinon, une photo)</span></span><button class="btn small" id="go-nocover">Voir</button></div>` : ''}
       ${cat.loans.size ? `<div class="todo-row"><span><b>${cat.loans.size}</b> livre${cat.loans.size > 1 ? 's' : ''} prêté${cat.loans.size > 1 ? 's' : ''}${lateLoans ? ` · <span class="warn">${lateLoans} en retard</span>` : ''}</span><button class="btn small" id="go-loans">Voir</button></div>` : ''}
       ${mixed.length ? `<div class="todo-row todo-mixed"><span><b>${mixed.length}</b> série${mixed.length > 1 ? 's' : ''} aux types mêlés <span class="sub">(${mixed.map(({ s, types }) => `<button class="link" data-series="${h(s.id)}">${h(s.name)}</button> : ${types.map(([t, k]) => `${h(TYPES[t] ?? t)} ${k}`).join(', ')}`).join(' · ')})</span></span></div>` : ''}
-      ${!todo.unverified && !unplaced.length && !drafts && !cat.loans.size && !mixed.length ? '<p class="sub">Rien à faire.</p>' : ''}
+      ${!todo.unverified && !unplaced.length && !drafts && !noCover && !cat.loans.size && !mixed.length ? '<p class="sub">Rien à faire.</p>' : ''}
       ${others.length ? `<p class="sub">${others.map(({ o, t }) => `${h(ownerName(o))} : ${[t.unverified && `${t.unverified} à confirmer`, t.unplaced && `${t.unplaced} sans numéro`].filter(Boolean).join(', ')}`).join(' · ')}</p>` : ''}
     </section>
     ${statsHtml()}
@@ -4852,7 +4857,6 @@ function renderCollection() {
       <div class="dev-secs"><div class="dev-sec">
       <h4 class="cap">Couvertures</h4>
       ${'caches' in window ? `<p class="sub">Pour voir les couvertures sans réseau.</p><div class="actions"><button class="btn" id="keep-covers">Garder hors ligne</button></div><p><span class="sub" id="keep-covers-state">${coversKept != null ? `${coversKept} couvertures gardées` : ''}</span></p>` : ''}
-      ${noCover ? `<p class="sub">${noCover} livre${noCover > 1 ? 's' : ''} sans couverture pour l’instant : le serveur les cherche en continu.</p>` : ''}
       </div><div class="dev-sec">
       <h4 class="cap">Notifications</h4>
       <div id="push-state">${pushSupported() ? '<p class="sub">…</p>' : `<p class="sub">${/iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone ? 'Sur iPhone, ajoutez Tranche à l’écran d’accueil (Partager → Sur l’écran d’accueil) pour recevoir les nouveaux tomes.' : 'Ce navigateur ne reçoit pas de notifications.'}</p>`}</div>
@@ -4907,6 +4911,7 @@ function renderCollection() {
   $('#go-journal')?.addEventListener('click', () => openJournal());
   $('#keep-covers')?.addEventListener('click', keepCoversOffline);
   $('#go-drafts')?.addEventListener('click', openDraftsSheet);
+  $('#go-nocover')?.addEventListener('click', openNoCoverSheet);
   $('#go-unplaced')?.addEventListener('click', () => openUnplacedSheet(unplaced));
   $('#do-sync').onclick = async () => {
     await sync.sync();
@@ -4970,6 +4975,30 @@ function draftEditions() {
     if (ed && !out.has(ed.id) && PROVISIONAL.test(ed.title ?? '')) out.set(ed.id, { ed, owner: c.owner });
   }
   return [...out.values()].sort((a, b) => (a.owner === me ? 0 : 1) - (b.owner === me ? 0 : 1) || (a.ed.created_at ?? 0) - (b.ed.created_at ?? 0));
+}
+
+/** Livres possédés sans couverture, de tout le foyer : les siens d'abord, puis par titre. */
+function noCoverEditions() {
+  const out = new Map();
+  for (const c of cat.copies) {
+    const ed = cat.editions.get(c.edition_id);
+    if (ed && !out.has(ed.id) && !cat.coverOf(ed)) out.set(ed.id, { ed, owner: c.owner });
+  }
+  return [...out.values()].sort((a, b) => (a.owner === me ? 0 : 1) - (b.owner === me ? 0 : 1) || displayTitle(a.ed).localeCompare(displayTitle(b.ed), 'fr'));
+}
+
+/** La liste des livres sans couverture : on en choisit une (sources ou photo), on revient à la liste. */
+function openNoCoverSheet() {
+  const list = noCoverEditions();
+  if (!list.length) return closeSheet();
+  openSheet(`<h2>Livres sans couverture</h2>
+    <p class="sub">Le serveur cherche encore les couvertures manquantes, une à la fois. Pour un livre ancien ou rare, le plus simple est de le prendre en photo.</p>
+    <ul class="list">${list.map(({ ed, owner }) => `<li>${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${ownerBadge(owner)} ${h(ownerName(owner))}${ed.publisher ? `\u00a0· ${h(ed.publisher)}` : ''}</div></div>
+      ${canEdit() ? `<div class="row-acts"><button class="btn small" data-nocover="${h(ed.id)}">Couverture</button></div>` : ''}</li>`).join('')}</ul>`);
+  $('#sheet').onclick = (e) => {
+    const b = e.target.closest('[data-nocover]');
+    if (b) openCoverSheet(cat.editions.get(b.dataset.nocover), { after: openNoCoverSheet });
+  };
 }
 
 /** La liste des fiches à compléter : on en ouvre une, on la corrige, on revient à la liste. */
