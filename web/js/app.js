@@ -1,10 +1,10 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=68';
-import * as sync from './sync.js?v=68';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=68';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=68';
+import * as store from './store.js?v=69';
+import * as sync from './sync.js?v=69';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=69';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=69';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -3559,10 +3559,12 @@ async function openCoverSheet(ed) {
   }
 }
 
-function openEditBook(editionId) {
+function openEditBook(editionId, { after } = {}) {
   const ed = cat.editions.get(editionId);
+  // Titre provisoire (« Code-barre … (à compléter) ») : champ vide, le code reste visible en indication.
+  const provisional = PROVISIONAL.test(ed.title ?? '');
   const fields = [
-    ['title', 'Titre', ed.title],
+    ['title', 'Titre', provisional ? '' : ed.title],
     ['subtitle', 'Sous-titre', ed.subtitle],
     ['publisher', 'Éditeur', ed.publisher],
     ['published', 'Parution (année)', ed.published],
@@ -3571,7 +3573,7 @@ function openEditBook(editionId) {
     <h2>Corriger la fiche</h2>
     <p class="sub">Vos corrections ne seront plus écrasées par la BnF ni les autres sources.</p>
     <form id="edit-form" class="form">
-      ${fields.map(([k, l, v]) => `<label>${l}<input name="${k}" value="${h(v ?? '')}" ${k === 'title' ? 'required' : ''}></label>`).join('')}
+      ${fields.map(([k, l, v]) => `<label>${l}<input name="${k}" value="${h(v ?? '')}" ${k === 'title' ? `required${provisional ? ` placeholder="${h(ed.title.replace(/\s*\(à compléter\)$/, ''))}"` : ''}` : ''}></label>`).join('')}
       <div class="row">
         <label>Type<select name="book_type">${Object.entries(TYPES).map(([k, l]) => `<option value="${k}" ${k === ed.book_type ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         <label>Pages<input name="pages" inputmode="numeric" value="${h(ed.pages ?? '')}"></label>
@@ -3581,12 +3583,12 @@ function openEditBook(editionId) {
       <div class="actions"><button type="button" class="btn" data-act="cancel">Annuler</button><button class="btn primary">Enregistrer</button></div>
     </form>`);
   const form = $('#edit-form');
-  $('[data-act=cancel]', form).onclick = closeSheet;
+  $('[data-act=cancel]', form).onclick = () => (after ? after() : closeSheet());
   form.onsubmit = async (e) => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(form));
     const changed = {};
-    for (const [k] of fields) if ((f[k] ?? '').trim() !== (ed[k] ?? '')) changed[k] = f[k].trim();
+    for (const [k, , v] of fields) if ((f[k] ?? '').trim() !== (v ?? '')) changed[k] = f[k].trim();
     if (f.book_type !== ed.book_type) changed.book_type = f.book_type;
     // Un champ vidé efface la valeur (null), comme dans la feuille de l'exemplaire.
     const pages = String(f.pages ?? '').trim() === '' ? null : parseInt(f.pages, 10);
@@ -3594,12 +3596,13 @@ function openEditBook(editionId) {
     const price = String(f.price ?? '').trim() === '' ? null : parseFloat(String(f.price).replace(',', '.'));
     const cents = price == null ? null : Number.isNaN(price) ? undefined : Math.round(price * 100);
     if (cents !== undefined && cents !== (ed.price_cents ?? null)) changed.price_cents = cents;
-    if (!Object.keys(changed).length) return closeSheet();
+    if (!Object.keys(changed).length) return after ? after() : closeSheet();
     await store.putPending('edition', { ...ed, ...changed, updated_at: Date.now() });
     await sync.queue({ kind: 'update_edition', edition_id: editionId, edition: changed });
     closeSheet();
     await reload();
     toast('Fiche corrigée');
+    after?.();
   };
 }
 
@@ -4808,7 +4811,10 @@ function renderCollection() {
     }
     return n.size > 1 ? { s, types: [...n].sort((a, b) => b[1] - a[1]) } : null;
   }).filter(Boolean);
-  const drafts = new Set(cat.copies.filter((c) => !me || c.owner === me).map((c) => c.edition_id).filter((id) => PROVISIONAL.test(cat.editions.get(id)?.title ?? ''))).size;
+  // Fiches à compléter : celles de tout le foyer (un livre scanné pour un autre membre reste à compléter par qui scanne).
+  const draftList = draftEditions();
+  const drafts = draftList.length;
+  const draftsBy = Object.entries(draftList.reduce((a, d) => ((a[d.owner] = (a[d.owner] ?? 0) + 1), a), {}));
   const noCover = new Set(cat.copies.map((c) => c.edition_id).filter((id) => !cat.coverOf(cat.editions.get(id)))).size;
   const ago = st.lastSync ? Math.round((Date.now() - st.lastSync) / 60000) : null;
   el.innerHTML = `<div class="panels">
@@ -4823,7 +4829,7 @@ function renderCollection() {
       <h3>À faire</h3>
       ${todo.unverified ? `<div class="todo-row"><span><b>${todo.unverified}</b> livre${todo.unverified > 1 ? 's' : ''} à confirmer <span class="sub">(édition exacte : scanner le code-barre)</span></span><button class="btn small primary" id="go-assoc">Confirmer par étagère</button></div>` : ''}
       ${unplaced.length ? `<div class="todo-row"><span><b>${unplaced.length}</b> livre${unplaced.length > 1 ? 's' : ''} sans numéro de tome <span class="sub">(intégrales : tomes à préciser)</span></span><button class="btn small" id="go-unplaced">Préciser</button></div>` : ''}
-      ${drafts ? `<div class="todo-row"><span><b>${drafts}</b> fiche${drafts > 1 ? 's' : ''} à compléter <span class="sub">(titre provisoire)</span></span><button class="btn small" id="go-drafts">Compléter</button></div>` : ''}
+      ${drafts ? `<div class="todo-row"><span><b>${drafts}</b> fiche${drafts > 1 ? 's' : ''} à compléter <span class="sub">(titre provisoire${draftsBy.length > 1 || draftsBy[0]?.[0] !== me ? ` : ${draftsBy.map(([o, n]) => `${h(ownerName(o))} ${n}`).join(', ')}` : ''})</span></span>${canEdit() ? '<button class="btn small" id="go-drafts">Compléter</button>' : ''}</div>` : ''}
       ${cat.loans.size ? `<div class="todo-row"><span><b>${cat.loans.size}</b> livre${cat.loans.size > 1 ? 's' : ''} prêté${cat.loans.size > 1 ? 's' : ''}${lateLoans ? ` · <span class="warn">${lateLoans} en retard</span>` : ''}</span><button class="btn small" id="go-loans">Voir</button></div>` : ''}
       ${mixed.length ? `<div class="todo-row todo-mixed"><span><b>${mixed.length}</b> série${mixed.length > 1 ? 's' : ''} aux types mêlés <span class="sub">(${mixed.map(({ s, types }) => `<button class="link" data-series="${h(s.id)}">${h(s.name)}</button> : ${types.map(([t, k]) => `${h(TYPES[t] ?? t)} ${k}`).join(', ')}`).join(' · ')})</span></span></div>` : ''}
       ${!todo.unverified && !unplaced.length && !drafts && !cat.loans.size && !mixed.length ? '<p class="sub">Rien à faire.</p>' : ''}
@@ -4900,10 +4906,7 @@ function renderCollection() {
   for (const tr of $$('.vals [data-val]', el)) tr.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), openValueSheet(tr.dataset.val)));
   $('#go-journal')?.addEventListener('click', () => openJournal());
   $('#keep-covers')?.addEventListener('click', keepCoversOffline);
-  $('#go-drafts')?.addEventListener('click', () => {
-    const id = [...new Set(cat.copies.filter((c) => !me || c.owner === me).map((c) => c.edition_id))].find((x) => PROVISIONAL.test(cat.editions.get(x)?.title ?? ''));
-    if (id) openEditBook(id);
-  });
+  $('#go-drafts')?.addEventListener('click', openDraftsSheet);
   $('#go-unplaced')?.addEventListener('click', () => openUnplacedSheet(unplaced));
   $('#do-sync').onclick = async () => {
     await sync.sync();
@@ -4959,6 +4962,30 @@ async function openJournal() {
 }
 
 /** « À ranger » : chaque livre avec son formulaire (intégrale : les tomes contenus). */
+/** Livres possédés au titre provisoire (code-barre sans ISBN, livre introuvable en ligne), de tout le foyer. */
+function draftEditions() {
+  const out = new Map();
+  for (const c of cat.copies) {
+    const ed = cat.editions.get(c.edition_id);
+    if (ed && !out.has(ed.id) && PROVISIONAL.test(ed.title ?? '')) out.set(ed.id, { ed, owner: c.owner });
+  }
+  return [...out.values()].sort((a, b) => (a.owner === me ? 0 : 1) - (b.owner === me ? 0 : 1) || (a.ed.created_at ?? 0) - (b.ed.created_at ?? 0));
+}
+
+/** La liste des fiches à compléter : on en ouvre une, on la corrige, on revient à la liste. */
+function openDraftsSheet() {
+  const list = draftEditions();
+  if (!list.length) return closeSheet();
+  openSheet(`<h2>Fiches à compléter</h2>
+    <p class="sub">Ces codes-barres ne sont pas des ISBN : aucun catalogue ne les connaît. L’ISBN est souvent imprimé à l’intérieur, sur la page des mentions légales ; sinon, saisissez le titre.</p>
+    <ul class="list">${list.map(({ ed, owner }) => `<li>${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${ownerBadge(owner)} ${h(ownerName(owner))}${ed.created_at ? `\u00a0· scanné le ${h(frDate(ed.created_at))}` : ''}</div></div>
+      <div class="row-acts"><button class="btn small" data-draft="${h(ed.id)}">Compléter</button></div></li>`).join('')}</ul>`);
+  $('#sheet').onclick = (e) => {
+    const b = e.target.closest('[data-draft]');
+    if (b) openEditBook(b.dataset.draft, { after: openDraftsSheet });
+  };
+}
+
 function openUnplacedSheet(unplaced) {
   openSheet(`<h2>Livres sans numéro de tome</h2>
     <p class="sub">Intégrales : indiquez les tomes qu’elles contiennent, sinon ces tomes apparaîtront à acheter.</p>
