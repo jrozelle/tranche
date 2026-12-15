@@ -59,6 +59,9 @@ fn text(html: &str) -> String {
         }
     }
     res.push_str(rest);
+    // Défense en profondeur : un « &lt;img …&gt; » de la page deviendrait une vraie balise une fois décodé. Le texte
+    // d'une fiche n'a pas besoin de chevrons, et l'appli échappe de toute façon ce qu'elle affiche.
+    res.retain(|c| c != '<' && c != '>');
     res.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n").trim().to_string()
 }
 
@@ -308,6 +311,19 @@ mod tests {
         assert_eq!(d.dimensions.as_deref(), Some("32,1 x 21,2 x 2,8 cm"));
         assert_eq!(d.price_cents, Some(1550));
         assert!(parse(page, "9782000000000").is_none());
+    }
+
+    /// Une balise encodée dans la page (&lt;img onerror=…&gt;, &#60;…) ne devient jamais une balise stockée.
+    #[test]
+    fn entites_sans_balise() {
+        let page = r#"<tr><th scope="row">Format</th><td>&lt;img src=x onerror=alert(1)&gt;Broché</td></tr>
+          <tr><th scope="row">Dimensions</th><td>&#60;script&#62;x&#x3c;/script&#x3e; 29 x 22 cm</td></tr>
+          <tr><th scope="row">EAN13</th><td itemprop="gtin13">9791026820550</td></tr>"#;
+        let d = parse(page, "9791026820550").unwrap();
+        let (f, dim) = (d.format.unwrap(), d.dimensions.unwrap());
+        assert!(!f.contains('<') && !f.contains('>'), "{f}");
+        assert!(!dim.contains('<') && !dim.contains('>'), "{dim}");
+        assert!(f.ends_with("Broché"), "{f}");
     }
 }
 

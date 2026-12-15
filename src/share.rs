@@ -1,6 +1,10 @@
 //! Liens de partage publics, en lecture seule : la liste d'envies d'une personne, la fiche d'un livre, une série.
 //! Le lien porte un jeton tiré au hasard (impossible à deviner) ; la page ne montre que ce qu'elle partage, sans
 //! propriétaires, prix payés ni autres livres. Ces adresses (`/partage/…`) sont les seules ouvertes sans connexion.
+//!
+//! Cadeaux : qui donne son prénom voit les réservations et réserve. La personne qui reçoit ne doit pas les voir :
+//! quand elle est connectée à Tranche dans ce navigateur (`viewer`), ses envies ne montrent ni réservation ni bouton,
+//! et « Je l'offre » ou « Annuler » sur ses envies sont refusés, avec son lien comme avec le lien de la famille.
 
 use crate::db;
 use anyhow::Result;
@@ -206,8 +210,18 @@ pub enum Act {
     Message(String),
 }
 
+/// Message à la personne qui reçoit, si elle tente de réserver ou d'annuler sur ses propres envies.
+pub const OWN_WISH: &str = "Ce sont vos envies : la surprise reste entière, vous ne pouvez ni les réserver ni voir qui les offre.";
+
 /// Formulaires de la page des envies : prénom du donneur, « Je l'offre », annuler, « l'a-t-il déjà ? ».
-pub fn act(c: &Connection, token: &str, form: &std::collections::HashMap<String, String>, giver: Option<&Giver>) -> Result<Option<Act>> {
+/// `viewer` : la personne connectée à Tranche dans ce navigateur, s'il y en a une.
+pub fn act(
+    c: &Connection,
+    token: &str,
+    form: &std::collections::HashMap<String, String>,
+    giver: Option<&Giver>,
+    viewer: Option<&str>,
+) -> Result<Option<Act>> {
     let row: Option<(String, String)> = c
         .query_row("SELECT kind, target FROM share WHERE token = ?1 AND revoked_at IS NULL", [token], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
@@ -227,8 +241,12 @@ pub fn act(c: &Connection, token: &str, form: &std::collections::HashMap<String,
         }
         "forget" => Ok(Some(Act::Forget)),
         "offer" | "cancel" => {
-            let Some(g) = giver else { return Ok(Some(Act::Message("Indiquez d’abord votre prénom.".into()))) };
             let (who, ed) = (field("who"), field("ed"));
+            // Avant tout le reste : même « Déjà réservé par … » dirait qui offre.
+            if viewer == Some(who.as_str()) {
+                return Ok(Some(Act::Message(OWN_WISH.into())));
+            }
+            let Some(g) = giver else { return Ok(Some(Act::Message("Indiquez d’abord votre prénom.".into()))) };
             // Seulement une envie ouverte de cette page.
             anyhow::ensure!(people.iter().any(|(n, _)| *n == who), "envie inconnue");
             anyhow::ensure!(open_wishes(c, &who)?.iter().any(|(e, _)| *e == ed), "cette envie n’est plus sur la liste");
@@ -289,11 +307,18 @@ pub fn act(c: &Connection, token: &str, form: &std::collections::HashMap<String,
 
 /// Page publique et les couvertures qu'elle a le droit de servir. None : lien inconnu ou retiré.
 pub fn page(c: &Connection, token: &str) -> Result<Option<(String, HashSet<String>)>> {
-    page_for(c, token, None, None)
+    page_for(c, token, None, None, None)
 }
 
-/// La page vue par un donneur (réservations visibles, boutons « Je l'offre ») avec un message éventuel.
-pub fn page_for(c: &Connection, token: &str, giver: Option<&Giver>, message: Option<&str>) -> Result<Option<(String, HashSet<String>)>> {
+/// La page vue par un donneur (réservations visibles, boutons « Je l'offre ») avec un message éventuel. `viewer` : la
+/// personne connectée à Tranche dans ce navigateur ; ses propres envies ne montrent rien des réservations.
+pub fn page_for(
+    c: &Connection,
+    token: &str,
+    giver: Option<&Giver>,
+    viewer: Option<&str>,
+    message: Option<&str>,
+) -> Result<Option<(String, HashSet<String>)>> {
     let row: Option<(String, String)> = c
         .query_row("SELECT kind, target FROM share WHERE token = ?1 AND revoked_at IS NULL", [token], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
@@ -340,9 +365,10 @@ pub fn page_for(c: &Connection, token: &str, giver: Option<&Giver>, message: Opt
                     .map(|(e, note, b)| {
                         let mut html = line(&b, &mut covers);
                         let note = note.as_deref().filter(|n| !n.trim().is_empty()).map(|n| format!(r#"<span class="note">« {} »</span>"#, esc(n))).unwrap_or_default();
-                        // Réservations : seulement pour qui a donné son prénom (la personne qui reçoit ne le fait pas).
+                        // Réservations : seulement pour qui a donné son prénom, et jamais pour la personne qui reçoit.
                         let gift = gifts.iter().find(|(r, ed, _, _)| r == who && ed == e);
                         let offer = match (giver, gift) {
+                            _ if viewer == Some(who.as_str()) => String::new(),
                             (None, _) => String::new(),
                             (Some(g), Some((_, _, name, key))) if *key == g.key => format!(
                                 r#"<form method="post" class="gift mine"><input type="hidden" name="who" value="{w}"><input type="hidden" name="ed" value="{e}"><span>🎁 Vous l’offrez</span><button name="a" value="cancel" class="lnk">Annuler</button></form>"#,
@@ -371,12 +397,15 @@ pub fn page_for(c: &Connection, token: &str, giver: Option<&Giver>, message: Opt
                 let list = if items.is_empty() { "<p class=\"m\">Pas d’envie notée pour l’instant.</p>".to_string() } else { format!("<ul class=\"l\">{}</ul>", items.join("")) };
                 sections.push(if family { format!("<h2>Envies {}</h2>{list}", esc(&de(display))) } else { list });
             }
+            // Sa propre liste : rien à réserver, et la surprise reste entière.
+            let own = !family && viewer.is_some_and(|v| people.iter().any(|(n, _)| n == v));
             let who_line = match giver {
+                _ if own => r#"<p class="giver own">C’est votre liste : vous ne voyez pas ce que d’autres vous offrent.</p>"#.to_string(),
                 Some(g) => format!(
                     r#"<form method="post" class="giver">Vous êtes <b>{}</b>&nbsp;· <button name="a" value="forget" class="lnk">Ce n’est pas moi</button></form>"#,
                     esc(&g.name)
                 ),
-                None => r#"<form method="post" class="giver ask"><p class="q">Vous voulez offrir un livre ?</p><label>Votre prénom <input name="name" maxlength="40" autocomplete="given-name" required></label><button name="a" value="giver" class="btn">Continuer</button><span class="m">Vous verrez ce que d’autres ont déjà réservé et pourrez réserver à votre tour. La personne qui reçoit ne voit rien.</span></form>"#.to_string(),
+                None => r#"<form method="post" class="giver ask"><p class="q">Vous voulez offrir un livre ?</p><label>Votre prénom <input name="name" maxlength="40" autocomplete="given-name" required></label><button name="a" value="giver" class="btn">Continuer</button><span class="m">Vous verrez ce que d’autres ont déjà réservé et pourrez réserver à votre tour. La personne qui reçoit ne le voit pas depuis son compte.</span></form>"#.to_string(),
             };
             let check = r#"<form method="post" class="check"><p class="q">En librairie, vous hésitez ?</p><label>Code-barre du livre <input name="code" inputmode="numeric" autocomplete="off" placeholder="978…" required></label><button name="a" value="check" class="btn">L’ont-ils déjà ?</button></form>"#;
             let flash = message.map(|m| format!(r#"<p class="flash" role="status">{}</p>"#, esc(m))).unwrap_or_default();
@@ -444,6 +473,12 @@ pub fn page_for(c: &Connection, token: &str, giver: Option<&Giver>, message: Opt
         t = esc(&title)
     );
     Ok(Some((html, covers)))
+}
+
+/// En-tête Content-Security-Policy des pages partagées : aucun script, ce style en ligne seulement (par son empreinte).
+pub fn csp() -> &'static str {
+    static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CSP.get_or_init(|| crate::headers::page_csp(CSS))
 }
 
 const CSS: &str = "
@@ -514,24 +549,75 @@ mod tests {
         let (html, _) = page(&c, &t).unwrap().unwrap();
         assert!(html.contains("Envies de la famille") && html.contains("Envies d’Alice") && !html.contains("Envies de Bob"));
         assert!(html.contains("« en poche »") && html.contains("Code-barre") && !html.contains("Je l’offre"));
-        let Some(Act::Giver(marie)) = act(&c, &t, &form(&[("a", "giver"), ("name", "Marie")]), None).unwrap() else { panic!() };
-        assert!(page_for(&c, &t, Some(&marie), None).unwrap().unwrap().0.contains("Je l’offre"));
-        act(&c, &t, &form(&[("a", "offer"), ("who", "alice"), ("ed", &ed)]), Some(&marie)).unwrap();
+        let Some(Act::Giver(marie)) = act(&c, &t, &form(&[("a", "giver"), ("name", "Marie")]), None, None).unwrap() else { panic!() };
+        assert!(page_for(&c, &t, Some(&marie), None, None).unwrap().unwrap().0.contains("Je l’offre"));
+        act(&c, &t, &form(&[("a", "offer"), ("who", "alice"), ("ed", &ed)]), Some(&marie), None).unwrap();
         let paul = Giver { name: "Paul".into(), key: "k".into() };
-        assert!(page_for(&c, &t, Some(&paul), None).unwrap().unwrap().0.contains("Réservé par Marie"));
-        let Some(Act::Message(m)) = act(&c, &t, &form(&[("a", "offer"), ("who", "alice"), ("ed", &ed)]), Some(&paul)).unwrap() else { panic!() };
+        assert!(page_for(&c, &t, Some(&paul), None, None).unwrap().unwrap().0.contains("Réservé par Marie"));
+        let Some(Act::Message(m)) = act(&c, &t, &form(&[("a", "offer"), ("who", "alice"), ("ed", &ed)]), Some(&paul), None).unwrap() else { panic!() };
         assert!(m.contains("Déjà réservé"));
         // Paul ne peut pas annuler la réservation de Marie ; Marie, si.
-        act(&c, &t, &form(&[("a", "cancel"), ("who", "alice"), ("ed", &ed)]), Some(&paul)).unwrap();
-        assert!(page_for(&c, &t, Some(&paul), None).unwrap().unwrap().0.contains("Réservé par Marie"));
-        act(&c, &t, &form(&[("a", "cancel"), ("who", "alice"), ("ed", &ed)]), Some(&marie)).unwrap();
-        assert!(!page_for(&c, &t, Some(&paul), None).unwrap().unwrap().0.contains("Réservé"));
+        act(&c, &t, &form(&[("a", "cancel"), ("who", "alice"), ("ed", &ed)]), Some(&paul), None).unwrap();
+        assert!(page_for(&c, &t, Some(&paul), None, None).unwrap().unwrap().0.contains("Réservé par Marie"));
+        act(&c, &t, &form(&[("a", "cancel"), ("who", "alice"), ("ed", &ed)]), Some(&marie), None).unwrap();
+        assert!(!page_for(&c, &t, Some(&paul), None, None).unwrap().unwrap().0.contains("Réservé"));
         // Envie inconnue refusée ; vérification d'un code.
-        assert!(act(&c, &t, &form(&[("a", "offer"), ("who", "bob"), ("ed", &ed)]), Some(&marie)).is_err());
-        let Some(Act::Message(m)) = act(&c, &t, &form(&[("a", "check"), ("code", "9782800117911")]), None).unwrap() else { panic!() };
+        assert!(act(&c, &t, &form(&[("a", "offer"), ("who", "bob"), ("ed", &ed)]), Some(&marie), None).is_err());
+        let Some(Act::Message(m)) = act(&c, &t, &form(&[("a", "check"), ("code", "9782800117911")]), None, None).unwrap() else { panic!() };
         assert!(m.contains("envies d’Alice"), "{m}");
-        let Some(Act::Message(m)) = act(&c, &t, &form(&[("a", "check"), ("code", "9782070612758")]), None).unwrap() else { panic!() };
+        let Some(Act::Message(m)) = act(&c, &t, &form(&[("a", "check"), ("code", "9782070612758")]), None, None).unwrap() else { panic!() };
         assert!(m.to_lowercase().contains("pas dans la bibliothèque"), "{m}");
         assert!(ean13_svg("9782800117911").unwrap().matches("<rect").count() > 30);
+    }
+
+    /// La personne qui reçoit, connectée, ne voit ni qui offre ni quoi, et ne peut ni réserver ni annuler ses envies :
+    /// avec son propre lien comme avec celui de la famille, même après s'être déclarée donneuse.
+    #[test]
+    fn recipient_sees_no_gifts() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        db::declare_user(&c, "alice", "Alice").unwrap();
+        db::declare_user(&c, "bob", "Bob").unwrap();
+        let (ed, ed_bob) = (db::new_id(), db::new_id());
+        c.execute("INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, '9782800117911', 'Le livre d’Alice', 0, 0)", [&ed]).unwrap();
+        c.execute("INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, '9782070612758', 'Le livre de Bob', 0, 0)", [&ed_bob]).unwrap();
+        c.execute("INSERT INTO wish (id, user, edition_id, created_at, updated_at) VALUES ('w1', 'alice', ?1, 1, 1)", [&ed]).unwrap();
+        c.execute("INSERT INTO wish (id, user, edition_id, created_at, updated_at) VALUES ('w2', 'bob', ?1, 1, 1)", [&ed_bob]).unwrap();
+        let form = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::HashMap<_, _>>();
+        let gifts = |c: &Connection| -> Vec<(String, String, Option<i64>)> {
+            c.prepare("SELECT recipient, giver, cancelled_at FROM gift ORDER BY created_at").unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let family = create(&c, "envies", FAMILY, "alice").unwrap();
+        let mine = create(&c, "envies", "alice", "alice").unwrap();
+        let marie = Giver { name: "Marie".into(), key: "cle-de-marie-0123456789".into() };
+        act(&c, &family, &form(&[("a", "offer"), ("who", "alice"), ("ed", &ed)]), Some(&marie), None).unwrap();
+        act(&c, &family, &form(&[("a", "offer"), ("who", "bob"), ("ed", &ed_bob)]), Some(&marie), None).unwrap();
+        assert_eq!(gifts(&c).len(), 2);
+        // Alice s'est déclarée donneuse sous un faux prénom, dans le navigateur où elle est connectée.
+        let x = Giver { name: "X".into(), key: "cle-de-alice-0123456789".into() };
+        for t in [&family, &mine] {
+            let (html, _) = page_for(&c, t, Some(&x), Some("alice"), None).unwrap().unwrap();
+            let hers = &html[html.find("Le livre d’Alice").unwrap()..];
+            let hers = &hers[..hers.find("</li>").unwrap()];
+            assert!(!hers.contains("Réservé") && !hers.contains("Je l’offre") && !hers.contains("Vous l’offrez"), "{hers}");
+            for a in ["offer", "cancel"] {
+                let Some(Act::Message(m)) = act(&c, t, &form(&[("a", a), ("who", "alice"), ("ed", &ed)]), Some(&x), Some("alice")).unwrap() else { panic!() };
+                assert_eq!(m, OWN_WISH, "{a} refusé");
+                // Même la clé de Marie ne permet pas à Alice d'annuler.
+                let Some(Act::Message(m)) = act(&c, t, &form(&[("a", a), ("who", "alice"), ("ed", &ed)]), Some(&marie), Some("alice")).unwrap() else { panic!() };
+                assert_eq!(m, OWN_WISH);
+            }
+        }
+        assert_eq!(gifts(&c), vec![("alice".into(), "Marie".into(), None), ("bob".into(), "Marie".into(), None)], "rien n'a bougé");
+        // Sur le lien de la famille, Alice voit les réservations des envies de Bob, et peut lui offrir un livre.
+        let (html, _) = page_for(&c, &family, Some(&x), Some("alice"), None).unwrap().unwrap();
+        assert!(html.contains("Réservé par Marie") && !html.contains("Vous voulez offrir") && html.contains("Vous êtes <b>X</b>"));
+        // Son propre lien : pas d'invitation à réserver.
+        let (html, _) = page_for(&c, &mine, None, Some("alice"), None).unwrap().unwrap();
+        assert!(html.contains("C’est votre liste") && !html.contains("Vous voulez offrir"));
+        // Bob, connecté, voit la réservation des envies d'Alice ; un visiteur sans compte aussi, une fois son prénom donné.
+        let paul = Giver { name: "Paul".into(), key: "cle-de-paul-0123456789".into() };
+        assert!(page_for(&c, &mine, Some(&paul), Some("bob"), None).unwrap().unwrap().0.contains("Réservé par Marie"));
+        assert!(page_for(&c, &mine, Some(&paul), None, None).unwrap().unwrap().0.contains("Réservé par Marie"));
     }
 }

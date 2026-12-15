@@ -18,5 +18,5 @@ test('?v= partout égal à la VERSION du service worker', () => {
   ].map((m) => m[1]);
   assert.ok(found.length >= 10, `${found.length} références`);
   assert.deepEqual([...new Set(found)], [v]);
-  for (const f of ['/style.css', '/js/app.js', '/js/catalog.js', '/js/store.js', '/js/sync.js', '/js/scanner.js', '/js/ean.js']) assert.ok(sw.includes(`'${f}?v=${v}'`), `${f} dans SHELL`);
+  for (const f of ['/style.css', '/js/app.js', '/js/catalog.js', '/js/store.js', '/js/sync.js', '/js/scanner.js', '/js/ean.js', '/js/helpers.js']) assert.ok(sw.includes(`'${f}?v=${v}'`), `${f} dans SHELL`);
 });

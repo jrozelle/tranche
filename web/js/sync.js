@@ -5,7 +5,7 @@
 // Quand elle expire, Traefik répond par une redirection vers cette page (ou un 401) : l'application continue
 // hors ligne et propose de se reconnecter, sans jamais perdre les opérations en attente.
 
-import * as store from './store.js?v=70'; // même version que app.js : un seul module en mémoire
+import * as store from './store.js?v=73'; // même version que app.js : un seul module en mémoire
 
 let running = null;
 const listeners = new Set();
@@ -123,6 +123,9 @@ async function doSync() {
       await store.dequeue(res.results.map((r) => r.op_id));
       if (failed.length) {
         opError = `${failed.length} opération(s) refusée(s) : ${failed[0].error}`;
+        // Pour défaire leur effet local qui ne vit pas dans IndexedDB (panier en attente).
+        const ids = new Set(failed.map((r) => r.op_id));
+        state.refusedOps = [...(state.refusedOps ?? []), ...ops.filter((o) => ids.has(o.op_id))];
         // Refusée : la copie locale reprend l'état du serveur (envoi complet), et on le dit à l'écran.
         await store.setMeta('since', 0);
         state.refused = failed.length > 1 ? opError : `Refusé : ${failed[0].error}`;

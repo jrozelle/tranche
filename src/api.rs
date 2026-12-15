@@ -31,8 +31,41 @@ impl IntoResponse for AppError {
             tracing::info!("refusé : {r}");
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": r.0 }))).into_response();
         }
-        tracing::error!("{:#}", self.0);
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{:#}", self.0) }))).into_response()
+        tracing::error!("{}", describe(&self.0, true));
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": describe(&self.0, false) }))).into_response()
+    }
+}
+
+/// Texte d'une erreur, sans l'adresse des appels réseau : reqwest la cite, clé d'API comprise (Google Books).
+/// Pour le client, une erreur réseau devient une phrase en français ; le journal (`technical`) garde ses causes.
+pub fn describe(err: &anyhow::Error, technical: bool) -> String {
+    let mut parts = Vec::new();
+    for cause in err.chain() {
+        let Some(r) = cause.downcast_ref::<reqwest::Error>() else {
+            parts.push(cause.to_string());
+            continue;
+        };
+        parts.push(network_message(r));
+        if technical {
+            // Causes de la couche réseau (hyper, rustls, io) : elles ne contiennent pas l'adresse.
+            let mut src = std::error::Error::source(r);
+            while let Some(s) = src {
+                parts.push(s.to_string());
+                src = s.source();
+            }
+        }
+        break;
+    }
+    parts.join(" : ")
+}
+
+fn network_message(e: &reqwest::Error) -> String {
+    match e.status() {
+        Some(s) if s.as_u16() == 429 => "trop de demandes au service en ligne, réessayez plus tard".into(),
+        Some(s) => format!("le service en ligne a répondu par une erreur (HTTP {})", s.as_u16()),
+        None if e.is_timeout() => "le service en ligne ne répond pas (délai dépassé)".into(),
+        None if e.is_decode() => "réponse illisible du service en ligne".into(),
+        None => "service en ligne injoignable".into(),
     }
 }
 
@@ -44,11 +77,14 @@ impl<E: Into<anyhow::Error>> From<E> for AppError {
 
 type ApiResult<T> = Result<T, AppError>;
 
-/// Utilisateur authentifié par Authelia.
+/// Utilisateur authentifié.
 ///
-/// Traefik passe chaque requête au middleware forward-auth d'Authelia, qui ajoute `Remote-User`,
-/// `Remote-Name` et `Remote-Groups`. Tranche fait confiance à ces en-têtes : le conteneur ne doit donc
-/// être joignable que par Traefik (aucun port publié). En local, `TRANCHE_DEV_USER` tient lieu d'Authelia.
+/// Mode proxy : Traefik passe chaque requête au middleware forward-auth d'Authelia, qui ajoute `Remote-User`,
+/// `Remote-Name` et `Remote-Groups`. Tranche fait confiance à ces en-têtes : le conteneur ne doit donc être joignable
+/// que par Traefik (aucun port publié), et avec `TRANCHE_TRUSTED_PROXIES`, seulement s'ils viennent de son adresse.
+/// En local, `TRANCHE_DEV_USER` tient lieu d'Authelia.
+/// Modes local et oidc : session par cookie ; en oidc, les en-têtes du mandataire de confiance peuvent encore retirer
+/// des droits à chaque requête (voir auth::request_session).
 pub struct Auth {
     pub user: String,
     pub device_id: String,
@@ -59,8 +95,12 @@ pub struct Auth {
 }
 
 fn header_str(parts: &Parts, name: &str) -> Option<String> {
-    // Le mandataire envoie les noms en UTF-8 brut (« Léa ») : to_str() n'accepte que l'ASCII.
-    parts.headers.get(name).and_then(|v| String::from_utf8(v.as_bytes().to_vec()).ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    auth::header_text(&parts.headers, name)
+}
+
+/// Adresse source de la connexion TCP (celle de Traefik derrière lui), jamais un en-tête du client.
+pub fn peer(ext: &axum::http::Extensions) -> Option<std::net::IpAddr> {
+    ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|ci| ci.0.ip())
 }
 
 impl FromRequestParts<AppState> for Auth {
@@ -70,24 +110,31 @@ impl FromRequestParts<AppState> for Auth {
         let unauthorized = || (StatusCode::UNAUTHORIZED, Json(json!({ "error": "session absente ou expirée", "login": "/api/login" })));
         let agent = header_str(parts, "User-Agent").unwrap_or_default();
         let device = |user: &str| format!("{user} · {}", agent.chars().take(80).collect::<String>());
+        let peer = peer(&parts.extensions);
         if state.auth.mode != auth::Mode::Proxy {
             // Session par cookie. Une requête qui modifie doit venir de l'application (en-tête ajouté par
             // fetch, qu'un autre site ne peut pas envoyer) : pas de modification par un formulaire piégé.
             if parts.method != axum::http::Method::GET && header_str(parts, "X-Requested-With").is_none() {
                 return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "requête refusée (origine inconnue)" }))));
             }
-            let token = header_str(parts, "Cookie").and_then(|c| auth::cookie_value(&c)).ok_or_else(unauthorized)?;
+            let token = state.auth.session_token(&parts.headers).ok_or_else(unauthorized)?;
             let session = Some(auth::token_hash(&token));
-            let found = resolve::with_db(&state.db, move |c| auth::session_user(c, &token)).await.map_err(|_| unauthorized())?;
+            // Mode oidc : ce que le portail sait de la personne (groupes) prime sur le rôle gardé depuis la connexion.
+            let forwarded = if state.auth.mode == auth::Mode::Oidc { state.auth.forwarded(peer, &parts.headers) } else { None };
+            let cfg = state.auth.clone();
+            let found = resolve::with_db(&state.db, move |c| auth::request_session(c, &token, forwarded.as_ref(), &cfg)).await.map_err(|_| unauthorized())?;
             let (user, role) = found.ok_or_else(unauthorized)?;
             return Ok(Auth { device_id: device(&user), user, role, session });
         }
-        let user = header_str(parts, "Remote-User")
+        // Sans liste de mandataires de confiance, les en-têtes sont crus d'où qu'ils viennent (aucun port publié).
+        let from_proxy = state.auth.trusted_proxies.is_empty() || state.auth.trusts(peer);
+        let remote = |name: &str| if from_proxy { header_str(parts, name) } else { None };
+        let user = remote("Remote-User")
             .or_else(|| std::env::var("TRANCHE_DEV_USER").ok())
             .ok_or_else(unauthorized)?
             .to_lowercase();
-        let display = header_str(parts, "Remote-Name").and_then(|d| db::clean_display(&d)).unwrap_or_else(|| user.clone());
-        let groups: Vec<String> = header_str(parts, "Remote-Groups").map(|g| g.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
+        let display = remote("Remote-Name").and_then(|d| db::clean_display(&d)).unwrap_or_else(|| user.clone());
+        let groups: Vec<String> = remote("Remote-Groups").map(|g| g.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
         // Rôle d'après les groupes du mandataire (la source de vérité dans ce mode).
         let role = if groups.contains(&state.auth.admin_group) || std::env::var("TRANCHE_DEV_USER").is_ok() {
             "admin"
@@ -151,6 +198,21 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// L'application entière : API, pages, couvertures et fichiers de `web`, avec les gardes et les en-têtes de sécurité.
+pub fn app(state: AppState, web: std::path::PathBuf) -> Router {
+    use tower_http::services::ServeDir;
+    let covers = state.resolver.covers_dir.clone();
+    router(state.clone())
+        .nest_service("/covers", ServeDir::new(covers))
+        .fallback_service(ServeDir::new(web))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), guard_media))
+        // Avant la garde des couvertures : elle doit voir le cookie sous son nouveau nom.
+        .layer(axum::middleware::from_fn_with_state(state, upgrade_cookie))
+        .layer(axum::middleware::from_fn(crate::headers::security))
+        // gzip : la synchro complète (2 Mo de JSON) en pèse dix fois moins ; les images ne sont pas recompressées.
+        .layer(tower_http::compression::CompressionLayer::new())
+}
+
 /// Modes local et oidc : les couvertures (/covers, /vignettes) demandent une session, comme le reste du catalogue.
 /// En mode proxy, Authelia protège déjà tout.
 pub async fn guard_media(State(st): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -158,12 +220,43 @@ pub async fn guard_media(State(st): State<AppState>, req: axum::extract::Request
     if st.auth.mode == auth::Mode::Proxy || !(path.starts_with("/covers/") || path.starts_with("/vignettes/")) {
         return next.run(req).await;
     }
-    let token = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).and_then(auth::cookie_value);
-    let ok = match token {
+    let ok = match st.auth.session_token(req.headers()) {
         Some(t) => resolve::with_db(&st.db, move |c| auth::session_user(c, &t)).await.ok().flatten().is_some(),
         None => false,
     };
     if ok { next.run(req).await } else { StatusCode::UNAUTHORIZED.into_response() }
+}
+
+/// Passage au cookie `__Host-tranche_session` (HTTPS, modes local et oidc) : une requête qui n'a que l'ancien cookie
+/// d'une session ouverte avant ce changement est acceptée une fois (auth::accept_legacy_cookie). Le jeton est
+/// présenté à la suite sous le nouveau nom, et la réponse pose le nouveau cookie et efface l'ancien : pas de
+/// reconnexion. Un ancien cookie refusé est seulement effacé.
+pub async fn upgrade_cookie(State(st): State<AppState>, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let Some(clear) = st.auth.legacy_cookie_clear().filter(|_| st.auth.mode != auth::Mode::Proxy) else { return next.run(req).await };
+    let Some(old) = auth::cookie(req.headers(), auth::COOKIE) else { return next.run(req).await };
+    let mut set = Vec::new();
+    if st.auth.session_token(req.headers()).is_none() {
+        let t = old.clone();
+        if let Ok(Some(left_ms)) = resolve::with_db(&st.db, move |c| auth::accept_legacy_cookie(c, &t)).await
+            && let Ok(v) = axum::http::HeaderValue::from_str(&format!("{}={old}", auth::HOST_COOKIE))
+        {
+            req.headers_mut().append(header::COOKIE, v);
+            set.push(st.auth.session_cookie(Some(&old), left_ms / 1000));
+        }
+    }
+    set.push(clear);
+    let mut res = next.run(req).await;
+    // La réponse pose déjà la session (connexion, déconnexion) : elle prime.
+    let host = format!("{}=", auth::HOST_COOKIE);
+    if res.headers().get_all(header::SET_COOKIE).iter().any(|v| v.as_bytes().starts_with(host.as_bytes())) {
+        set.retain(|c| !c.starts_with(&host));
+    }
+    for c in set {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&c) {
+            res.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    res
 }
 
 /// Miniature d'une couverture (cartes, listes) ; la couverture entière reste sous /covers/.
@@ -285,8 +378,8 @@ async fn ops(auth: Auth, State(st): State<AppState>, Json(body): Json<OpsBody>) 
         results.push(match res {
             Ok(v) => json!({ "op_id": op_id, "ok": true, "result": v }),
             Err(e) => {
-                tracing::warn!("opération {op_id} refusée : {e:#}");
-                json!({ "op_id": op_id, "ok": false, "error": format!("{e:#}") })
+                tracing::warn!("opération {op_id} refusée : {}", describe(&e, true));
+                json!({ "op_id": op_id, "ok": false, "error": describe(&e, false) })
             }
         });
     }
@@ -404,7 +497,7 @@ fn edition_for(c: &Connection, isbn13: &str, op: &Value) -> Result<String> {
     }
     let id = db::new_id();
     let now = db::now_ms();
-    let title = op["edition"]["title"].as_str().map(str::to_string).unwrap_or_else(|| if isbn::normalize(isbn13).is_some() { format!("ISBN {isbn13} (à compléter)") } else { format!("Code-barre {isbn13} (à compléter)") });
+    let title = op["edition"]["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| if isbn::normalize(isbn13).is_some() { format!("ISBN {isbn13} (à compléter)") } else { format!("Code-barre {isbn13} (à compléter)") });
     c.execute(
         "INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
         rusqlite::params![id, isbn13, title, now],
@@ -421,8 +514,13 @@ fn add_copy(c: &Connection, op: &Value, isbn13: Option<&str>, user: &str) -> Res
         (None, Some(e)) => e.to_string(),
         (None, None) => bail!("ni ISBN ni édition"),
     };
-    if op["edition"].is_object() {
-        apply_edition_fields(c, &edition_id, &op["edition"])?;
+    if let Some(fields) = op["edition"].as_object() {
+        // Fiche d'ajout : un titre fait d'espaces n'efface pas celui de la fiche, et ne fait pas refuser l'ajout.
+        let mut fields = fields.clone();
+        if fields.get("title").and_then(Value::as_str).is_some_and(|t| t.trim().is_empty()) {
+            fields.remove("title");
+        }
+        apply_edition_fields(c, &edition_id, &Value::Object(fields))?;
     }
     // Un deuxième exemplaire de la même édition CHEZ LA MÊME PERSONNE est un doublon ; celui d'un autre membre
     // du foyer est son exemplaire à lui.
@@ -871,6 +969,7 @@ fn apply_edition_fields(c: &Connection, edition_id: &str, fields: &Value) -> Res
     for f in EDITABLE {
         // Absent : rien ; null explicite : champ vidé à la main (sauf le titre et le type, toujours requis).
         let Some(v) = fields.get(*f) else { continue };
+        let v = &checked_field(f, v)?;
         let sql = format!("UPDATE edition SET {f} = ?2, updated_at = ?3 WHERE id = ?1");
         match v {
             Value::Null if !matches!(*f, "title" | "book_type") => c.execute(&sql, rusqlite::params![edition_id, rusqlite::types::Null, now])?,
@@ -894,6 +993,53 @@ fn apply_edition_fields(c: &Connection, edition_id: &str, fields: &Value) -> Res
         resolve::attach_series(c, edition_id, &s)?;
     }
     Ok(())
+}
+
+/// Bornes d'une saisie à la main (« Corriger la fiche », fiche d'ajout) ; l'appli applique les mêmes.
+const TEXT_MAX: usize = 300;
+const PAGES_MAX: i64 = 5000;
+const PRICE_MAX_CENTS: i64 = 500_000;
+
+/// Valeur saisie vérifiée et nettoyée : texte sans espaces autour (vide → null), titre jamais vide, année de
+/// parution lisible, pages et prix dans des bornes plausibles. Sinon un refus (400) qui dit quoi corriger.
+fn checked_field(f: &str, v: &Value) -> Result<Value> {
+    let refuse = |msg: &str| Err(auth::refused(msg));
+    match (f, v) {
+        (_, Value::Null) => Ok(Value::Null),
+        ("title" | "subtitle" | "publisher" | "published" | "language" | "book_type", Value::String(s)) => {
+            let s = s.trim();
+            if s.chars().count() > TEXT_MAX {
+                return refuse("texte trop long (300 caractères au plus)");
+            }
+            match f {
+                "title" if s.is_empty() => refuse("le titre ne peut pas être vide"),
+                "published" if !s.is_empty() && !is_year_date(s) => refuse("parution : une année (2004), ou une date (2004-03-15)"),
+                _ if s.is_empty() => Ok(Value::Null),
+                _ => Ok(Value::String(s.to_string())),
+            }
+        }
+        ("pages", Value::Number(n)) => match n.as_i64() {
+            Some(p) if (1..=PAGES_MAX).contains(&p) => Ok(v.clone()),
+            _ => refuse("nombre de pages : un entier entre 1 et 5 000"),
+        },
+        ("price_cents", Value::Number(n)) => match n.as_i64() {
+            Some(p) if (0..=PRICE_MAX_CENTS).contains(&p) => Ok(v.clone()),
+            _ => refuse("prix éditeur : entre 0 et 5 000 €"),
+        },
+        _ => refuse(&format!("valeur invalide pour {f}")),
+    }
+}
+
+/// « 2004 », « 2004-03 » ou « 2004-03-15 ».
+fn is_year_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    match b.len() {
+        4 => digits(0..4),
+        7 => digits(0..4) && b[4] == b'-' && digits(5..7),
+        10 => digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10),
+        _ => false,
+    }
 }
 
 fn update_edition(c: &Connection, op: &Value) -> Result<Value> {
@@ -1290,8 +1436,7 @@ const FLASH_COOKIE: &str = "tranche_msg";
 
 fn flash_of(headers: &axum::http::HeaderMap) -> Option<String> {
     use base64::Engine;
-    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
-    let v = cookies.split(';').map(str::trim).find_map(|kv| kv.strip_prefix(&format!("{FLASH_COOKIE}=")))?;
+    let v = auth::cookie(headers, FLASH_COOKIE)?;
     String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(v).ok()?).ok().filter(|m| !m.is_empty() && m.len() < 400)
 }
 
@@ -1310,8 +1455,7 @@ fn flash_cookie(token: &str, msg: Option<&str>, secure: bool) -> String {
 /// Donneur d'une page d'envies : cookie « prénom (base64) . clé ».
 fn giver_of(headers: &axum::http::HeaderMap) -> Option<share::Giver> {
     use base64::Engine;
-    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
-    let v = cookies.split(';').map(str::trim).find_map(|kv| kv.strip_prefix(&format!("{GIVER_COOKIE}=")))?;
+    let v = auth::cookie(headers, GIVER_COOKIE)?;
     let (name, key) = v.split_once('.')?;
     let name = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(name).ok()?).ok()?;
     (!name.is_empty() && key.len() >= 16).then(|| share::Giver { name, key: key.to_string() })
@@ -1330,8 +1474,15 @@ fn giver_cookie(g: Option<&share::Giver>, secure: bool) -> String {
     }
 }
 
+/// Personne connectée à Tranche dans ce navigateur, sur une page partagée : le cookie de session est envoyé à
+/// `/partage/…` aussi (Path=/). Sert à cacher à la personne qui reçoit les réservations de ses envies.
+async fn share_viewer(st: &AppState, headers: &axum::http::HeaderMap) -> Option<String> {
+    let token = st.auth.session_token(headers)?;
+    resolve::with_db(&st.db, move |c| auth::session_user(c, &token)).await.ok().flatten().map(|(user, _)| user)
+}
+
 /// Formulaires de la page des envies (prénom, « Je l'offre », annuler, vérifier un livre). Sans compte : le lien
-/// fait foi, comme pour la lecture.
+/// fait foi, comme pour la lecture ; mais la personne qui reçoit, connectée, ne peut ni réserver ni annuler.
 async fn share_post(
     State(st): State<AppState>,
     Path(token): Path<String>,
@@ -1339,11 +1490,10 @@ async fn share_post(
     axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
 ) -> Response {
     let giver = giver_of(&headers);
+    let viewer = share_viewer(&st, &headers).await;
     let back = format!("/partage/{token}");
     let t = token.clone();
-    let g = giver.clone();
-    let res = resolve::with_db(&st.db, move |c| share::act(c, &t, &form, g.as_ref())).await;
-    let _ = giver;
+    let res = resolve::with_db(&st.db, move |c| share::act(c, &t, &form, giver.as_ref(), viewer.as_deref())).await;
     let secure = st.auth.cookie_secure;
     // Toujours une redirection vers la page (recharger ne renvoie pas le formulaire) ; le message suit en cookie.
     let redirect = |cookie: String| (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, back.clone())]).into_response();
@@ -1356,14 +1506,24 @@ async fn share_post(
     }
 }
 
-/// Page partagée : pas d'`Auth` ici, personne n'est connecté. Un lien inconnu ou retiré répond 404.
+/// Page partagée : pas d'`Auth` ici, le visiteur n'a pas forcément de compte. Un lien inconnu ou retiré répond 404.
 async fn share_page(State(st): State<AppState>, Path(token): Path<String>, headers: axum::http::HeaderMap) -> Response {
     let giver = giver_of(&headers);
+    let viewer = share_viewer(&st, &headers).await;
     let flash = flash_of(&headers);
     let clear = flash.as_ref().map(|_| flash_cookie(&token, None, st.auth.cookie_secure));
-    match resolve::with_db(&st.db, move |c| share::page_for(c, &token, giver.as_ref(), flash.as_deref())).await {
+    match resolve::with_db(&st.db, move |c| share::page_for(c, &token, giver.as_ref(), viewer.as_deref(), flash.as_deref())).await {
         Ok(Some((html, _))) => {
-            let mut resp = ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response();
+            let mut resp = (
+                [
+                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::REFERRER_POLICY, "no-referrer"),
+                    (header::CONTENT_SECURITY_POLICY, share::csp()),
+                ],
+                html,
+            )
+                .into_response();
             if let Some(c) = clear.and_then(|c| axum::http::HeaderValue::from_str(&c).ok()) {
                 resp.headers_mut().insert(header::SET_COOKIE, c);
             }
@@ -1466,27 +1626,32 @@ struct PushEndpoint {
     endpoint: String,
 }
 
-async fn push_unsubscribe(_auth: Auth, State(st): State<AppState>, Json(b): Json<PushEndpoint>) -> ApiResult<Json<Value>> {
-    resolve::with_db(&st.db, move |c| push::unsubscribe(c, &b.endpoint)).await?;
+async fn push_unsubscribe(auth: Auth, State(st): State<AppState>, Json(b): Json<PushEndpoint>) -> ApiResult<Json<Value>> {
+    resolve::with_db(&st.db, move |c| push::unsubscribe_own(c, &auth.user, &b.endpoint)).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Notification d'essai vers les appareils abonnés de la personne connectée.
+/// Notification d'essai vers les appareils abonnés de la personne connectée. Un échec n'est compté que par son
+/// nombre : le détail (réseau, réponse du service) reste dans le journal du serveur.
 async fn push_test(auth: Auth, State(st): State<AppState>) -> ApiResult<Json<Value>> {
     let user = auth.user.clone();
     let subs = resolve::with_db(&st.db, move |c| push::subscriptions(c, Some(&user))).await?;
     let payload = json!({ "title": "Tranche", "body": "Les notifications marchent : vous serez prévenu des nouveaux tomes.", "url": "/#/collection", "tag": "essai" });
-    let mut ok = 0;
+    let (mut ok, mut failed) = (0, 0);
     for sub in &subs {
-        match push::send(&st.resolver.http, &st.vapid, sub, &payload).await? {
-            push::Sent::Ok => ok += 1,
-            push::Sent::Gone => {
+        match push::send(&st.resolver.http, &st.vapid, sub, &payload).await {
+            Ok(push::Sent::Ok) => ok += 1,
+            Ok(push::Sent::Gone) => {
                 let e = sub.endpoint.clone();
                 resolve::with_db(&st.db, move |c| push::unsubscribe(c, &e)).await?;
             }
+            Err(e) => {
+                failed += 1;
+                tracing::warn!("essai de notification pour {} : {e:#}", auth.user);
+            }
         }
     }
-    Ok(Json(json!({ "sent": ok, "devices": subs.len() })))
+    Ok(Json(json!({ "sent": ok, "failed": failed, "devices": subs.len() })))
 }
 
 async fn cover_candidates(auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
@@ -1606,6 +1771,24 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// Une erreur réseau ne renvoie ni l'adresse (clé d'API comprise) ni le détail technique au client.
+    #[tokio::test]
+    async fn network_error_hides_url() {
+        let err = reqwest::Client::new().get("http://127.0.0.1:1/books/v1/volumes?q=x&key=CLE-TEST-123").send().await.unwrap_err();
+        assert!(err.to_string().contains("CLE-TEST-123"), "reqwest cite bien l'adresse : le test a un sens");
+        let err = anyhow::Error::from(err).context("recherche Google");
+        let journal = describe(&err, true);
+        assert!(!journal.contains("CLE-TEST-123") && !journal.contains("127.0.0.1"), "{journal}");
+        assert!(journal.starts_with("recherche Google : service en ligne injoignable"), "{journal}");
+        let res = AppError(err).into_response();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = String::from_utf8(axum::body::to_bytes(res.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+        assert!(!body.contains("CLE-TEST-123") && !body.contains("http"), "{body}");
+        assert!(body.contains("service en ligne injoignable"), "{body}");
+        // Les messages de l'appli restent tels quels.
+        assert_eq!(describe(&anyhow!("recherche trop courte"), false), "recherche trop courte");
+    }
+
     #[test]
     fn numbers_list() {
         assert_eq!(parse_numbers("2,4-6").unwrap(), vec!["2", "4", "5", "6"]);
@@ -1670,6 +1853,54 @@ mod tests {
             .query_row("SELECT EXISTS (SELECT 1 FROM series_entry_edition WHERE entry_id = ?1 AND edition_id = ?2 AND deleted_at IS NULL)", [&t1, &ed1], |r| r.get(0))
             .unwrap();
         assert!(!linked_t1);
+    }
+
+    /// Garde-fou du double envoi : l'appli renvoie le même exemplaire (même copy_id) ; le serveur n'en crée qu'un.
+    #[test]
+    fn add_copy_twice_same_id() {
+        let c = base();
+        let ed = edition(&c, Some("9782070612758"), "Le Petit Prince");
+        let op = json!({ "copy_id": "k1", "edition_id": ed, "owner": "alice" });
+        let a = add_copy(&c, &op, None, "alice").unwrap();
+        let b = add_copy(&c, &op, None, "alice").unwrap();
+        assert_eq!(a["status"], "possede");
+        assert_eq!(b["copy_id"], "k1");
+        let n: i64 = c.query_row("SELECT count(*) FROM copy WHERE edition_id = ?1 AND deleted_at IS NULL", [&ed], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// Corriger la fiche : titre fait d'espaces, pages et prix impossibles refusés, sans rien écrire.
+    #[test]
+    fn edition_fields_checked() {
+        let c = base();
+        let ed = edition(&c, Some("9782070612758"), "Le Petit Prince");
+        let get = |c: &Connection| -> (String, Option<i64>, Option<i64>, Option<String>, Option<String>) {
+            c.query_row("SELECT title, pages, price_cents, published, subtitle FROM edition WHERE id = ?1", [&ed], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+        };
+        for bad in [
+            json!({ "title": "   " }),
+            json!({ "title": "x".repeat(301) }),
+            json!({ "pages": -12 }),
+            json!({ "pages": 0 }),
+            json!({ "pages": 12.5 }),
+            json!({ "price_cents": 100_000_000 }),
+            json!({ "price_cents": -1 }),
+            json!({ "published": "deux mille" }),
+            json!({ "title": 12 }),
+        ] {
+            let err = update_edition(&c, &json!({ "edition_id": ed, "edition": bad })).unwrap_err();
+            assert!(err.downcast_ref::<auth::Refused>().is_some(), "{bad} : {err:#}");
+        }
+        assert_eq!(get(&c), ("Le Petit Prince".into(), None, None, None, None), "rien d'écrit");
+        let ok = json!({ "title": "  Le Petit Prince  ", "subtitle": " ", "pages": 96, "price_cents": 1450, "published": "1946" });
+        update_edition(&c, &json!({ "edition_id": ed, "edition": ok })).unwrap();
+        assert_eq!(get(&c), ("Le Petit Prince".into(), Some(96), Some(1450), Some("1946".into()), None));
+        // Fiche d'ajout : un titre vide est ignoré, l'ajout passe.
+        add_copy(&c, &json!({ "copy_id": "k", "edition_id": ed, "edition": { "title": "  ", "book_type": "roman" } }), None, "alice").unwrap();
+        assert_eq!(get(&c).0, "Le Petit Prince");
     }
 
     /// Lu, pas lu, relu : une seule marque par personne et par édition ; celle des autres ne bouge pas.

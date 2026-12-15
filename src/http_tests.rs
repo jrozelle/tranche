@@ -1,0 +1,332 @@
+//! Essais de bout en bout sur un vrai serveur (127.0.0.1, port libre), application assemblée comme en production
+//! (`api::app`) : sessions et mandataire de confiance, connexion OIDC avec un fournisseur simulé, pages partagées,
+//! en-têtes de sécurité.
+
+use crate::{api, auth, db, push, resolve, share};
+use axum::{
+    routing::{get, post},
+    Json, Router,
+};
+use reqwest::{header, Client, Response, StatusCode};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+/// Démarre `app` sur un port libre, avec l'adresse source de chaque connexion (comme `serve`).
+async fn spawn(app: Router) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+    addr
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("tranche-essai-{tag}-{}", db::new_id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Fournisseur OIDC simulé : découverte, jeton, userinfo (l'identité renvoyée se règle à la volée).
+async fn fake_idp(identity: Arc<Mutex<Value>>) -> String {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b = base.clone();
+    let app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let b = b.lock().unwrap().clone();
+                async move { Json(json!({ "authorization_endpoint": format!("{b}/authorize"), "token_endpoint": format!("{b}/token"), "userinfo_endpoint": format!("{b}/userinfo") })) }
+            }),
+        )
+        .route("/token", post(|| async { Json(json!({ "access_token": "jeton-d-acces", "token_type": "Bearer" })) }))
+        .route("/userinfo", get(move || {
+            let v = identity.lock().unwrap().clone();
+            async move { Json(v) }
+        }));
+    let addr = spawn(app).await;
+    *base.lock().unwrap() = format!("http://{addr}");
+    format!("http://{addr}")
+}
+
+struct Server {
+    base: String,
+    db: db::Db,
+    http: Client,
+}
+
+impl Server {
+    /// Tranche en mode oidc, cookies `__Host-`, `trusted` : mandataires de confiance.
+    async fn start(trusted: &str, issuer: &str) -> Self {
+        Self::start_mode(auth::Mode::Oidc, trusted, issuer).await
+    }
+
+    async fn start_mode(mode: auth::Mode, trusted: &str, issuer: &str) -> Self {
+        let dir = temp_dir("serveur");
+        let web = dir.join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "<!DOCTYPE html><title>Tranche</title>").unwrap();
+        let database: db::Db = Arc::new(Mutex::new(db::open(std::path::Path::new(":memory:")).unwrap()));
+        let cfg = auth::Config {
+            mode,
+            oidc: Some(auth::Oidc {
+                issuer: issuer.into(),
+                client_id: "tranche".into(),
+                client_secret: "secret".into(),
+                public_url: "https://tranche.example.org".into(),
+                admin_group: "admins".into(),
+                allowed_groups: vec!["famille".into(), "admins".into()],
+            }),
+            cookie_secure: true,
+            admin_group: "admins".into(),
+            reader_group: "lecteurs".into(),
+            trusted_proxies: auth::Net::parse_list(trusted),
+        };
+        let state = api::AppState {
+            db: database.clone(),
+            resolver: resolve::Resolver { http: Client::new(), covers_dir: dir.join("covers") },
+            vapid: Arc::new(push::Vapid::load_or_create(&dir).unwrap()),
+            auth: Arc::new(cfg),
+            oidc: Default::default(),
+        };
+        let addr = spawn(api::app(state, web)).await;
+        let http = Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        Self { base: format!("http://{addr}"), db: database, http }
+    }
+
+    fn sql<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> T) -> T {
+        f(&self.db.lock().unwrap())
+    }
+
+    async fn get(&self, path: &str, headers: &[(&str, &str)]) -> Response {
+        let mut r = self.http.get(format!("{}{path}", self.base));
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        r.send().await.unwrap()
+    }
+
+    /// Rôle vu par /api/me, ou le statut HTTP en cas de refus.
+    async fn role(&self, headers: &[(&str, &str)]) -> Result<String, StatusCode> {
+        let r = self.get("/api/me", headers).await;
+        if r.status() != StatusCode::OK {
+            return Err(r.status());
+        }
+        Ok(r.json::<Value>().await.unwrap()["role"].as_str().unwrap().to_string())
+    }
+}
+
+fn set_cookies(r: &Response) -> Vec<String> {
+    r.headers().get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).collect()
+}
+
+fn location(r: &Response) -> String {
+    r.headers()[header::LOCATION].to_str().unwrap().to_string()
+}
+
+/// F1 : un admin retiré du groupe admins d'Authelia perd le rôle à la requête suivante, si l'en-tête vient du
+/// mandataire de confiance ; d'ailleurs, l'en-tête ne compte pas.
+#[tokio::test]
+async fn role_follows_trusted_proxy() {
+    let s = Server::start("127.0.0.1/32", "http://127.0.0.1:1").await;
+    let token = s.sql(|c| {
+        db::ensure_user(c, "alice", "Alice", "admin").unwrap();
+        auth::create_session(c, "alice", "essai").unwrap()
+    });
+    let cookie = format!("__Host-tranche_session={token}");
+    let with = |groups: &'static str| [("Cookie", cookie.clone()), ("Remote-User", "alice".to_string()), ("Remote-Groups", groups.to_string())];
+    fn h<'a>(a: &'a [(&'static str, String); 3]) -> Vec<(&'static str, &'a str)> {
+        a.iter().map(|(k, v)| (*k, v.as_str())).collect()
+    }
+    assert_eq!(s.role(&[("Cookie", &cookie)]).await.unwrap(), "admin");
+    assert_eq!(s.role(&h(&with("famille,admins"))).await.unwrap(), "admin");
+    assert_eq!(s.role(&h(&with("famille"))).await.unwrap(), "member", "retirée du groupe admins");
+    let r = s.http.post(format!("{}/api/ops", s.base)).header("Cookie", &cookie).header("X-Requested-With", "x")
+        .header("Remote-User", "alice").header("Remote-Groups", "famille")
+        .json(&json!({ "ops": [{ "op_id": "o1", "kind": "set_role", "name": "alice", "role": "admin" }] })).send().await.unwrap();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["results"][0]["ok"], false, "set_role refusé : {body}");
+    assert_eq!(s.role(&h(&with("famille,admins"))).await.unwrap(), "member", "un en-tête ne redonne pas le rôle");
+    // Le portail voit une autre personne dans ce navigateur : la session est fermée.
+    assert_eq!(s.role(&[("Cookie", &cookie), ("Remote-User", "bob"), ("Remote-Groups", "famille")]).await, Err(StatusCode::UNAUTHORIZED));
+    assert_eq!(s.role(&[("Cookie", &cookie)]).await, Err(StatusCode::UNAUTHORIZED));
+
+    // Même requête, mais le serveur ne fait confiance qu'à une autre adresse (un autre conteneur parle) : ignorée.
+    let s = Server::start("172.21.7.250", "http://127.0.0.1:1").await;
+    let token = s.sql(|c| {
+        db::ensure_user(c, "alice", "Alice", "admin").unwrap();
+        auth::create_session(c, "alice", "essai").unwrap()
+    });
+    let cookie = format!("__Host-tranche_session={token}");
+    assert_eq!(s.role(&[("Cookie", &cookie), ("Remote-User", "alice"), ("Remote-Groups", "famille")]).await.unwrap(), "admin");
+    assert_eq!(s.role(&[("Cookie", &cookie), ("Remote-User", "bob")]).await.unwrap(), "admin");
+}
+
+/// Mode proxy avec TRANCHE_TRUSTED_PROXIES : les en-têtes Remote-* ne comptent que venus du mandataire.
+#[tokio::test]
+async fn proxy_mode_trusts_only_its_proxy() {
+    let headers = [("Remote-User", "alice"), ("Remote-Groups", "famille,admins")];
+    let s = Server::start_mode(auth::Mode::Proxy, "127.0.0.1", "").await;
+    assert_eq!(s.role(&headers).await.unwrap(), "admin");
+    let s = Server::start_mode(auth::Mode::Proxy, "172.21.7.250", "").await;
+    assert_eq!(s.role(&headers).await, Err(StatusCode::UNAUTHORIZED), "en-têtes venus d'une autre adresse");
+}
+
+/// Session de plus de 30 jours : refusée (401, la PWA propose alors de se reconnecter).
+#[tokio::test]
+async fn session_absolute_limit() {
+    let s = Server::start("", "http://127.0.0.1:1").await;
+    let token = s.sql(|c| {
+        db::ensure_user(c, "alice", "Alice", "member").unwrap();
+        auth::create_session(c, "alice", "essai").unwrap()
+    });
+    let cookie = format!("__Host-tranche_session={token}");
+    assert!(s.role(&[("Cookie", &cookie)]).await.is_ok());
+    let expires = || s.sql(|c| c.query_row("SELECT expires_at - created_at FROM session", [], |r| r.get::<_, i64>(0)).unwrap());
+    assert_eq!(expires(), 30 * 86_400_000, "jamais prolongée");
+    s.sql(|c| c.execute("UPDATE session SET created_at = created_at - 31 * 86400000", []).unwrap());
+    let r = s.get("/api/sync?since=0", &[("Cookie", &cookie)]).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(r.json::<Value>().await.unwrap()["login"], "/api/login");
+}
+
+/// V10 et cookie `__Host-` : la connexion OIDC n'aboutit que dans le navigateur qui l'a commencée.
+#[tokio::test]
+async fn oidc_login_bound_to_browser() {
+    let identity = Arc::new(Mutex::new(json!({ "sub": "s-alice", "preferred_username": "alice", "name": "Alice", "groups": ["famille", "admins"] })));
+    let idp = fake_idp(identity.clone()).await;
+    let s = Server::start("127.0.0.1/32", &idp).await;
+    let start = s.get("/login?next=/%23/acheter", &[]).await;
+    assert_eq!(start.status(), StatusCode::FOUND);
+    let url = reqwest::Url::parse(&location(&start)).unwrap();
+    assert!(url.as_str().starts_with(&format!("{idp}/authorize?")));
+    let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
+    let cookies = set_cookies(&start);
+    assert!(cookies.iter().any(|c| c.starts_with(&format!("__Host-tranche_oidc={state};")) && c.contains("HttpOnly") && c.contains("Secure")), "{cookies:?}");
+    let callback = format!("/auth/callback?code=code-1&state={state}");
+
+    // CSRF de connexion : le code et l'état ouverts dans un autre navigateur (sans le cookie, ou avec un autre état).
+    for jar in [vec![], vec![("Cookie", "__Host-tranche_oidc=un-autre-etat")]] {
+        let r = s.get(&callback, &jar).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(set_cookies(&r).iter().all(|c| !c.starts_with("__Host-tranche_session=")), "pas de session");
+        assert!(r.text().await.unwrap().contains("Connexion expirée"));
+    }
+    assert_eq!(s.sql(|c| c.query_row("SELECT count(*) FROM session", [], |r| r.get::<_, i64>(0)).unwrap()), 0);
+
+    // Le portail de confiance connaît quelqu'un d'autre dans ce navigateur : refusé, plutôt qu'une session aussitôt fermée.
+    let oidc_cookie = format!("__Host-tranche_oidc={state}");
+    let r = s.get(&callback, &[("Cookie", &oidc_cookie), ("Remote-User", "bob"), ("Remote-Groups", "famille")]).await;
+    assert!(r.text().await.unwrap().contains("le portail vous connaît comme « bob »"));
+
+    // Le bon navigateur.
+    let start = s.get("/login", &[]).await;
+    let state = reqwest::Url::parse(&location(&start)).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
+    let oidc_cookie = format!("__Host-tranche_oidc={state}");
+    let r = s.get(&format!("/auth/callback?code=code-2&state={state}"), &[("Cookie", &oidc_cookie), ("Remote-User", "alice"), ("Remote-Groups", "famille,admins")]).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let cookies = set_cookies(&r);
+    let session = cookies.iter().find(|c| c.starts_with("__Host-tranche_session=")).expect("session posée");
+    assert!(session.contains("; Path=/;") && session.contains("HttpOnly") && session.contains("SameSite=Lax") && session.contains("Secure"), "{session}");
+    assert!(session.contains(&format!("Max-Age={}", 30 * 86_400)) && !session.contains("Domain"), "{session}");
+    assert!(cookies.iter().any(|c| c.starts_with("__Host-tranche_oidc=;") && c.contains("Max-Age=0")), "état effacé : {cookies:?}");
+    assert!(cookies.iter().any(|c| c.starts_with("tranche_session=;") && c.contains("Max-Age=0")), "ancien nom effacé : {cookies:?}");
+    let token = session.trim_start_matches("__Host-tranche_session=").split(';').next().unwrap();
+    assert_eq!(s.role(&[("Cookie", &format!("__Host-tranche_session={token}"))]).await.unwrap(), "admin");
+    // L'état a servi : rejouer le retour ne rouvre rien.
+    let r = s.get(&format!("/auth/callback?code=code-2&state={state}"), &[("Cookie", &oidc_cookie)]).await;
+    assert!(r.text().await.unwrap().contains("Connexion expirée"));
+}
+
+/// Cookie de session renommé : l'ancien est accepté une fois, puis remplacé ; pas de reconnexion.
+#[tokio::test]
+async fn legacy_cookie_replaced() {
+    let s = Server::start("", "http://127.0.0.1:1").await;
+    let token = s.sql(|c| {
+        db::ensure_user(c, "alice", "Alice", "member").unwrap();
+        let t = auth::create_session(c, "alice", "essai").unwrap();
+        c.execute("UPDATE session SET legacy_cookie_until = expires_at", []).unwrap(); // session d'avant la migration
+        t
+    });
+    let old = format!("tranche_session={token}");
+    let r = s.get("/api/me", &[("Cookie", &old)]).await;
+    assert_eq!(r.status(), StatusCode::OK, "ancien cookie accepté");
+    let cookies = set_cookies(&r);
+    assert!(cookies.iter().any(|c| c.starts_with(&format!("__Host-tranche_session={token};")) && c.contains("Secure")), "{cookies:?}");
+    assert!(cookies.iter().any(|c| c.starts_with("tranche_session=;") && c.contains("Max-Age=0")), "{cookies:?}");
+    // Grâce pour les requêtes parties en même temps (vignettes…), puis plus rien.
+    assert_eq!(s.get("/api/me", &[("Cookie", &old)]).await.status(), StatusCode::OK);
+    s.sql(|c| c.execute("UPDATE session SET legacy_cookie_until = 1", []).unwrap());
+    let r = s.get("/api/me", &[("Cookie", &old)]).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "ancien cookie déjà remplacé");
+    assert!(set_cookies(&r).iter().any(|c| c.starts_with("tranche_session=;")));
+    assert_eq!(s.get("/api/me", &[("Cookie", &format!("__Host-tranche_session={token}"))]).await.status(), StatusCode::OK);
+    // Une session ouverte après le changement n'a jamais d'ancien cookie.
+    let fresh = s.sql(|c| auth::create_session(c, "alice", "essai").unwrap());
+    assert_eq!(s.get("/api/me", &[("Cookie", &format!("tranche_session={fresh}"))]).await.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// F2 de bout en bout : connectée dans son navigateur, la personne qui reçoit ne voit pas qui offre, et ne peut pas
+/// réserver ni annuler ; un donneur, lui, voit la réservation.
+#[tokio::test]
+async fn recipient_on_share_page() {
+    let s = Server::start("", "http://127.0.0.1:1").await;
+    let (token, link, ed) = s.sql(|c| {
+        db::ensure_user(c, "alice", "Alice", "member").unwrap();
+        let ed = db::new_id();
+        c.execute("INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, '9782800117911', 'Un livre', 0, 0)", [&ed]).unwrap();
+        c.execute("INSERT INTO wish (id, user, edition_id, created_at, updated_at) VALUES ('w', 'alice', ?1, 1, 1)", [&ed]).unwrap();
+        c.execute("INSERT INTO gift (id, recipient, edition_id, giver, giver_key, created_at) VALUES ('g', 'alice', ?1, 'Mamie', 'cle-de-mamie-0123456789', 1)", [&ed]).unwrap();
+        (auth::create_session(c, "alice", "essai").unwrap(), share::create(c, "envies", "alice", "alice").unwrap(), ed)
+    });
+    let page = format!("/partage/{link}");
+    // Un prénom quelconque, donné par Alice (POST a=giver) : le cookie du donneur.
+    let session = format!("__Host-tranche_session={token}");
+    let r = s.http.post(format!("{}{page}", s.base)).header("Cookie", &session).form(&[("a", "giver"), ("name", "X")]).send().await.unwrap();
+    let giver = set_cookies(&r).into_iter().find(|c| c.starts_with("tranche_don=")).unwrap();
+    let giver = giver.split(';').next().unwrap().to_string();
+    let both = format!("{session}; {giver}");
+    let html = s.get(&page, &[("Cookie", &both)]).await.text().await.unwrap();
+    assert!(!html.contains("Réservé") && !html.contains("Mamie") && !html.contains("Je l’offre"), "{html}");
+    for a in ["offer", "cancel"] {
+        let r = s.http.post(format!("{}{page}", s.base)).header("Cookie", &both).form(&[("a", a), ("who", "alice"), ("ed", ed.as_str())]).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    }
+    let gifts = s.sql(|c| c.query_row("SELECT count(*), max(cancelled_at) FROM gift", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))).unwrap());
+    assert_eq!(gifts, (1, None), "ni nouvelle réservation ni annulation");
+    // Le même cookie de donneur, sans la session d'Alice : la réservation se voit (lien qui fait foi).
+    let html = s.get(&page, &[("Cookie", &giver)]).await.text().await.unwrap();
+    assert!(html.contains("Réservé par Mamie"));
+}
+
+/// V3 : CSP et en-têtes associés, partout ; les pages du serveur n'autorisent que leur propre style.
+#[tokio::test]
+async fn security_headers() {
+    let s = Server::start("", "http://127.0.0.1:1").await;
+    let link = s.sql(|c| {
+        db::declare_user(c, "alice", "Alice").unwrap();
+        share::create(c, "envies", "alice", "alice").unwrap()
+    });
+    for path in ["/", "/index.html", "/api/me", "/vignettes/x.jpg"] {
+        let r = s.get(path, &[]).await;
+        let csp = r.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("frame-ancestors 'none'") && csp.contains("script-src 'self' 'wasm-unsafe-eval';") && csp.contains("object-src 'none'"), "{path} : {csp}");
+        assert!(!csp.contains("'unsafe-eval'") && !csp.contains("script-src 'self' 'unsafe-inline'") && !csp.contains("style-src 'self' 'unsafe-inline'"), "{csp}");
+        assert_eq!(r.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert!(r.headers().contains_key("permissions-policy") && r.headers().contains_key(header::REFERRER_POLICY));
+    }
+    // Page partagée : sa CSP autorise exactement son style (empreinte), aucun script.
+    let r = s.get(&format!("/partage/{link}"), &[]).await;
+    let csp = r.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
+    assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
+    let html = r.text().await.unwrap();
+    let css = &html[html.find("<style>").unwrap() + 7..html.find("</style>").unwrap()];
+    assert_eq!(csp, crate::headers::page_csp(css));
+    assert!(csp.starts_with("default-src 'none'; style-src 'sha256-") && csp.contains("frame-ancestors 'none'") && !csp.contains("script-src"), "{csp}");
+    // Page de connexion (ici : fournisseur injoignable) : de même.
+    let r = s.get("/login", &[]).await;
+    let csp = r.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
+    let html = r.text().await.unwrap();
+    let css = &html[html.find("<style>").unwrap() + 7..html.find("</style>").unwrap()];
+    assert_eq!(csp, crate::headers::page_csp(css));
+}

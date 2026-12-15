@@ -102,7 +102,33 @@ pub enum Sent {
     Gone,
 }
 
+/// Services de push des navigateurs, seules adresses que le serveur contacte : Chrome et ses dérivés (FCM,
+/// `fcm.googleapis.com/fcm/send/…` ou `/wp/…`), Firefox (Mozilla autopush), Safari macOS et iOS (`web.push.apple.com` ;
+/// Apple demande d'autoriser `*.push.apple.com`), Edge (WNS, `wns2-….notify.windows.com`).
+const PUSH_HOSTS: &[&str] = &["fcm.googleapis.com", "updates.push.services.mozilla.com"];
+const PUSH_HOST_SUFFIXES: &[&str] = &[".push.apple.com", ".notify.windows.com"];
+
+/// Adresse d'abonnement acceptable : https, port par défaut, sans identifiants, sur un service de push connu
+/// (jamais une IP littérale). Sans cela, n'importe quel compte ferait contacter au serveur l'adresse de son choix.
+pub fn endpoint_allowed(endpoint: &str) -> bool {
+    if endpoint.len() > 2048 {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(endpoint) else { return false };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() || url.port().is_some_and(|p| p != 443) {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false };
+    if host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    PUSH_HOSTS.contains(&host.as_str()) || PUSH_HOST_SUFFIXES.iter().any(|s| host.ends_with(s) && host.len() > s.len())
+}
+
 pub async fn send(http: &reqwest::Client, vapid: &Vapid, sub: &Subscription, payload: &Value) -> Result<Sent> {
+    // Garde-fou pour les abonnements enregistrés avant la liste des services connus.
+    anyhow::ensure!(endpoint_allowed(&sub.endpoint), "adresse de push hors des services connus");
     let body = encrypt(&serde_json::to_vec(payload)?, &sub.p256dh, &sub.auth)?;
     let res = http
         .post(&sub.endpoint)
@@ -113,7 +139,9 @@ pub async fn send(http: &reqwest::Client, vapid: &Vapid, sub: &Subscription, pay
         .header("Urgency", "normal")
         .body(body)
         .send()
-        .await?;
+        .await
+        // L'adresse est le jeton de l'abonnement : ni dans les journaux, ni ailleurs.
+        .map_err(|e| e.without_url())?;
     match res.status().as_u16() {
         200..=299 => Ok(Sent::Ok),
         404 | 410 => Ok(Sent::Gone),
@@ -143,7 +171,9 @@ pub fn subscriptions(c: &Connection, user: Option<&str>) -> Result<Vec<Subscript
 }
 
 pub fn subscribe(c: &Connection, user: &str, endpoint: &str, p256dh: &str, auth: &str, origin: &str) -> Result<()> {
-    anyhow::ensure!(endpoint.starts_with("https://"), "adresse de push invalide");
+    if !endpoint_allowed(endpoint) {
+        return Err(crate::auth::refused("adresse de push refusée : seuls les services de notification des navigateurs sont acceptés"));
+    }
     // La clé doit être un vrai point P-256 : un abonnement inutilisable serait refusé à chaque envoi.
     PublicKey::from_sec1_bytes(&B64.decode(p256dh.trim_end_matches('='))?).context("clé p256dh invalide")?;
     anyhow::ensure!(B64.decode(auth.trim_end_matches('='))?.len() == 16, "secret auth invalide");
@@ -159,6 +189,15 @@ pub fn subscribe(c: &Connection, user: &str, endpoint: &str, p256dh: &str, auth:
 
 pub fn unsubscribe(c: &Connection, endpoint: &str) -> Result<()> {
     c.execute("UPDATE push_sub SET deleted_at = ?2, updated_at = ?2 WHERE endpoint = ?1 AND deleted_at IS NULL", rusqlite::params![endpoint, db::now_ms()])?;
+    Ok(())
+}
+
+/// Désabonnement demandé par une personne : seulement ses propres appareils.
+pub fn unsubscribe_own(c: &Connection, user: &str, endpoint: &str) -> Result<()> {
+    c.execute(
+        "UPDATE push_sub SET deleted_at = ?3, updated_at = ?3 WHERE endpoint = ?1 AND user = ?2 AND deleted_at IS NULL",
+        rusqlite::params![endpoint, user, db::now_ms()],
+    )?;
     Ok(())
 }
 
@@ -325,6 +364,77 @@ mod tests {
         let t3 = db::ensure_entry(&c, &s, Some("3"), None, false).unwrap();
         c.execute("UPDATE series_entry SET published = '2999-01-01', discovered_at = ?2 WHERE id = ?1", rusqlite::params![t3, db::now_ms()]).unwrap();
         assert!(due(&c).unwrap().is_empty());
+    }
+
+    /// Seuls les services de push des navigateurs : jamais une adresse choisie par l'utilisateur (SSRF).
+    #[test]
+    fn endpoint_only_browser_push_services() {
+        for ok in [
+            "https://fcm.googleapis.com/fcm/send/dGVzdA:APA91bH",
+            "https://fcm.googleapis.com/wp/dGVzdA",
+            "https://updates.push.services.mozilla.com/wpush/v2/gAAAAABk",
+            "https://web.push.apple.com/QGxN9c0bUjFOsWmrZoUIfx3e",
+            "https://WEB.push.apple.com:443/abc",
+            "https://wns2-par02p.notify.windows.com/w/?token=BQYAAAB",
+        ] {
+            assert!(endpoint_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "http://fcm.googleapis.com/fcm/send/x",
+            "https://127.0.0.1/x",
+            "https://[::1]/x",
+            "https://0x7f.1/x",
+            "https://localhost/x",
+            "https://tranche.lan/x",
+            "https://fcm.googleapis.com:8443/x",
+            "https://user:pw@fcm.googleapis.com/x",
+            "https://fcm.googleapis.com.evil.example/x",
+            "https://fcm.googleapis.com@evil.example/x",
+            "https://evil.example#@fcm.googleapis.com/x",
+            "https://evilpush.apple.com/x",
+            "https://push.apple.com.evil.example/x",
+            "https://notify.windows.com/x",
+            "https://googleapis.com/x",
+            "ftp://web.push.apple.com/x",
+            "pas une adresse",
+        ] {
+            assert!(!endpoint_allowed(bad), "{bad}");
+        }
+    }
+
+    /// L'abonnement refuse une adresse inconnue (400, pas d'écriture), et chacun ne retire que ses appareils.
+    #[test]
+    fn subscribe_refuses_unknown_endpoint() {
+        let c = db::open(Path::new(":memory:")).unwrap();
+        let key = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+        let auth = "BTBZMqHH6r4Tts7J_aSIgg";
+        let err = subscribe(&c, "alice", "https://127.0.0.1:18099/", key, auth, "https://t.example").unwrap_err();
+        assert!(err.downcast_ref::<crate::auth::Refused>().is_some(), "refus attendu, pas une erreur du serveur");
+        assert!(subscriptions(&c, None).unwrap().is_empty());
+        let ep = "https://web.push.apple.com/abc";
+        subscribe(&c, "alice", ep, key, auth, "https://t.example").unwrap();
+        unsubscribe_own(&c, "bob", ep).unwrap();
+        assert_eq!(subscriptions(&c, Some("alice")).unwrap().len(), 1, "bob ne désabonne pas alice");
+        unsubscribe_own(&c, "alice", ep).unwrap();
+        assert!(subscriptions(&c, Some("alice")).unwrap().is_empty());
+    }
+
+    /// Un abonnement ancien hors liste n'est jamais contacté.
+    #[tokio::test]
+    async fn send_refuses_unknown_endpoint() {
+        let dir = std::env::temp_dir().join(format!("tranche-vapid-{}", db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = Vapid::load_or_create(&dir).unwrap();
+        let sub = Subscription {
+            user: "alice".into(),
+            endpoint: "https://127.0.0.1:9/".into(),
+            p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4".into(),
+            auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
+            origin: "https://t.example".into(),
+        };
+        let err = send(&reqwest::Client::new(), &v, &sub, &json!({})).await.err().unwrap();
+        assert!(format!("{err:#}").contains("services connus"), "{err:#}");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// Le jeton VAPID se vérifie avec la clé publique annoncée.

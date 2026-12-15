@@ -53,12 +53,29 @@ pub async fn google_search(http: &reqwest::Client, q: &str) -> Result<Vec<(Strin
 }
 
 async fn google_query(http: &reqwest::Client, params: &[(&str, String)]) -> Result<Value> {
-    let mut req = http.get("https://www.googleapis.com/books/v1/volumes").timeout(SOURCE_TIMEOUT).query(params);
     // Une variable vide (compose : `${TRANCHE_GOOGLE_KEY:-}`) n'est pas une clé : Google la refuse.
-    if let Some(key) = std::env::var("TRANCHE_GOOGLE_KEY").ok().filter(|k| !k.trim().is_empty()) {
-        req = req.query(&[("key", key)]);
+    let key = std::env::var("TRANCHE_GOOGLE_KEY").ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    // Les erreurs de reqwest citent l'adresse appelée : on la retire avant qu'elles partent au journal ou au client.
+    let res = google_request(http, params, key.as_deref()).send().await.map_err(|e| e.without_url())?;
+    let res = res.error_for_status().map_err(|e| e.without_url())?;
+    Ok(res.json().await.map_err(|e| e.without_url())?)
+}
+
+/// Requête Google Books. La clé part dans l'en-tête X-Goog-Api-Key, jamais dans l'adresse : une adresse finit
+/// dans les messages d'erreur et les journaux.
+fn google_request(http: &reqwest::Client, params: &[(&str, String)], key: Option<&str>) -> reqwest::RequestBuilder {
+    let req = http.get("https://www.googleapis.com/books/v1/volumes").timeout(SOURCE_TIMEOUT).query(params);
+    match key.map(reqwest::header::HeaderValue::from_str) {
+        Some(Ok(mut v)) => {
+            v.set_sensitive(true);
+            req.header("X-Goog-Api-Key", v)
+        }
+        Some(Err(_)) => {
+            tracing::warn!("TRANCHE_GOOGLE_KEY contient des caractères interdits : ignorée");
+            req
+        }
+        None => req,
     }
-    Ok(req.send().await?.error_for_status()?.json().await?)
 }
 
 fn google_partial(item: &Value) -> Partial {
@@ -112,4 +129,21 @@ pub async fn open_library(http: &reqwest::Client, isbn13: &str) -> Result<Option
         cover_url,
         ..Default::default()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La clé Google ne figure jamais dans l'adresse (qui finit dans les erreurs et les journaux).
+    #[test]
+    fn google_key_in_header_not_url() {
+        let http = reqwest::Client::new();
+        let req = google_request(&http, &[("q", "isbn:9782070612758".into())], Some("CLE-TEST-123")).build().unwrap();
+        assert!(!req.url().as_str().contains("CLE-TEST-123"), "{}", req.url());
+        assert!(!req.url().query().unwrap_or_default().contains("key="));
+        assert_eq!(req.headers()["x-goog-api-key"], "CLE-TEST-123");
+        let req = google_request(&http, &[("q", "x".into())], None).build().unwrap();
+        assert!(req.headers().get("x-goog-api-key").is_none());
+    }
 }

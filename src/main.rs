@@ -4,6 +4,9 @@ mod api;
 mod auth;
 mod bnf;
 mod db;
+mod headers;
+#[cfg(test)]
+mod http_tests;
 mod import;
 mod isbn;
 mod libraires;
@@ -41,7 +44,8 @@ Les comptes viennent d'Authelia : chacun est créé à sa première visite (en-t
 Remote-Groups ; le groupe « admins » donne le rôle d'administrateur).
 
 Variables : TRANCHE_DATA (défaut ./data), TRANCHE_WEB (défaut ./web), TRANCHE_GOOGLE_KEY (facultative),
-TRANCHE_DEV_USER (développement local sans Authelia : tout visiteur est cet utilisateur).";
+TRANCHE_DEV_USER (développement local sans Authelia : tout visiteur est cet utilisateur), TRANCHE_AUTH et les
+suivantes (voir le README), dont TRANCHE_TRUSTED_PROXIES (adresse de Traefik : seuls ses en-têtes Remote-* comptent).";
 
 fn data_dir() -> PathBuf {
     std::env::var_os("TRANCHE_DATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("data"))
@@ -231,9 +235,7 @@ async fn with_db_types(db: &db::Db) -> Result<Vec<String>> {
 }
 
 async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
-    use tower_http::services::ServeDir;
     let web = std::env::var_os("TRANCHE_WEB").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("web"));
-    let covers = resolver.covers_dir.clone();
     // Couvertures au compte-gouttes (TRANCHE_COVER_PACE secondes entre deux appels, 30 par défaut ; 0 désactive).
     let pace: u64 = std::env::var("TRANCHE_COVER_PACE").ok().and_then(|p| p.parse().ok()).unwrap_or(30);
     if pace > 0 {
@@ -322,17 +324,18 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
     }
     let auth_cfg = std::sync::Arc::new(auth::Config::from_env()?);
     tracing::info!("connexion : mode {}", auth_cfg.mode_name());
+    match (&auth_cfg.mode, auth_cfg.trusted_proxies.is_empty()) {
+        (auth::Mode::Oidc, true) => tracing::info!("rôle relu à la connexion seulement : TRANCHE_TRUSTED_PROXIES (adresse de Traefik) le fait suivre les groupes d'Authelia à chaque requête"),
+        (auth::Mode::Proxy, true) => tracing::warn!("mode proxy sans TRANCHE_TRUSTED_PROXIES : les en-têtes Remote-* sont crus d'où qu'ils viennent"),
+        (_, false) => tracing::info!("mandataires de confiance : {} adresse(s) ou réseau(x)", auth_cfg.trusted_proxies.len()),
+        _ => {}
+    }
     let state = api::AppState { db: database, resolver, vapid, auth: auth_cfg, oidc: Default::default() };
-    let app = api::router(state.clone())
-        .nest_service("/covers", ServeDir::new(covers))
-        .fallback_service(ServeDir::new(web))
-        // gzip : la synchro complète (2 Mo de JSON) en pèse dix fois moins ; les images ne sont pas recompressées.
-        .layer(axum::middleware::from_fn_with_state(state, api::guard_media))
-        .layer(tower_http::compression::CompressionLayer::new())
-        .layer(tower_http::trace::TraceLayer::new_for_http());
+    let app = api::app(state, web).layer(tower_http::trace::TraceLayer::new_for_http());
     let addr = std::env::var("TRANCHE_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("Tranche écoute sur http://{addr}");
-    axum::serve(listener, app).await?;
+    // L'adresse source de chaque connexion (ConnectInfo) dit si la requête vient du mandataire de confiance.
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }

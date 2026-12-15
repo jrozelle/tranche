@@ -2,12 +2,13 @@
 // Tout ici fonctionne sans réseau.
 
 export function normalize(s) {
-  return (s ?? '')
+  // Minuscules d'abord : « Œuvre » et « Cœur » trouvent « oeuvre » et « coeur » (Œ, Æ n'ont pas de décomposition).
+  return String(s ?? '')
+    .toLowerCase()
     .normalize('NFD')
     .replace(/[̀-ͯ]/g, '')
     .replace(/œ/g, 'oe')
     .replace(/æ/g, 'ae')
-    .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 }

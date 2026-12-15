@@ -223,7 +223,8 @@ Un serveur Rust sur le lab sert l'API et une application web installable (PWA). 
 | Synchronisation | Opérations idempotentes envoyées par le téléphone (`op_id`), puis réception des changements depuis un horodatage ; suppressions marquées | Deux utilisateurs, peu de conflits : la dernière écriture gagne |
 | Sources externes | Module par source (BnF, Google Books, Open Library), appelées par le serveur seulement, délai maximal par source | Isole les API externes et leurs quotas |
 | Images | Couvertures copiées sur le serveur, mises en cache par le service worker | Grilles fluides hors ligne |
-| Authentification | Trois modes (`TRANCHE_AUTH`) : `proxy` (forward-auth, en-têtes `Remote-*`), `local` (comptes Argon2id, invitations), `oidc` (code + PKCE, userinfo) ; sessions par cookie (empreinte SHA-256 en base). Rôles admin / member / lecteur | Le lab garde son SSO ; une installation sans fournisseur d'identité a ses propres comptes |
+| Authentification | Trois modes (`TRANCHE_AUTH`) : `proxy` (forward-auth, en-têtes `Remote-*`), `local` (comptes Argon2id, invitations), `oidc` (code + PKCE, userinfo, état lié au navigateur par un cookie) ; sessions par cookie `__Host-` (empreinte SHA-256 en base), 30 jours au plus. En `oidc` derrière le forward-auth, `Remote-Groups` venu de Traefik (adresse de confiance) retire le rôle admin dès la requête suivante. Rôles admin / member / lecteur | Le lab garde son SSO ; une installation sans fournisseur d'identité a ses propres comptes ; un droit retiré dans l'annuaire l'est aussi dans Tranche |
+| En-têtes de sécurité | CSP stricte (scripts du site seulement, WebAssembly du lecteur, aucun cadre), pages du serveur sans script | Une injection de HTML ne peut pas exécuter de script ; Tranche ne s'affiche pas dans le cadre d'un autre site |
 | Déploiement | Une image Docker, un binaire unique qui sert l'API et l'interface | Cohérent avec le lab existant |
 
 **Contraintes de la PWA sur iPhone**
@@ -254,7 +255,7 @@ Tranche tourne dans un conteneur Docker sur le lab et n'est jamais exposé sur I
 | Restauration | Procédure testée : une commande restaure la base et les images dans un conteneur neuf |
 | Supervision | Point `/metrics` au format Prometheus, journaux structurés repris par Alloy vers Loki, un tableau de bord Grafana |
 | Notifications | Rappels de prêt et nouvelles parutions envoyés par Ntfy |
-| Comptes | Authelia (annuaire LLDAP) : accès réservé aux groupes `famille` et `admins` ; Alice administrateur. Tranche fait confiance aux en-têtes d'Authelia, donc aucun port publié |
+| Comptes | Authelia (annuaire LLDAP) : accès réservé aux groupes `famille` et `admins` ; Alice administrateur. Tranche fait confiance aux en-têtes d'Authelia venus de l'adresse de Traefik, donc aucun port publié ; une session dure 30 jours au plus |
 | Mises à jour | Image versionnée, migrations SQL automatiques au démarrage, sauvegarde automatique juste avant chaque migration |
 
 **Installation sur les téléphones**

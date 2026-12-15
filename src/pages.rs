@@ -5,7 +5,7 @@ use crate::api::AppState;
 use crate::{auth, resolve};
 use axum::{
     extract::{Form, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, Extensions, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -21,7 +21,24 @@ fn page(title: &str, body: &str) -> Response {
 <body><main><p class="brand">Tranche</p><h1>{t}</h1>{body}</main></body></html>"##,
         t = esc(title)
     );
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response()
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store"), (header::CONTENT_SECURITY_POLICY, csp())], html)
+        .into_response()
+}
+
+/// Content-Security-Policy de ces pages : aucun script, leur style en ligne seulement.
+fn csp() -> &'static str {
+    static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CSP.get_or_init(|| crate::headers::page_csp(CSS))
+}
+
+/// Ajoute des Set-Cookie à une réponse.
+fn with_cookies(mut res: Response, cookies: impl IntoIterator<Item = String>) -> Response {
+    for c in cookies {
+        if let Ok(v) = HeaderValue::from_str(&c) {
+            res.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    res
 }
 
 const CSS: &str = "
@@ -47,7 +64,7 @@ pub struct LoginQuery {
 pub async fn login_page(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
     let next = auth::safe_next(&q.next);
     // Déjà connecté : pas de formulaire, retour direct.
-    if let Some(token) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).and_then(auth::cookie_value) {
+    if let Some(token) = st.auth.session_token(&headers) {
         if let Ok(Some(_)) = resolve::with_db(&st.db, move |c| auth::session_user(c, &token)).await {
             return (StatusCode::FOUND, [(header::LOCATION, next)]).into_response();
         }
@@ -66,7 +83,8 @@ pub async fn login_page(State(st): State<AppState>, headers: HeaderMap, Query(q)
             };
             let auth_url = ep.authorization.clone();
             match resolve::with_db(&st.db, move |c| auth::oidc_start(c, &cfg, &auth_url, &next)).await {
-                Ok(url) => (StatusCode::FOUND, [(header::LOCATION, url)]).into_response(),
+                // L'état part aussi en cookie : le retour ne sera accepté que dans ce navigateur.
+                Ok((url, state)) => with_cookies((StatusCode::FOUND, [(header::LOCATION, url)]).into_response(), [st.auth.oidc_cookie(Some(&state))]),
                 Err(e) => {
                     tracing::warn!("OIDC : {e:#}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -111,9 +129,14 @@ fn agent(h: &HeaderMap) -> String {
     h.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string()
 }
 
-/// Session ouverte : cookie, puis retour dans l'application.
+/// Session ouverte : cookie (l'ancien nom et l'état OIDC effacés), puis retour dans l'application.
 fn signed_in(st: &AppState, token: &str, next: &str) -> Response {
-    (StatusCode::SEE_OTHER, [(header::SET_COOKIE, auth::cookie_header(Some(token), st.auth.cookie_secure)), (header::LOCATION, auth::safe_next(next))]).into_response()
+    let mut cookies = vec![st.auth.session_cookie(Some(token), auth::SESSION_DAYS * 86_400)];
+    cookies.extend(st.auth.legacy_cookie_clear());
+    if st.auth.mode == auth::Mode::Oidc {
+        cookies.push(st.auth.oidc_cookie(None));
+    }
+    with_cookies((StatusCode::SEE_OTHER, [(header::LOCATION, auth::safe_next(next))]).into_response(), cookies)
 }
 
 #[derive(Deserialize)]
@@ -174,13 +197,15 @@ fn urlencode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// Déconnexion : session effacée, cookie retiré, retour à la connexion.
+/// Déconnexion : session effacée, cookies retirés (l'ancien nom compris), retour à la connexion.
 pub async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(token) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).and_then(auth::cookie_value) {
+    for token in [st.auth.session_token(&headers), auth::cookie(&headers, auth::COOKIE)].into_iter().flatten() {
         let _ = resolve::with_db(&st.db, move |c| auth::end_session(c, &token)).await;
     }
     let to = if st.auth.mode == auth::Mode::Proxy { "/" } else { "/login" };
-    (StatusCode::SEE_OTHER, [(header::SET_COOKIE, auth::cookie_header(None, st.auth.cookie_secure)), (header::LOCATION, to.to_string())]).into_response()
+    let mut cookies = vec![st.auth.session_cookie(None, 0)];
+    cookies.extend(st.auth.legacy_cookie_clear());
+    with_cookies((StatusCode::SEE_OTHER, [(header::LOCATION, to)]).into_response(), cookies)
 }
 
 pub async fn invitation_page(State(st): State<AppState>, Path(token): Path<String>) -> Response {
@@ -238,6 +263,7 @@ pub async fn invitation_post(State(st): State<AppState>, Path(token): Path<Strin
         return StatusCode::NOT_FOUND.into_response();
     }
     let ua = agent(&headers);
+    let back = format!("/invitation/{}", urlencode(&token));
     match resolve::with_db(&st.db, move |c| {
         let name = auth::accept_invite(c, &token, &f.login, &f.display, &f.password)?;
         auth::create_session(c, &name, &ua)
@@ -245,7 +271,8 @@ pub async fn invitation_post(State(st): State<AppState>, Path(token): Path<Strin
     .await
     {
         Ok(t) => signed_in(&st, &t, "/"),
-        Err(e) => page("Compte non créé", &format!("<p class=\"err\">{}</p><p><a href=\"javascript:history.back()\">Revenir</a></p>", esc(&format!("{e:#}")))),
+        // Un lien ordinaire : la CSP interdit « javascript: ».
+        Err(e) => page("Compte non créé", &format!("<p class=\"err\">{}</p><a class=\"btn\" href=\"{}\">Revenir</a>", esc(&format!("{e:#}")), esc(&back))),
     }
 }
 
@@ -260,11 +287,20 @@ pub struct Callback {
 }
 
 /// Retour du fournisseur OIDC : code échangé, identité lue, compte créé ou mis à jour, session ouverte.
-pub async fn oidc_callback(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<Callback>) -> Response {
+/// Seulement dans le navigateur qui a commencé la connexion (cookie de l'état) : un `code` et un `state` valides,
+/// ouverts dans le navigateur d'un autre, n'y ouvrent pas de session (CSRF de connexion).
+pub async fn oidc_callback(State(st): State<AppState>, headers: HeaderMap, ext: Extensions, Query(q): Query<Callback>) -> Response {
     let Some(cfg) = st.auth.oidc.clone() else { return StatusCode::NOT_FOUND.into_response() };
     if !q.error.is_empty() {
         return page("Connexion refusée", &format!("<p class=\"err\">Le fournisseur d’identité a refusé la connexion ({}).</p><a class=\"btn\" href=\"/login\">Réessayer</a>", esc(&q.error)));
     }
+    if !st.auth.oidc_state_matches(&headers, &q.state) {
+        tracing::warn!("retour OIDC sans le cookie de l'état : refusé");
+        return page("Connexion expirée", "<p>Ce retour de connexion ne correspond pas à une connexion commencée dans ce navigateur.</p><a class=\"btn\" href=\"/login\">Se connecter</a>");
+    }
+    // Le portail de confiance (forward-auth) connaît déjà la personne : ce doit être la même, sinon la session serait
+    // fermée dès la requête suivante (auth::request_session), et l'on tournerait en rond.
+    let forwarded = st.auth.forwarded(crate::api::peer(&ext), &headers);
     let state = q.state.clone();
     let Ok(Some((verifier, next))) = resolve::with_db(&st.db, move |c| auth::oidc_take(c, &state)).await else {
         return page("Connexion expirée", "<p>Ce retour de connexion a expiré ou a déjà servi.</p><a class=\"btn\" href=\"/login\">Se connecter</a>");
@@ -273,6 +309,13 @@ pub async fn oidc_callback(State(st): State<AppState>, headers: HeaderMap, Query
     let result = async {
         let ep = st.oidc.get_or_try_init(|| auth::discover(&http, &cfg.issuer)).await?;
         let (name, display, groups, sub) = auth::oidc_identity(&http, &cfg, ep, &q.code, &verifier).await?;
+        if let Some(f) = &forwarded {
+            anyhow::ensure!(
+                auth::clean_login(&f.user).as_deref() == Some(name.as_str()),
+                "le portail vous connaît comme « {} », le fournisseur d’identité comme « {name} » : reconnectez-vous",
+                f.user
+            );
+        }
         let ua = agent(&headers);
         resolve::with_db(&st.db, move |c| {
             let user = auth::oidc_account(c, &cfg, &name, &display, &groups, &sub)?;

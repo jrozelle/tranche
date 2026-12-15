@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { Catalog } from '../../web/js/catalog.js';
+import { Catalog, normalize } from '../../web/js/catalog.js';
 
 const data = JSON.parse(readFileSync(new URL('./fixtures/catalog-fixture.json', import.meta.url)));
 const cat = new Catalog(data, data.year);
@@ -213,4 +213,17 @@ test('« hors serie » et « hs » trouvent les hors-séries', () => {
 test('« lile » trouve « L’île… » : élision collée', () => {
   assert.ok(mini.search('ivoire').length, 'contrôle');
   assert.ok(mini.search('livoire').some((d) => d.edition.title === "L'ivoire du Magohamoth"));
+});
+
+test('ligatures en majuscule : Œ et Æ comme œ et æ', () => {
+  assert.equal(normalize('Œuvre au noir'), 'oeuvre au noir');
+  assert.equal(normalize('ŒDIPE'), 'oedipe');
+  assert.equal(normalize('Cœur'), 'coeur');
+  assert.equal(normalize('Ægypte'), 'aegypte');
+  assert.equal(normalize('Astérix'), 'asterix');
+  const d = structuredClone(data);
+  d.edition.push({ id: 'oe1', isbn13: null, title: 'Œdipe roi', publisher: 'Test', book_type: 'roman', deleted_at: null });
+  d.copy.push({ id: 'oe-k', edition_id: 'oe1', owner: 'alice', status: 'possede', edition_verified: 1, created_at: 0, deleted_at: null });
+  const c = new Catalog(d, d.year);
+  for (const q of ['oedipe', 'œdipe', 'Œdipe', 'OEDIPE']) assert.ok(c.search(q).some((r) => r.edition.id === 'oe1'), q);
 });
