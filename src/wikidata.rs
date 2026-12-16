@@ -20,12 +20,55 @@ pub struct Album {
 
 /// Albums numérotés des séries Wikidata dont le libellé français est `name`, regroupés par série.
 pub async fn albums(http: &reqwest::Client, name: &str) -> Result<Vec<Vec<Album>>> {
-    let lit = name.replace('\\', "\\\\").replace('"', "\\\"");
+    let lit = literal(name);
+    run(http, &format!("VALUES ?l {{ {lit}@fr {lit}@en }}\n  ?s rdfs:label ?l .")).await
+}
+
+/// Albums numérotés des séries Wikidata qui contiennent l'un de nos tomes (même titre, même numéro) : une série que
+/// Wikidata nomme autrement que nous (« Harry Hole » pour « Une enquête de l'inspecteur Harry Hole »), retrouvée
+/// par ses tomes. Le numéro écarte d'emblée les séries immenses qui ont un épisode du même nom.
+pub async fn albums_of_members(http: &reqwest::Client, known: &[(String, String)]) -> Result<Vec<Vec<Album>>> {
+    let values: Vec<String> = member_pairs(known).iter().map(|(t, n)| format!("({}@fr {})", literal(t), literal(n))).collect();
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Sans l'optimiseur, la requête part de nos titres (3 s) au lieu de parcourir toutes les séries (délai dépassé).
+    run(
+        http,
+        &format!(
+            "hint:Query hint:optimizer \"None\" .\n  VALUES (?l ?k) {{ {} }}\n  ?m rdfs:label ?l .\n  ?m p:P179 ?x . ?x ps:P179 ?s ; pq:P1545 ?k .",
+            values.join(" ")
+        ),
+    )
+    .await
+}
+
+/// (titre, numéro) de nos tomes numérotés, titres tels quels et en casse de phrase (« Le Bonhomme de neige » →
+/// « Le bonhomme de neige ») : les libellés Wikidata suivent l'une ou l'autre. Trente tomes au plus.
+fn member_pairs(known: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (n, t) in known.iter().filter(|(n, t)| db::is_regular_number(n) && !t.trim().is_empty()).take(30) {
+        let t = t.trim();
+        let mut chars = t.chars();
+        let sentence: String = chars.next().into_iter().flat_map(char::to_uppercase).chain(chars.flat_map(char::to_lowercase)).collect();
+        for v in [t.to_string(), sentence] {
+            if !out.iter().any(|(o, k)| *o == v && k == n) {
+                out.push((v, n.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn literal(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+async fn run(http: &reqwest::Client, series_clause: &str) -> Result<Vec<Vec<Album>>> {
     let query = format!(
-        r#"SELECT ?s ?n ?t ?d WHERE {{
-  VALUES ?l {{ "{lit}"@fr "{lit}"@en }}
-  ?s rdfs:label ?l .
-  ?a p:P179 ?st . ?st ps:P179 ?s ; pq:P1545 ?n .
+        r#"SELECT DISTINCT ?s ?n ?t ?d WHERE {{
+  {series_clause}
+  ?st ps:P179 ?s . ?a p:P179 ?st . ?st pq:P1545 ?n .
   OPTIONAL {{ ?a rdfs:label ?t FILTER(lang(?t) = "fr") }}
   OPTIONAL {{ ?a wdt:P577 ?d }}
 }} LIMIT 2000"#
@@ -116,5 +159,14 @@ mod tests {
         let g = best_match(groups.clone(), &known).expect("Q1 recoupe deux tomes");
         assert_eq!(g[2].title, "Le Troisième");
         assert!(best_match(groups, &known[..1]).is_none(), "un seul recoupement ne suffit pas");
+    }
+
+    #[test]
+    fn tomes_pour_la_recherche() {
+        let known = vec![("7".to_string(), "Le Bonhomme de neige".to_string()), ("11".to_string(), "Police".to_string()), ("HS".to_string(), "Hors-série".to_string())];
+        let v = member_pairs(&known);
+        let p = |t: &str, n: &str| (t.to_string(), n.to_string());
+        assert_eq!(v, vec![p("Le Bonhomme de neige", "7"), p("Le bonhomme de neige", "7"), p("Police", "11")]);
+        assert_eq!(literal(r#"Dit "non""#), r#""Dit \"non\"""#);
     }
 }

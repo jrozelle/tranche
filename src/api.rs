@@ -167,7 +167,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me", get(me))
         .route("/api/login", get(login))
         .route("/healthz", get(healthz))
-        .route("/api/sync", get(sync))
+        .route("/api/sync", get(sync).layer(axum::middleware::map_response(no_store)))
         .route("/api/ops", post(ops))
         .route("/api/lookup/{code}", get(lookup))
         .route("/api/scans", get(scans))
@@ -192,10 +192,17 @@ pub fn router(state: AppState) -> Router {
             get(cover_candidates).post(cover_from_url).put(cover_upload).layer(axum::extract::DefaultBodyLimit::max(12 << 20)),
         )
         .route("/api/series/{id}/refresh", post(refresh_series))
-        .route("/api/export.json", get(export_json))
-        .route("/api/export.csv", get(export_csv))
+        .route("/api/export.json", get(export_json).layer(axum::middleware::map_response(no_store)))
+        .route("/api/export.csv", get(export_csv).layer(axum::middleware::map_response(no_store)))
         .route("/vignettes/{name}", get(vignette))
         .with_state(state)
+}
+
+/// Catalogue du foyer (synchronisation, exports) : `Cache-Control: no-store` sur toutes leurs réponses, refus compris,
+/// pour qu'aucun cache, du navigateur ou intermédiaire, n'en garde de copie (OWASP ASVS 5.0 V14.3.2).
+async fn no_store(mut res: Response) -> Response {
+    res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    res
 }
 
 /// L'application entière : API, pages, couvertures et fichiers de `web`, avec les gardes et les en-têtes de sécurité.
@@ -1429,33 +1436,53 @@ async fn share_revoke(auth: Auth, State(st): State<AppState>, Json(b): Json<Shar
     Ok(Json(json!({ "ok": true })))
 }
 
-const GIVER_COOKIE: &str = "tranche_don";
+// Cookies des pages de partage. En HTTPS, préfixe `__Host-` (RFC 6265bis § 4.1.3.2) : `Secure`, `Path=/`, sans
+// `Domain` ; une appli sœur du domaine (`*.exemple.org`) ne peut ni les poser ni les écraser. En HTTP (essai local,
+// `TRANCHE_COOKIE_SECURE=0`), le nom sans préfixe, comme le cookie de session.
+
+/// Donneur d'une page d'envies : « prénom (base64) . clé », gardé un an.
+fn giver_cookie_name(secure: bool) -> &'static str {
+    if secure { "__Host-tranche_don" } else { "tranche_don" }
+}
+
 /// Message d'après un formulaire de la page partagée, lu une fois au retour (redirection après envoi : recharger la
 /// page ne renvoie pas le formulaire).
-const FLASH_COOKIE: &str = "tranche_msg";
+fn flash_cookie_name(secure: bool) -> &'static str {
+    if secure { "__Host-tranche_msg" } else { "tranche_msg" }
+}
 
-fn flash_of(headers: &axum::http::HeaderMap) -> Option<String> {
+/// Le message vaut pour la page qui l'a produit : `Path=/` l'envoie partout, sa valeur commence donc par une empreinte
+/// courte du lien (pas le lien lui-même).
+fn flash_tag(token: &str) -> String {
+    auth::token_hash(token)[..16].to_string()
+}
+
+fn flash_of(headers: &axum::http::HeaderMap, token: &str, secure: bool) -> Option<String> {
     use base64::Engine;
-    let v = auth::cookie(headers, FLASH_COOKIE)?;
-    String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(v).ok()?).ok().filter(|m| !m.is_empty() && m.len() < 400)
+    let v = auth::cookie(headers, flash_cookie_name(secure))?;
+    let (tag, msg) = v.split_once('.')?;
+    if tag != flash_tag(token) {
+        return None; // message d'une autre page partagée
+    }
+    String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(msg).ok()?).ok().filter(|m| !m.is_empty() && m.len() < 400)
 }
 
 fn flash_cookie(token: &str, msg: Option<&str>, secure: bool) -> String {
     use base64::Engine;
-    let sec = if secure { "; Secure" } else { "" };
+    let (name, sec) = (flash_cookie_name(secure), if secure { "; Secure" } else { "" });
     match msg {
         Some(m) => format!(
-            "{FLASH_COOKIE}={}; Path=/partage/{token}; HttpOnly; SameSite=Lax; Max-Age=60{sec}",
+            "{name}={}.{}; Path=/; HttpOnly; SameSite=Lax; Max-Age=60{sec}",
+            flash_tag(token),
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(m.as_bytes())
         ),
-        None => format!("{FLASH_COOKIE}=; Path=/partage/{token}; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
+        None => format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
     }
 }
 
-/// Donneur d'une page d'envies : cookie « prénom (base64) . clé ».
-fn giver_of(headers: &axum::http::HeaderMap) -> Option<share::Giver> {
+fn giver_of(headers: &axum::http::HeaderMap, secure: bool) -> Option<share::Giver> {
     use base64::Engine;
-    let v = auth::cookie(headers, GIVER_COOKIE)?;
+    let v = auth::cookie(headers, giver_cookie_name(secure))?;
     let (name, key) = v.split_once('.')?;
     let name = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(name).ok()?).ok()?;
     (!name.is_empty() && key.len() >= 16).then(|| share::Giver { name, key: key.to_string() })
@@ -1463,14 +1490,14 @@ fn giver_of(headers: &axum::http::HeaderMap) -> Option<share::Giver> {
 
 fn giver_cookie(g: Option<&share::Giver>, secure: bool) -> String {
     use base64::Engine;
-    let sec = if secure { "; Secure" } else { "" };
+    let (name, sec) = (giver_cookie_name(secure), if secure { "; Secure" } else { "" });
     match g {
         Some(g) => format!(
-            "{GIVER_COOKIE}={}.{}; Path=/partage/; HttpOnly; SameSite=Lax; Max-Age=31536000{sec}",
+            "{name}={}.{}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{sec}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(g.name.as_bytes()),
             g.key
         ),
-        None => format!("{GIVER_COOKIE}=; Path=/partage/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
+        None => format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
     }
 }
 
@@ -1489,7 +1516,7 @@ async fn share_post(
     headers: axum::http::HeaderMap,
     axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let giver = giver_of(&headers);
+    let giver = giver_of(&headers, st.auth.cookie_secure);
     let viewer = share_viewer(&st, &headers).await;
     let back = format!("/partage/{token}");
     let t = token.clone();
@@ -1508,9 +1535,9 @@ async fn share_post(
 
 /// Page partagée : pas d'`Auth` ici, le visiteur n'a pas forcément de compte. Un lien inconnu ou retiré répond 404.
 async fn share_page(State(st): State<AppState>, Path(token): Path<String>, headers: axum::http::HeaderMap) -> Response {
-    let giver = giver_of(&headers);
+    let giver = giver_of(&headers, st.auth.cookie_secure);
     let viewer = share_viewer(&st, &headers).await;
-    let flash = flash_of(&headers);
+    let flash = flash_of(&headers, &token, st.auth.cookie_secure);
     let clear = flash.as_ref().map(|_| flash_cookie(&token, None, st.auth.cookie_secure));
     match resolve::with_db(&st.db, move |c| share::page_for(c, &token, giver.as_ref(), viewer.as_deref(), flash.as_deref())).await {
         Ok(Some((html, _))) => {
@@ -1787,6 +1814,31 @@ mod tests {
         assert!(body.contains("service en ligne injoignable"), "{body}");
         // Les messages de l'appli restent tels quels.
         assert_eq!(describe(&anyhow!("recherche trop courte"), false), "recherche trop courte");
+    }
+
+    /// Cookies des pages de partage : `__Host-` en HTTPS ; en HTTP (essai local), le nom sans préfixe ni `Secure`,
+    /// comme le cookie de session. Le message n'est lu que sur sa page.
+    #[test]
+    fn share_cookies() {
+        let g = share::Giver { name: "Mamie".into(), key: "cle-de-mamie-0123456789".into() };
+        for (secure, prefix) in [(true, "__Host-"), (false, "")] {
+            let set = giver_cookie(Some(&g), secure);
+            assert!(set.starts_with(&format!("{prefix}tranche_don=")) && set.contains("; Path=/;") && set.contains("Secure") == secure, "{set}");
+            let jar = |set: &str| {
+                let mut h = axum::http::HeaderMap::new();
+                h.insert(header::COOKIE, set.split(';').next().unwrap().parse().unwrap());
+                h
+            };
+            assert_eq!(giver_of(&jar(&set), secure).map(|g| g.name).as_deref(), Some("Mamie"));
+            let msg = flash_cookie("lien-a", Some("Réservation annulée."), secure);
+            assert!(msg.starts_with(&format!("{prefix}tranche_msg=")) && msg.contains("; Path=/;") && msg.contains("Secure") == secure, "{msg}");
+            assert_eq!(flash_of(&jar(&msg), "lien-a", secure).as_deref(), Some("Réservation annulée."));
+            assert_eq!(flash_of(&jar(&msg), "lien-b", secure), None, "message d'une autre page");
+            assert!(giver_cookie(None, secure).contains("Max-Age=0") && flash_cookie("lien-a", None, secure).contains("Max-Age=0"));
+        }
+        let mut old = axum::http::HeaderMap::new();
+        old.insert(header::COOKIE, "tranche_don=TWFtaWU.cle-de-mamie-0123456789".parse().unwrap());
+        assert!(giver_of(&old, true).is_none(), "en HTTPS, le nom préfixé seulement");
     }
 
     #[test]

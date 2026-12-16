@@ -26,19 +26,35 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     d
 }
 
-/// Fournisseur OIDC simulé : découverte, jeton, userinfo (l'identité renvoyée se règle à la volée).
-async fn fake_idp(identity: Arc<Mutex<Value>>) -> String {
+/// Fournisseur OIDC simulé : découverte, jeton (avec un jeton d'identité, non signé : Tranche n'en lit que les
+/// revendications), userinfo. `identity` : ce que renvoie userinfo ; `forge` : ce qu'un faux fournisseur changerait,
+/// l'`issuer` de la découverte et les revendications du jeton d'identité (qui remplacent les vraies). Les deux se
+/// règlent à la volée.
+async fn fake_idp(identity: Arc<Mutex<Value>>, forge: Arc<Mutex<Value>>) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
     let base = Arc::new(Mutex::new(String::new()));
-    let b = base.clone();
+    let (b, f) = (base.clone(), forge.clone());
+    let discovery = get(move || {
+        let b = b.lock().unwrap().clone();
+        let issuer = f.lock().unwrap()["issuer"].as_str().map_or_else(|| b.clone(), str::to_string);
+        async move {
+            Json(json!({ "issuer": issuer, "authorization_endpoint": format!("{b}/authorize"), "token_endpoint": format!("{b}/token"), "userinfo_endpoint": format!("{b}/userinfo") }))
+        }
+    });
+    let (b, i) = (base.clone(), identity.clone());
+    let token = post(move || {
+        let mut claims = json!({ "iss": b.lock().unwrap().clone(), "aud": ["tranche"], "azp": "tranche", "sub": i.lock().unwrap()["sub"], "exp": 4_102_444_800u64 });
+        if let Some(forged) = forge.lock().unwrap()["id_token"].as_object() {
+            for (k, v) in forged {
+                claims[k] = v.clone();
+            }
+        }
+        let id_token = format!("eyJhbGciOiJSUzI1NiJ9.{}.c2lnbmF0dXJl", B64.encode(claims.to_string()));
+        async move { Json(json!({ "access_token": "jeton-d-acces", "token_type": "Bearer", "id_token": id_token })) }
+    });
     let app = Router::new()
-        .route(
-            "/.well-known/openid-configuration",
-            get(move || {
-                let b = b.lock().unwrap().clone();
-                async move { Json(json!({ "authorization_endpoint": format!("{b}/authorize"), "token_endpoint": format!("{b}/token"), "userinfo_endpoint": format!("{b}/userinfo") })) }
-            }),
-        )
-        .route("/token", post(|| async { Json(json!({ "access_token": "jeton-d-acces", "token_type": "Bearer" })) }))
+        .route("/.well-known/openid-configuration", discovery)
+        .route("/token", token)
         .route("/userinfo", get(move || {
             let v = identity.lock().unwrap().clone();
             async move { Json(v) }
@@ -193,7 +209,7 @@ async fn session_absolute_limit() {
 #[tokio::test]
 async fn oidc_login_bound_to_browser() {
     let identity = Arc::new(Mutex::new(json!({ "sub": "s-alice", "preferred_username": "alice", "name": "Alice", "groups": ["famille", "admins"] })));
-    let idp = fake_idp(identity.clone()).await;
+    let idp = fake_idp(identity.clone(), Default::default()).await;
     let s = Server::start("127.0.0.1/32", &idp).await;
     let start = s.get("/login?next=/%23/acheter", &[]).await;
     assert_eq!(start.status(), StatusCode::FOUND);
@@ -235,6 +251,46 @@ async fn oidc_login_bound_to_browser() {
     // L'état a servi : rejouer le retour ne rouvre rien.
     let r = s.get(&format!("/auth/callback?code=code-2&state={state}"), &[("Cookie", &oidc_cookie)]).await;
     assert!(r.text().await.unwrap().contains("Connexion expirée"));
+}
+
+/// ASVS V10.5.3 et OIDC Core 3.1.3.7 : un fournisseur qui annonce un autre issuer à la découverte, ou un jeton
+/// d'identité émis par un autre, pour un autre client ou pour une autre personne que userinfo, n'ouvre pas de session.
+#[tokio::test]
+async fn oidc_rejects_other_issuer() {
+    let identity = Arc::new(Mutex::new(json!({ "sub": "s-alice", "preferred_username": "alice", "name": "Alice", "groups": ["famille"] })));
+    let forge = Arc::new(Mutex::new(json!({ "issuer": "https://faux.example.org" })));
+    let idp = fake_idp(identity, forge.clone()).await;
+    let s = Server::start("", &idp).await;
+    let r = s.get("/login", &[]).await;
+    assert_eq!(r.status(), StatusCode::OK, "pas de redirection vers un fournisseur qui se dit un autre");
+    assert!(r.text().await.unwrap().contains("Connexion impossible"));
+
+    /// Une connexion complète dans le même navigateur : /login, puis le retour du fournisseur.
+    async fn callback(s: &Server) -> Response {
+        let start = s.get("/login", &[]).await;
+        assert_eq!(start.status(), StatusCode::FOUND);
+        let state = reqwest::Url::parse(&location(&start)).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
+        s.get(&format!("/auth/callback?code=code-1&state={state}"), &[("Cookie", &format!("__Host-tranche_oidc={state}"))]).await
+    }
+    let forged = [
+        json!({ "iss": "https://faux.example.org" }),
+        json!({ "iss": format!("{idp}/") }),
+        json!({ "aud": "autre-client", "azp": "autre-client" }),
+        json!({ "sub": "s-mallory" }),
+    ];
+    for claims in forged {
+        *forge.lock().unwrap() = json!({ "id_token": claims });
+        let r = callback(&s).await;
+        assert_eq!(r.status(), StatusCode::OK, "{claims}");
+        assert!(set_cookies(&r).iter().all(|c| !c.starts_with("__Host-tranche_session=")), "pas de session : {claims}");
+        assert!(r.text().await.unwrap().contains("Connexion impossible"), "{claims}");
+    }
+    assert_eq!(s.sql(|c| c.query_row("SELECT count(*) FROM session", [], |r| r.get::<_, i64>(0)).unwrap()), 0);
+    // Le vrai fournisseur : la session s'ouvre (le refus ci-dessus tient bien au faux issuer).
+    *forge.lock().unwrap() = json!({});
+    let r = callback(&s).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert!(set_cookies(&r).iter().any(|c| c.starts_with("__Host-tranche_session=")));
 }
 
 /// Cookie de session renommé : l'ancien est accepté une fois, puis remplacé ; pas de reconnexion.
@@ -282,7 +338,7 @@ async fn recipient_on_share_page() {
     // Un prénom quelconque, donné par Alice (POST a=giver) : le cookie du donneur.
     let session = format!("__Host-tranche_session={token}");
     let r = s.http.post(format!("{}{page}", s.base)).header("Cookie", &session).form(&[("a", "giver"), ("name", "X")]).send().await.unwrap();
-    let giver = set_cookies(&r).into_iter().find(|c| c.starts_with("tranche_don=")).unwrap();
+    let giver = set_cookies(&r).into_iter().find(|c| c.starts_with("__Host-tranche_don=")).unwrap();
     let giver = giver.split(';').next().unwrap().to_string();
     let both = format!("{session}; {giver}");
     let html = s.get(&page, &[("Cookie", &both)]).await.text().await.unwrap();
@@ -296,6 +352,62 @@ async fn recipient_on_share_page() {
     // Le même cookie de donneur, sans la session d'Alice : la réservation se voit (lien qui fait foi).
     let html = s.get(&page, &[("Cookie", &giver)]).await.text().await.unwrap();
     assert!(html.contains("Réservé par Mamie"));
+}
+
+/// ASVS V3.3.1 et V3.3.3 : cookies du donneur et du message des pages de partage en `__Host-` (Secure, Path=/, sans
+/// Domain) ; l'ancien nom n'est plus lu ; le message ne vaut que pour la page qui l'a produit.
+#[tokio::test]
+async fn share_cookies_host_prefix() {
+    let s = Server::start("", "http://127.0.0.1:1").await;
+    let (link, other) = s.sql(|c| {
+        db::declare_user(c, "alice", "Alice").unwrap();
+        db::declare_user(c, "bob", "Bob").unwrap();
+        (share::create(c, "envies", "alice", "alice").unwrap(), share::create(c, "envies", "bob", "bob").unwrap())
+    });
+    let page = format!("/partage/{link}");
+    let post = |form: &'static [(&'static str, &'static str)]| s.http.post(format!("{}{page}", s.base)).form(form).send();
+    let host_only = |c: &str| c.contains("; Path=/;") && c.contains("; Secure") && c.contains("HttpOnly") && !c.to_lowercase().contains("domain");
+
+    let r = post(&[("a", "giver"), ("name", "Mamie")]).await.unwrap();
+    let giver = set_cookies(&r).into_iter().find(|c| c.starts_with("__Host-tranche_don=")).expect("cookie du donneur");
+    assert!(host_only(&giver) && giver.contains("Max-Age=31536000"), "{giver}");
+    let giver = giver.split(';').next().unwrap().to_string();
+    assert!(s.get(&page, &[("Cookie", &giver)]).await.text().await.unwrap().contains("Mamie"), "le donneur est reconnu");
+    let old = giver.trim_start_matches("__Host-");
+    assert!(!s.get(&page, &[("Cookie", old)]).await.text().await.unwrap().contains("Mamie"), "l'ancien nom, sans préfixe, n'est plus lu");
+
+    let r = post(&[("a", "check"), ("code", "123")]).await.unwrap();
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let flash = set_cookies(&r).into_iter().find(|c| c.starts_with("__Host-tranche_msg=")).expect("cookie du message");
+    assert!(host_only(&flash) && flash.contains("Max-Age=60") && !flash.contains(&link), "{flash}");
+    let flash = flash.split(';').next().unwrap().to_string();
+    // Une autre page partagée ne le montre pas, et ne l'efface pas.
+    let r = s.get(&format!("/partage/{other}"), &[("Cookie", &flash)]).await;
+    assert!(set_cookies(&r).is_empty());
+    assert!(!r.text().await.unwrap().contains("code-barre de livre"));
+    // Sa page, si : une fois, puis il est effacé.
+    let r = s.get(&page, &[("Cookie", &flash)]).await;
+    let cleared = set_cookies(&r);
+    assert!(cleared.iter().any(|c| c.starts_with("__Host-tranche_msg=;") && c.contains("Max-Age=0") && host_only(c)), "{cleared:?}");
+    assert!(r.text().await.unwrap().contains("code-barre de livre"));
+}
+
+/// ASVS V14.3.2 : la synchronisation et les exports (tout le catalogue du foyer) ne restent dans aucun cache HTTP.
+#[tokio::test]
+async fn household_data_not_cached() {
+    let s = Server::start("", "http://127.0.0.1:1").await;
+    let token = s.sql(|c| {
+        db::ensure_user(c, "alice", "Alice", "member").unwrap();
+        auth::create_session(c, "alice", "essai").unwrap()
+    });
+    let cookie = format!("__Host-tranche_session={token}");
+    for path in ["/api/sync?since=0", "/api/export.json", "/api/export.csv"] {
+        for jar in [vec![("Cookie", cookie.as_str())], vec![]] {
+            let r = s.get(path, &jar).await;
+            assert_eq!(r.status(), if jar.is_empty() { StatusCode::UNAUTHORIZED } else { StatusCode::OK }, "{path}");
+            assert_eq!(r.headers().get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap()), Some("no-store"), "{path} ({})", r.status());
+        }
+    }
 }
 
 /// V3 : CSP et en-têtes associés, partout ; les pages du serveur n'autorisent que leur propre style.

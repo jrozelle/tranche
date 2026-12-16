@@ -329,7 +329,16 @@ pub async fn complete_from_wikidata(database: &db::Db, http: &reqwest::Client, s
         Ok((name, known))
     })
     .await?;
-    let Some(albums) = wikidata::best_match(wikidata::albums(http, &name).await?, &known) else { return Ok(0) };
+    // Par le nom de la série, sinon par les titres de ses tomes (une série de romans que Wikidata nomme autrement).
+    let albums = match wikidata::best_match(wikidata::albums(http, &name).await?, &known) {
+        Some(a) => a,
+        None => {
+            match wikidata::best_match(wikidata::albums_of_members(http, &known).await?, &known) {
+                Some(a) => a,
+                None => return Ok(0),
+            }
+        }
+    };
     let sid = series_id.to_string();
     resolve::with_db(database, move |c| {
         let tx = c.transaction()?;

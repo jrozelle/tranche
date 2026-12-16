@@ -6,7 +6,8 @@
 //! - `local` : comptes intégrés, mot de passe Argon2id, session par cookie ; le premier compte créé est
 //!   administrateur, les suivants arrivent par une invitation.
 //! - `oidc` : n'importe quel fournisseur OpenID Connect (Authelia, Authentik, Keycloak…) ; code d'autorisation
-//!   avec PKCE, identité lue à l'endpoint userinfo. Si un mandataire de confiance (`TRANCHE_TRUSTED_PROXIES`)
+//!   avec PKCE, identité lue à l'endpoint userinfo, après contrôle de l'`issuer` (découverte, jeton d'identité) et
+//!   du destinataire du jeton d'identité. Si un mandataire de confiance (`TRANCHE_TRUSTED_PROXIES`)
 //!   transmet aussi `Remote-User` et `Remote-Groups` (forward-auth d'Authelia devant), chaque requête les compare à la
 //!   session : un administrateur retiré du groupe admin perd ce rôle tout de suite.
 //!
@@ -77,6 +78,8 @@ pub enum Mode {
 
 #[derive(Clone, Debug)]
 pub struct Oidc {
+    /// Identifiant du fournisseur (`issuer`), tel que configuré : la découverte et le jeton d'identité doivent
+    /// l'annoncer au caractère près, barre finale comprise.
     pub issuer: String,
     pub client_id: String,
     pub client_secret: String,
@@ -113,7 +116,7 @@ impl Config {
         let admin_group = var("TRANCHE_ADMIN_GROUP").unwrap_or_else(|| "admins".into());
         let oidc = if mode == Mode::Oidc {
             Some(Oidc {
-                issuer: var("TRANCHE_OIDC_ISSUER").context("TRANCHE_OIDC_ISSUER manquant")?.trim_end_matches('/').to_string(),
+                issuer: var("TRANCHE_OIDC_ISSUER").context("TRANCHE_OIDC_ISSUER manquant")?,
                 client_id: var("TRANCHE_OIDC_CLIENT_ID").context("TRANCHE_OIDC_CLIENT_ID manquant")?,
                 client_secret: var("TRANCHE_OIDC_CLIENT_SECRET").context("TRANCHE_OIDC_CLIENT_SECRET manquant")?,
                 public_url: var("TRANCHE_PUBLIC_URL").context("TRANCHE_PUBLIC_URL manquant")?.trim_end_matches('/').to_string(),
@@ -528,10 +531,45 @@ pub struct Endpoints {
     pub userinfo: String,
 }
 
+/// Découverte du fournisseur (OpenID Connect Discovery 1.0). La barre finale de l'issuer est retirée avant d'ajouter
+/// le chemin (§ 4.1).
 pub async fn discover(http: &reqwest::Client, issuer: &str) -> Result<Endpoints> {
-    let v: Value = http.get(format!("{issuer}/.well-known/openid-configuration")).send().await?.error_for_status()?.json().await?;
+    let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
+    let v: Value = http.get(url).send().await?.error_for_status()?.json().await?;
+    endpoints(&v, issuer)
+}
+
+/// Points d'accès lus dans les métadonnées, refusées si elles annoncent un autre `issuer` que celui configuré,
+/// au caractère près (Discovery § 4.3 ; ASVS 5.0 V10.5.3) : un serveur ne peut pas se faire passer pour un autre.
+fn endpoints(v: &Value, issuer: &str) -> Result<Endpoints> {
+    let announced = v["issuer"].as_str().unwrap_or_default();
+    anyhow::ensure!(
+        announced == issuer,
+        "découverte OIDC : le fournisseur annonce l'issuer « {announced} », TRANCHE_OIDC_ISSUER vaut « {issuer} » (ils doivent être identiques)"
+    );
     let get = |k: &str| v[k].as_str().map(str::to_string).ok_or_else(|| anyhow!("découverte OIDC : {k} manquant"));
     Ok(Endpoints { authorization: get("authorization_endpoint")?, token: get("token_endpoint")?, userinfo: get("userinfo_endpoint")? })
+}
+
+/// Contrôles du jeton d'identité (OpenID Connect Core 1.0, § 3.1.3.7) : émis exactement par l'issuer configuré
+/// (point 2), destiné à ce client (`aud`, et `azp` s'il est présent : points 3 et 5 ; ASVS 5.0 V10.5.4). Il arrive
+/// directement du point de jeton, en TLS : cela tient lieu de vérification de sa signature (point 6). Renvoie son `sub`.
+fn id_token_subject(jwt: &str, cfg: &Oidc) -> Result<String> {
+    let parts: Vec<&str> = jwt.split('.').collect();
+    let claims: Value = (parts.len() == 3)
+        .then(|| B64.decode(parts[1].trim_end_matches('=')).ok())
+        .flatten()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| anyhow!("jeton d'identité illisible"))?;
+    let iss = claims["iss"].as_str().unwrap_or_default();
+    anyhow::ensure!(iss == cfg.issuer, "jeton d'identité émis par « {iss} », et non par « {} »", cfg.issuer);
+    let for_us = match &claims["aud"] {
+        Value::String(a) => *a == cfg.client_id,
+        Value::Array(a) => a.iter().any(|x| x.as_str() == Some(cfg.client_id.as_str())),
+        _ => false,
+    };
+    anyhow::ensure!(for_us && claims["azp"].as_str().is_none_or(|a| a == cfg.client_id), "jeton d'identité destiné à un autre client");
+    claims["sub"].as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| anyhow!("jeton d'identité sans « sub »"))
 }
 
 /// Début de connexion : état et vérificateur PKCE gardés en base (dix minutes) ; renvoie l'adresse du fournisseur et
@@ -585,8 +623,11 @@ pub async fn oidc_identity(http: &reqwest::Client, cfg: &Oidc, ep: &Endpoints, c
         .json()
         .await?;
     let access = tok["access_token"].as_str().ok_or_else(|| anyhow!("pas de jeton d'accès"))?;
+    let id_sub = id_token_subject(tok["id_token"].as_str().ok_or_else(|| anyhow!("pas de jeton d'identité"))?, cfg)?;
     let info: Value = http.get(&ep.userinfo).bearer_auth(access).send().await?.error_for_status()?.json().await?;
     let sub = info["sub"].as_str().ok_or_else(|| anyhow!("identité sans « sub »"))?.to_string();
+    // userinfo doit décrire la personne du jeton d'identité (OIDC Core § 5.3.2).
+    anyhow::ensure!(sub == id_sub, "l'identité lue (userinfo) n'est pas celle du jeton d'identité");
     // L'identifiant du fournisseur ; à défaut l'e-mail, seulement s'il est vérifié (sinon n'importe qui pourrait
     // se présenter « alice@ailleurs » et tomber sur le compte « alice »).
     let verified_email = info["email_verified"].as_bool() == Some(true);
@@ -919,6 +960,41 @@ mod tests {
         assert_eq!(accept_legacy_cookie(&c, &t).unwrap(), None, "déjà remplacé");
         assert!(session_user(&c, &t).unwrap().is_some(), "la session elle-même continue");
         assert_eq!(accept_legacy_cookie(&c, "inconnu").unwrap(), None);
+    }
+
+    /// ASVS V10.5.3 et OIDC Core 3.1.3.7 : un autre issuer, à la découverte ou dans le jeton d'identité, est refusé ;
+    /// de même un jeton d'identité destiné à un autre client.
+    #[test]
+    fn oidc_issuer_checked() {
+        let cfg = config("");
+        let oidc = cfg.oidc.as_ref().unwrap();
+        let meta = |iss: &str| json!({ "issuer": iss, "authorization_endpoint": "https://auth/a", "token_endpoint": "https://auth/t", "userinfo_endpoint": "https://auth/u" });
+        assert_eq!(endpoints(&meta("https://auth"), &oidc.issuer).unwrap().token, "https://auth/t");
+        for faux in ["https://faux", "https://auth/", "https://AUTH", ""] {
+            assert!(endpoints(&meta(faux), &oidc.issuer).is_err(), "découverte : « {faux} »");
+        }
+        let sans = json!({ "authorization_endpoint": "x", "token_endpoint": "x", "userinfo_endpoint": "x" });
+        assert!(endpoints(&sans, &oidc.issuer).is_err(), "métadonnées sans issuer");
+        // Issuer à barre finale (certains fournisseurs) : comparé tel quel.
+        assert!(endpoints(&meta("https://auth/"), "https://auth/").is_ok());
+
+        let jwt = |claims: &Value| format!("eyJhbGciOiJSUzI1NiJ9.{}.c2lnbmF0dXJl", B64.encode(claims.to_string()));
+        assert_eq!(id_token_subject(&jwt(&json!({ "iss": "https://auth", "aud": "tranche", "sub": "s1" })), oidc).unwrap(), "s1");
+        let several = json!({ "iss": "https://auth", "aud": ["autre", "tranche"], "azp": "tranche", "sub": "s1" });
+        assert_eq!(id_token_subject(&jwt(&several), oidc).unwrap(), "s1");
+        for bad in [
+            json!({ "iss": "https://faux", "aud": "tranche", "sub": "s1" }),
+            json!({ "iss": "https://auth/", "aud": "tranche", "sub": "s1" }),
+            json!({ "aud": "tranche", "sub": "s1" }),
+            json!({ "iss": "https://auth", "aud": "autre", "sub": "s1" }),
+            json!({ "iss": "https://auth", "sub": "s1" }),
+            json!({ "iss": "https://auth", "aud": ["tranche"], "azp": "autre", "sub": "s1" }),
+            json!({ "iss": "https://auth", "aud": "tranche" }),
+        ] {
+            assert!(id_token_subject(&jwt(&bad), oidc).is_err(), "{bad}");
+        }
+        assert!(id_token_subject("pas-un-jeton", oidc).is_err());
+        assert!(id_token_subject("a.b.c.d.e", oidc).is_err(), "jeton chiffré (JWE) : non lu");
     }
 
     /// V10 : le retour OIDC n'est accepté que si le cookie de l'état correspond.
