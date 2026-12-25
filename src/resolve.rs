@@ -1290,7 +1290,8 @@ impl Resolver {
     pub async fn cover_trickle(self, database: db::Db, pace: std::time::Duration) {
         loop {
             let pause = match self.fill_covers(&database, 30, pace, 200).await {
-                Ok((0, _)) => 6 * 3600,
+                // Rien à faire : un coup d’œil à la base seulement, pour voir vite les fiches ajoutées entre-temps.
+                Ok((0, _)) => 600,
                 Ok((tried, found)) => {
                     tracing::info!("couvertures : {found} trouvées sur {tried} essayées");
                     60
