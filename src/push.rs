@@ -204,7 +204,10 @@ pub fn unsubscribe_own(c: &Connection, user: &str, endpoint: &str) -> Result<()>
 /// Nouveaux tomes à annoncer : (utilisateur, tome, série, numéro, titre). Comme l'étagère de la Bibliothèque : un tome
 /// découvert depuis moins de 90 jours ou sorti (date précise) depuis moins de 90 jours, que personne n'a, dans une
 /// série dont l'utilisateur possède des tomes et les a tous lus. Une fois par personne et par tome.
-pub fn due(c: &Connection) -> Result<Vec<(String, String, String, String, String, Option<String>)>> {
+/// (utilisateur, tome, id de série, série, numéro, titre).
+pub type Due = (String, String, String, String, String, Option<String>);
+
+pub fn due(c: &Connection) -> Result<Vec<Due>> {
     let now = db::now_ms();
     let since = now - 90 * 24 * 3600 * 1000;
     let today: String = c.query_row("SELECT date('now')", [], |r| r.get(0))?;

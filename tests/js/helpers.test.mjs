@@ -1,7 +1,7 @@
 // Règles de l'interface sans DOM (web/js/helpers.js) : échappement, saisies, panier, état de chargement.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { basketView, catalogState, editionChanges, editionFacts, exclusive, forgetRefused, h } from '../../web/js/helpers.js';
+import { basketView, catalogState, editionChanges, editionFacts, exclusive, forgetRefused, h, parseAmount } from '../../web/js/helpers.js';
 
 test('h échappe le HTML, attributs compris', () => {
   assert.equal(h(`<img src=x onerror="alert('x')">&`), '&lt;img src=x onerror=&quot;alert(&#39;x&#39;)&quot;&gt;&amp;');
@@ -112,4 +112,16 @@ test('Corriger la fiche : titre fait d’espaces, pages et prix impossibles refu
   assert.deepEqual(err({ price: '15 €', publisher: '' }), { changed: { publisher: null, price_cents: 1500 } });
   // Fiche provisoire : le titre est à saisir.
   assert.deepEqual(editionChanges({ ...form, title: 'Astérix' }, { ...ed, title: 'ISBN 978… (à compléter)' }, { provisional: true }).changed, { title: 'Astérix' });
+});
+
+test('parseAmount : un seul analyseur de montant, mêmes bornes que le serveur', () => {
+  assert.deepEqual(parseAmount(''), { cents: null });
+  assert.deepEqual(parseAmount('  '), { cents: null });
+  assert.deepEqual(parseAmount('14,95'), { cents: 1495 });
+  assert.deepEqual(parseAmount('14.9'), { cents: 1490 });
+  assert.deepEqual(parseAmount('15 €'), { cents: 1500 });
+  assert.deepEqual(parseAmount('1 499,00'), { cents: 149900 }, 'espace de milliers (et espace insécable)');
+  assert.deepEqual(parseAmount('1 499,00'), { cents: 149900 });
+  assert.deepEqual(parseAmount('5000'), { cents: 500000 });
+  for (const bad of ['-5', '1e6', '5000,01', '1.499,00', 'abc', '12,345', '+3']) assert.ok(parseAmount(bad, 'Prix payé').error?.startsWith('Prix payé : un montant entre 0 et'), bad);
 });

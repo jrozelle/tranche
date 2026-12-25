@@ -210,6 +210,25 @@ test('« hors serie » et « hs » trouvent les hors-séries', () => {
   for (const q of ['hors serie', 'lanfeust hs']) assert.ok(mini.search(q).some((d) => d.edition.title === 'Le Bestiaire'), q);
 });
 
+test('lettres sans décomposition (ø, ð, þ, ß, ł, đ) : translittérées, jamais supprimées', () => {
+  assert.equal(normalize('Jo Nesbø'), 'jo nesbo');
+  assert.equal(normalize('Arnaldur Indriðason'), 'arnaldur indridason');
+  assert.equal(normalize('Yrsa Sigurðardóttir'), 'yrsa sigurdardottir');
+  assert.equal(normalize('Straße'), 'strasse');
+  assert.equal(normalize('STRAẞE'), 'strasse');
+  assert.equal(normalize('Łódź'), 'lodz');
+  assert.equal(normalize('Þór'), 'thor');
+  assert.equal(normalize('ØYSTEIN'), 'oystein');
+  assert.equal(normalize('Đorđe'), 'dorde');
+  const d = structuredClone(data);
+  d.edition.push({ id: 'nb1', isbn13: null, title: 'Le Léopard', publisher: 'Test', book_type: 'roman', deleted_at: null });
+  d.contributor.push({ id: 'nesbo', name: 'Jo Nesbø', deleted_at: null });
+  d.edition_contributor.push({ id: 'nb1-c', edition_id: 'nb1', contributor_id: 'nesbo', role: 'auteur', position: 0, deleted_at: null });
+  d.copy.push({ id: 'nb-k', edition_id: 'nb1', owner: 'alice', status: 'possede', edition_verified: 1, created_at: 0, deleted_at: null });
+  const c = new Catalog(d, d.year);
+  for (const q of ['nesbo', 'nesbø', 'NESBØ', 'jo nesbo']) assert.ok(c.search(q).some((r) => r.edition.id === 'nb1'), q);
+});
+
 test('« lile » trouve « L’île… » : élision collée', () => {
   assert.ok(mini.search('ivoire').length, 'contrôle');
   assert.ok(mini.search('livoire').some((d) => d.edition.title === "L'ivoire du Magohamoth"));

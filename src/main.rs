@@ -146,6 +146,11 @@ async fn main() -> Result<()> {
                     Ok(n) => println!("{name} : {n} tome(s) ajouté(s) d'après Wikidata"),
                     Err(e) => println!("{name} : échec, {e:#}"),
                 }
+                match series::editions_for_bare_tomes(&database, &resolver.http, Some(&id), 100).await {
+                    Ok(0) => {}
+                    Ok(n) => println!("{name} : édition trouvée pour {n} tome(s)"),
+                    Err(e) => println!("{name} : éditions des tomes, échec, {e:#}"),
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             let c = database.lock().unwrap();

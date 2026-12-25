@@ -223,8 +223,8 @@ pub fn ensure_entry(
     title: Option<&str>,
     out_of_numbering: bool,
 ) -> Result<String> {
-    if let (Some(n), false) = (number, out_of_numbering) {
-        if let Some(id) = conn
+    if let (Some(n), false) = (number, out_of_numbering)
+        && let Some(id) = conn
             .query_row(
                 "SELECT id FROM series_entry WHERE series_id = ?1 AND number = ?2 AND out_of_numbering = 0 AND deleted_at IS NULL",
                 [series_id, n],
@@ -240,7 +240,6 @@ pub fn ensure_entry(
             }
             return Ok(id);
         }
-    }
     let id = new_id();
     let now = now_ms();
     conn.execute(

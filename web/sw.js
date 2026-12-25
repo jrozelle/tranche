@@ -1,20 +1,20 @@
 // Service worker : l'application et le lecteur de codes-barres sont gardés en cache pour marcher sans réseau.
 // L'API n'est jamais mise en cache (la copie du catalogue vit dans IndexedDB) ; les couvertures le sont.
 
-const VERSION = 'tranche-v74';
+const VERSION = 'tranche-v75';
 const SHELL = [
   '/',
   '/index.html',
-  '/style.css?v=74',
+  '/style.css?v=75',
   '/manifest.webmanifest',
-  // Modules versionnés (app.js les importe avec ?v=74) : jamais un app.js neuf avec un catalog.js ancien.
-  '/js/app.js?v=74',
-  '/js/store.js?v=74',
-  '/js/sync.js?v=74',
-  '/js/catalog.js?v=74',
-  '/js/scanner.js?v=74',
-  '/js/ean.js?v=74',
-  '/js/helpers.js?v=74',
+  // Modules versionnés (app.js les importe avec ?v=75) : jamais un app.js neuf avec un catalog.js ancien.
+  '/js/app.js?v=75',
+  '/js/store.js?v=75',
+  '/js/sync.js?v=75',
+  '/js/catalog.js?v=75',
+  '/js/scanner.js?v=75',
+  '/js/ean.js?v=75',
+  '/js/helpers.js?v=75',
   '/vendor/barcode-detector-ponyfill.js',
   '/vendor/zxing_reader.wasm',
   '/icons/icon.svg',
@@ -35,7 +35,9 @@ self.addEventListener('install', (e) => {
       .then(async () => {
         const hasOld = (await caches.keys()).some((k) => k.startsWith('tranche-') && k !== VERSION);
         if (!hasOld) return self.skipWaiting(); // premier passage : rien à remplacer
-        for (const c of await self.clients.matchAll({ type: 'window' })) c.postMessage({ type: 'update' });
+        // includeUncontrolled : sans lui, un service worker qui s'installe ne voit aucune page (elles sont à l'ancien),
+        // et la nouvelle version n'était proposée qu'à l'ouverture suivante.
+        for (const c of await self.clients.matchAll({ type: 'window', includeUncontrolled: true })) c.postMessage({ type: 'update' });
       }),
   );
 });

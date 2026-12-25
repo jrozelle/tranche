@@ -12,9 +12,16 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/icon-180.png">
-  <link rel="stylesheet" href="/style.css?v=74">
+  <link rel="stylesheet" href="/style.css?v=75">
   <script src="/vendor/barcode-detector-ponyfill.js" defer></script>
-  <script type="module" src="/js/app.js?v=74"></script>
+  <script type="module" src="/js/app.js?v=75"></script>
+  <!-- Modules importés par app.js : téléchargés avec lui plutôt qu'après lui (un aller-retour de moins au premier chargement). -->
+  <link rel="modulepreload" href="/js/store.js?v=75">
+  <link rel="modulepreload" href="/js/sync.js?v=75">
+  <link rel="modulepreload" href="/js/catalog.js?v=75">
+  <link rel="modulepreload" href="/js/helpers.js?v=75">
+  <link rel="modulepreload" href="/js/scanner.js?v=75">
+  <link rel="modulepreload" href="/js/ean.js?v=75">
 </head>
 <body>
   <a class="skip" href="#main">Aller au contenu</a>
@@ -25,7 +32,8 @@
     <button data-tab="scan" class="scan-tab" aria-label="Scanner"><span class="i"><svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M8 8v8M11 8v8M14 8v8M17 8v8"/></svg></span><span class="lbl">Scanner</span></button>
     <button data-tab="buy"><span class="i"><svg viewBox="0 0 24 24"><path d="M5 8h14l-1.2 11.1a1 1 0 0 1-1 .9H7.2a1 1 0 0 1-1-.9zM9 8V6a3 3 0 0 1 6 0v2"/></svg></span><span class="lbl-t">À acheter</span></button>
     <button data-tab="collection"><span class="i"><svg viewBox="0 0 24 24"><path d="M4 17.5 12 21l8-3.5M4 13l8 3.5 8-3.5M12 3 4 6.5 12 10l8-3.5z"/></svg></span><span class="lbl-t">Collection</span></button>
-    <button class="sync-pill" id="nav-sync" type="button" role="status" hidden></button>
+    <button class="sync-pill" id="nav-sync" type="button" hidden></button>
+    <span id="sync-live" class="sr-only" role="status"></span>
   </nav>
 
   <header id="apptop" class="topbar">
@@ -49,10 +57,10 @@
       <video id="camera" playsinline muted></video>
       <div class="scan-frame" aria-hidden="true"></div>
       <div class="scan-top">
-        <div class="segmented" role="tablist" aria-label="Mode du scanner">
-          <button data-mode="verifier" class="on">Vérifier</button>
-          <button data-mode="ajouter">Ajouter</button>
-          <button data-mode="inventaire" title="Chaque bip enregistre le livre, sans question : pour ranger une étagère">Inventaire</button>
+        <div class="segmented" role="group" aria-label="Mode du scanner">
+          <button type="button" data-mode="verifier" class="on" aria-pressed="true">Vérifier</button>
+          <button type="button" data-mode="ajouter" aria-pressed="false">Ajouter</button>
+          <button type="button" data-mode="inventaire" aria-pressed="false" title="Chaque bip enregistre le livre, sans question : pour ranger une étagère">Inventaire</button>
         </div>
         <span id="sync-dot" class="sync-dot" title="État de la synchronisation"></span>
       </div>
@@ -74,9 +82,10 @@
     <section id="view-collection" class="view" hidden></section>
   </main>
 
-  <div id="verdict" class="verdict" hidden role="dialog" aria-label="Résultat du scan"></div>
+  <div id="verdict" class="verdict" hidden role="dialog" aria-modal="true" aria-label="Résultat du scan"></div>
   <div id="sheet-backdrop" class="sheet-backdrop" hidden></div>
   <div id="sheet" class="sheet" hidden role="dialog" aria-modal="true"></div>
   <div id="toast" class="toast" hidden role="status"></div>
+  <div id="update-bar" class="update-bar" role="status" hidden><span>Nouvelle version de Tranche</span><button class="btn small primary" type="button" data-a="reload">Recharger</button><button class="icon-x" type="button" data-a="later" aria-label="Plus tard">✕</button></div>
 </body>
 </html>

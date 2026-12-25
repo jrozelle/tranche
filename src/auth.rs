@@ -88,6 +88,9 @@ pub struct Oidc {
     /// Groupe qui donne le rôle admin, et groupes autorisés (vide : tous ceux que le fournisseur laisse passer).
     pub admin_group: String,
     pub allowed_groups: Vec<String>,
+    /// Déconnexion chez le fournisseur quand sa découverte n'annonce pas d'`end_session_endpoint` (Authelia 4.39 :
+    /// `https://auth.exemple.org/logout?rd=https://tranche.exemple.org/`). Absente : déconnexion de Tranche seule.
+    pub logout_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +127,7 @@ impl Config {
                 allowed_groups: var("TRANCHE_OIDC_ALLOWED_GROUPS")
                     .map(|g| g.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
                     .unwrap_or_default(),
+                logout_url: var("TRANCHE_OIDC_LOGOUT_URL").map(|u| absolute_url(&u).context("TRANCHE_OIDC_LOGOUT_URL")).transpose()?,
             })
         } else {
             None
@@ -529,6 +533,28 @@ pub struct Endpoints {
     pub authorization: String,
     pub token: String,
     pub userinfo: String,
+    /// Déconnexion chez le fournisseur (OpenID Connect RP-Initiated Logout 1.0), s'il l'annonce.
+    pub end_session: Option<String>,
+}
+
+/// Adresse absolue en http(s), telle quelle : une adresse de déconnexion mal saisie arrête le démarrage plutôt que
+/// d'envoyer les gens n'importe où.
+fn absolute_url(u: &str) -> Result<String> {
+    let parsed = reqwest::Url::parse(u).map_err(|e| anyhow!("adresse invalide « {u} » : {e}"))?;
+    anyhow::ensure!(matches!(parsed.scheme(), "https" | "http") && parsed.host_str().is_some(), "adresse http(s) attendue : « {u} »");
+    Ok(u.to_string())
+}
+
+/// Où envoyer le navigateur après la déconnexion de Tranche, pour fermer aussi la session du fournisseur :
+/// son `end_session_endpoint` s'il en annonce un (avec `client_id`, RP-Initiated Logout § 2), sinon l'adresse
+/// configurée (`TRANCHE_OIDC_LOGOUT_URL`). None : rien de tel, la déconnexion reste locale.
+pub fn provider_logout(cfg: &Oidc, ep: Option<&Endpoints>) -> Option<String> {
+    if let Some(end) = ep.and_then(|e| e.end_session.as_deref()) {
+        let mut u = reqwest::Url::parse(end).ok()?;
+        u.query_pairs_mut().append_pair("client_id", &cfg.client_id);
+        return Some(u.to_string());
+    }
+    cfg.logout_url.clone()
 }
 
 /// Découverte du fournisseur (OpenID Connect Discovery 1.0). La barre finale de l'issuer est retirée avant d'ajouter
@@ -548,7 +574,8 @@ fn endpoints(v: &Value, issuer: &str) -> Result<Endpoints> {
         "découverte OIDC : le fournisseur annonce l'issuer « {announced} », TRANCHE_OIDC_ISSUER vaut « {issuer} » (ils doivent être identiques)"
     );
     let get = |k: &str| v[k].as_str().map(str::to_string).ok_or_else(|| anyhow!("découverte OIDC : {k} manquant"));
-    Ok(Endpoints { authorization: get("authorization_endpoint")?, token: get("token_endpoint")?, userinfo: get("userinfo_endpoint")? })
+    let end_session = v["end_session_endpoint"].as_str().filter(|u| absolute_url(u).is_ok()).map(str::to_string);
+    Ok(Endpoints { authorization: get("authorization_endpoint")?, token: get("token_endpoint")?, userinfo: get("userinfo_endpoint")?, end_session })
 }
 
 /// Contrôles du jeton d'identité (OpenID Connect Core 1.0, § 3.1.3.7) : émis exactement par l'issuer configuré
@@ -644,15 +671,17 @@ pub async fn oidc_identity(http: &reqwest::Client, cfg: &Oidc, ep: &Endpoints, c
 /// Compte d'une identité OIDC : créé au premier passage (rôle d'après les groupes), sinon mis à jour ; un membre
 /// sans compte du même identifiant (un enfant devenu grand) devient ce compte.
 pub fn oidc_account(c: &Connection, cfg: &Oidc, name: &str, display: &str, groups: &[String], sub: &str) -> Result<String> {
-    if !cfg.allowed_groups.is_empty() {
-        anyhow::ensure!(groups.iter().any(|g| cfg.allowed_groups.contains(g)), "votre compte n'a pas accès à Tranche");
-    }
+    if !cfg.allowed_groups.is_empty()
+        && !groups.iter().any(|g| cfg.allowed_groups.contains(g)) {
+            return Err(refused("votre compte n’a pas accès à Tranche"));
+        }
     // Un compte déjà lié à une identité du fournisseur (sub) ne se laisse pas prendre par une autre qui aurait le même
     // identifiant (compte recréé, renommé…) ; un membre sans compte, lui, devient ce compte au premier passage.
     let linked: Option<Option<String>> = c.query_row("SELECT oidc_sub FROM user WHERE name = ?1", [name], |r| r.get(0)).optional()?;
-    if let Some(Some(known)) = linked {
-        anyhow::ensure!(known == sub, "ce compte est déjà lié à une autre identité du fournisseur");
-    }
+    if let Some(Some(known)) = linked
+        && known != sub {
+            return Err(refused("ce compte est déjà lié à une autre identité du fournisseur"));
+        }
     let current: Option<String> = c.query_row("SELECT role FROM user WHERE name = ?1", [name], |r| r.get(0)).optional()?;
     let role = oidc_role(current.as_deref(), groups, &cfg.admin_group);
     let now = db::now_ms();
@@ -790,6 +819,7 @@ mod tests {
             public_url: "https://tranche".into(),
             admin_group: "admins".into(),
             allowed_groups: vec!["famille".into(), "admins".into()],
+            logout_url: None,
         };
         db::declare_user(&c, "charlie", "Charlie").unwrap();
         assert_eq!(oidc_account(&c, &cfg, "alice", "Alice", &["admins".into()], "s1").unwrap(), "alice");
@@ -828,6 +858,7 @@ mod tests {
                 public_url: "https://tranche".into(),
                 admin_group: "admins".into(),
                 allowed_groups: vec!["famille".into(), "admins".into()],
+                logout_url: None,
             }),
             cookie_secure: true,
             admin_group: "admins".into(),
@@ -960,6 +991,29 @@ mod tests {
         assert_eq!(accept_legacy_cookie(&c, &t).unwrap(), None, "déjà remplacé");
         assert!(session_user(&c, &t).unwrap().is_some(), "la session elle-même continue");
         assert_eq!(accept_legacy_cookie(&c, "inconnu").unwrap(), None);
+    }
+
+    /// Déconnexion chez le fournisseur : son end_session_endpoint s'il l'annonce, sinon TRANCHE_OIDC_LOGOUT_URL ;
+    /// ni l'un ni l'autre : déconnexion locale seulement.
+    #[test]
+    fn provider_logout_choice() {
+        let cfg = config("");
+        let mut oidc = cfg.oidc.clone().unwrap();
+        let meta = |end: Option<&str>| {
+            let mut m = json!({ "issuer": "https://auth", "authorization_endpoint": "https://auth/a", "token_endpoint": "https://auth/t", "userinfo_endpoint": "https://auth/u" });
+            if let Some(e) = end {
+                m["end_session_endpoint"] = e.into();
+            }
+            endpoints(&m, "https://auth").unwrap()
+        };
+        assert_eq!(provider_logout(&oidc, Some(&meta(None))), None);
+        assert_eq!(provider_logout(&oidc, None), None, "découverte impossible");
+        oidc.logout_url = Some("https://auth/logout?rd=https://tranche/".into());
+        assert_eq!(provider_logout(&oidc, Some(&meta(None))).as_deref(), Some("https://auth/logout?rd=https://tranche/"));
+        assert_eq!(provider_logout(&oidc, Some(&meta(Some("https://auth/end")))).as_deref(), Some("https://auth/end?client_id=tranche"));
+        assert_eq!(provider_logout(&oidc, Some(&meta(Some("javascript:alert(1)")))).as_deref(), Some("https://auth/logout?rd=https://tranche/"), "adresse annoncée invalide : ignorée");
+        assert!(absolute_url("auth.example.org/logout").is_err());
+        assert!(absolute_url("ftp://auth.example.org/").is_err());
     }
 
     /// ASVS V10.5.3 et OIDC Core 3.1.3.7 : un autre issuer, à la découverte ou dans le jeton d'identité, est refusé ;

@@ -1,14 +1,19 @@
 // Catalogue en mémoire, construit à partir de la copie locale : verdict, manquants, recherche.
 // Tout ici fonctionne sans réseau.
 
+/**
+ * Lettres sans décomposition Unicode (NFD ne leur retire rien) : translittérées comme on les tape sur un clavier
+ * français, sinon le filtre final les supprimait (« Nesbø » devenait « nesb », « Indriðason » « indri ason »).
+ */
+const LETTERS = { œ: 'oe', æ: 'ae', ø: 'o', ð: 'd', þ: 'th', ß: 'ss', ł: 'l', đ: 'd', ı: 'i', ħ: 'h', ŋ: 'n' };
+
 export function normalize(s) {
-  // Minuscules d'abord : « Œuvre » et « Cœur » trouvent « oeuvre » et « coeur » (Œ, Æ n'ont pas de décomposition).
+  // Minuscules d'abord : « Œuvre », « Øystein » et « ẞ » passent par les mêmes lettres que leurs minuscules.
   return String(s ?? '')
     .toLowerCase()
     .normalize('NFD')
     .replace(/[̀-ͯ]/g, '')
-    .replace(/œ/g, 'oe')
-    .replace(/æ/g, 'ae')
+    .replace(/[œæøðþßłđıħŋ]/g, (c) => LETTERS[c])
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 }
@@ -511,16 +516,6 @@ export class Catalog {
   /** Plus petit numéro de la série sans exemplaire, parmi les tomes déjà parus. */
   nextMissing(seriesId) {
     return this.grid(seriesId).find((t) => t.regular && t.state === 'manquant') ?? null;
-  }
-
-  seriesStats(seriesId) {
-    const tiles = this.grid(seriesId).filter((t) => t.regular);
-    const owned = tiles.filter((t) => t.state === 'possede').length;
-    const published = tiles.filter((t) => t.state !== 'a_paraitre').length;
-    const missing = tiles.filter((t) => t.state === 'manquant').length;
-    const upcoming = tiles.filter((t) => t.state === 'a_paraitre').length;
-    const extra = this.grid(seriesId).filter((t) => !t.regular && t.state === 'possede').length;
-    return { owned, published, missing, upcoming, extra, total: tiles.length };
   }
 
   /** Séries où le foyer possède au moins un livre. */

@@ -196,14 +196,6 @@ export async function outbox() {
   return ops.sort((a, b) => a.queued_at - b.queued_at);
 }
 
-export async function reset() {
-  const db = await open();
-  const tx = db.transaction([...TABLES, 'meta', 'outbox'], 'readwrite');
-  for (const t of [...TABLES, 'outbox']) tx.objectStore(t).clear();
-  tx.objectStore('meta').delete('since');
-  return done(tx);
-}
-
 /** Déconnexion : plus rien de la personne sur l'appareil (catalogue, file d'envoi, réglages de session). */
 export async function wipe() {
   const db = await open();

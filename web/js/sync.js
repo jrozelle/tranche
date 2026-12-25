@@ -5,7 +5,7 @@
 // Quand elle expire, Traefik répond par une redirection vers cette page (ou un 401) : l'application continue
 // hors ligne et propose de se reconnecter, sans jamais perdre les opérations en attente.
 
-import * as store from './store.js?v=74'; // même version que app.js : un seul module en mémoire
+import * as store from './store.js?v=75'; // même version que app.js : un seul module en mémoire
 
 let running = null;
 const listeners = new Set();
@@ -20,6 +20,23 @@ function emit() {
   for (const fn of listeners) fn(state);
 }
 
+/**
+ * Les onglets d'un même navigateur partagent la copie locale (IndexedDB). Quand l'un y applique une synchro ou un
+ * changement en attente, les autres relisent la copie : sinon leur propre synchro ne recevrait plus rien (le
+ * `since` commun a déjà avancé) et ils resteraient sur l'ancien état jusqu'au prochain rechargement.
+ */
+const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('tranche') : null;
+const tellOtherTabs = () => channel?.postMessage({ type: 'changed' });
+if (channel) {
+  channel.onmessage = async (e) => {
+    if (e.data?.type !== 'changed') return;
+    state.pending = (await store.outbox()).filter((o) => o.kind !== 'scan').length;
+    state.changed = true;
+    emit();
+    state.changed = false;
+  };
+}
+
 export async function init() {
   state.user = (await store.getMeta('user')) ?? null;
   state.lastSync = (await store.getMeta('lastSync')) ?? null;
@@ -29,11 +46,20 @@ export async function init() {
   state.role = session?.role ?? null;
 }
 
-/** Déconnexion : vide l'appareil (rien ne reste pour la personne suivante), puis ferme la session. */
+/**
+ * Déconnexion : vide l'appareil (rien ne reste pour la personne suivante : catalogue, file d'envoi, couvertures
+ * gardées hors ligne), puis ferme la session. Le serveur ajoute Clear-Site-Data et, en OIDC, passe par la
+ * déconnexion du fournisseur, ou s'arrête sur une page « Vous êtes déconnecté ».
+ */
 export async function logout() {
   const pending = (await store.outbox()).filter((o) => o.kind !== 'scan').length;
   if (pending && !confirm(`${pending} modification${pending > 1 ? 's' : ''} pas encore envoyée${pending > 1 ? 's' : ''} : elle${pending > 1 ? 's' : ''} sera perdue${pending > 1 ? 's' : ''}. Se déconnecter quand même ?`)) return;
   await store.wipe();
+  try {
+    await globalThis.caches?.delete('covers');
+  } catch {
+    // Cache Storage indisponible (navigation privée) : rien n'y a été gardé
+  }
   try {
     localStorage.clear();
     sessionStorage.clear();
@@ -43,9 +69,9 @@ export async function logout() {
   location.href = '/logout';
 }
 
-/** Ouvre la page de connexion (Authelia, ou celle de Tranche), qui ramène à l'accueil une fois connecté. */
+/** Ouvre la page de connexion (Authelia, ou celle de Tranche), qui ramène à la page où l'on était une fois connecté. */
 export function login() {
-  location.href = '/api/login';
+  location.href = `/api/login?next=${encodeURIComponent(location.pathname + location.search + location.hash)}`;
 }
 
 export async function api(path, opts = {}) {
@@ -79,6 +105,7 @@ export async function queue(op) {
   state.attempted = true; // au moins une tentative terminée (premier lancement : afficher l'échec, pas attendre)
   state.pending = (await store.outbox()).filter((o) => o.kind !== 'scan').length;
   emit();
+  tellOtherTabs(); // la ligne en attente (putPending) est déjà dans IndexedDB
   sync();
   // Livre ajouté ou confirmé par son code : le serveur cherche sa fiche (titre, couverture, série) après coup.
   // On revient la chercher sans attendre la prochaine action.
@@ -100,11 +127,19 @@ export async function unqueue(predicate) {
   state.attempted = true; // au moins une tentative terminée (premier lancement : afficher l'échec, pas attendre)
   state.pending = (await store.outbox()).filter((o) => o.kind !== 'scan').length;
   emit();
+  tellOtherTabs();
   return true;
 }
 
+/**
+ * Une synchro à la fois pour tout le navigateur : les onglets partagent la file d'IndexedDB, et deux onglets qui
+ * l'enverraient ensemble au retour du réseau enverraient deux fois les mêmes opérations. Le verrou (Web Locks) fait
+ * attendre le second, qui trouve ensuite la file vide. Sans l'API : un verrou par onglet, comme avant.
+ */
+const exclusiveSync = () => (navigator.locks?.request ? navigator.locks.request('tranche-sync', doSync) : doSync());
+
 export function sync() {
-  running ??= doSync().finally(async () => {
+  running ??= exclusiveSync().finally(async () => {
     running = null;
     // Une opération mise en file pendant cette synchro n'attend pas la prochaine action pour partir.
     if (state.online && (await store.outbox()).length) sync();
@@ -155,6 +190,7 @@ async function doSync() {
     // Re-rendu seulement si quelque chose a bougé : une synchro vide (retour au premier plan) ne touche pas l'écran.
     const rows = Object.values(payload).reduce((n, v) => n + (Array.isArray(v) && v.length ? v.length : 0), 0);
     state.changed = rows - (Array.isArray(payload.users) ? payload.users.length : 0) > 0 || ops.length > 0;
+    if (state.changed) tellOtherTabs();
   } catch (e) {
     state.online = false;
     state.needLogin = !!e.auth;
@@ -166,13 +202,25 @@ async function doSync() {
   return state.online;
 }
 
-/** Recherche en ligne d'un code inconnu ; null si hors ligne, déconnecté ou introuvable. */
-export async function lookup(isbn13) {
+/**
+ * Recherche en ligne d'un code inconnu : { id } (null : introuvable dans les catalogues), ou { id: null, error } avec
+ * une phrase qui dit pourquoi elle n'a pas pu se faire (hors ligne, session expirée, service injoignable…).
+ */
+export async function lookupDetail(isbn13) {
   try {
     const r = await (await api(`/api/lookup/${isbn13}`, { timeout: 12000 })).json();
     if (r.edition_id) await sync();
-    return r.edition_id ?? null;
-  } catch {
-    return null;
+    return { id: r.edition_id ?? null };
+  } catch (e) {
+    const error = e.auth ? 'session expirée'
+      : e.name === 'AbortError' ? 'le serveur ne répond pas'
+      : e.name === 'TypeError' || !navigator.onLine ? 'hors ligne'
+      : e.message;
+    return { id: null, error };
   }
+}
+
+/** Recherche en ligne d'un code inconnu ; null si hors ligne, déconnecté ou introuvable. */
+export async function lookup(isbn13) {
+  return (await lookupDetail(isbn13)).id;
 }

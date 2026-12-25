@@ -1,11 +1,11 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=74';
-import * as sync from './sync.js?v=74';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=74';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=74';
-import { EDIT_LIMITS, basketView, catalogState, editionChanges, editionFacts, euros, exclusive, forgetRefused, h } from './helpers.js?v=74';
+import * as store from './store.js?v=75';
+import * as sync from './sync.js?v=75';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=75';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=75';
+import { EDIT_LIMITS, basketView, catalogState, editionChanges, editionFacts, euros, exclusive, forgetRefused, h, parseAmount } from './helpers.js?v=75';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -75,9 +75,9 @@ function placeholder(title, by, num, key, cls = '') {
   const l = num ? 22 + (parseInt(num, 10) % 5) * 3 : 24;
   const style = `--h:${hue(key)};--l:${l}%`;
   if (num && !big) {
-    return `<div class="cover ph numbered ${cls}" style="${style}">${by ? `<span class="ph-a">${h(by)}</span>` : ''}<span class="ph-big">${h(num)}</span></div>`;
+    return `<div class="cover ph numbered ${cls}" style="${style}" aria-hidden="true">${by ? `<span class="ph-a">${h(by)}</span>` : ''}<span class="ph-big">${h(num)}</span></div>`;
   }
-  return `<div class="cover ph ${cls}" style="${style}"><span class="ph-t">${h(title)}</span>${by ? `<span class="ph-a">${h(by)}</span>` : ''}${num ? `<span class="ph-n">${h(num)}</span>` : ''}</div>`;
+  return `<div class="cover ph ${cls}" style="${style}" aria-hidden="true"><span class="ph-t">${h(title)}</span>${by ? `<span class="ph-a">${h(by)}</span>` : ''}${num ? `<span class="ph-n">${h(num)}</span>` : ''}</div>`;
 }
 
 /** Proportions (largeur / hauteur) d'un livre : ses dimensions si connues, sinon selon son type. */
@@ -101,13 +101,23 @@ function edPlaceholder(ed, cls = '', label = null) {
   return placeholder(t, s ? s.name : by, num, s ? cat.universeOf(s) : t, cls).replace('style="', `style="aspect-ratio:${ratioOf(ed)};`);
 }
 
-/** Couverture locale (à ses proportions réelles), ou à défaut une vignette au format du livre. */
+/**
+ * Proportions des images déjà chargées (largeur / hauteur), par fichier : au rendu suivant, la place réservée est
+ * exactement la bonne. Avant le premier chargement, celles du livre (ratioOf).
+ */
+const coverRatios = new Map();
+
+/**
+ * Couverture locale (à ses proportions réelles), ou à défaut une vignette au format du livre. Sa place est réservée
+ * avant le chargement de l'image (--r, classe retirée au chargement) : rien ne bouge quand elle arrive (CLS).
+ */
 function cover(ed, cls = '', label = null) {
   const src = cat.coverOf(ed);
   if (src) {
     // Miniature pour les cartes et les listes ; la couverture entière seulement là où elle s'affiche en grand.
     const dir = /\b(hero|big)\b/.test(cls) ? 'covers' : 'vignettes';
-    return `<img class="cover ${cls}" loading="lazy" decoding="async" alt="" data-ed="${h(ed?.id ?? '')}" data-cls="${h(cls)}" data-label="${h(label ?? '')}" src="/${dir}/${encodeURIComponent(src.cover_path)}">`;
+    const r = coverRatios.get(src.cover_path) ?? ratioOf(src);
+    return `<img class="cover ${cls} sized" loading="lazy" decoding="async" alt="" style="--r:${r}" data-ed="${h(ed?.id ?? '')}" data-cls="${h(cls)}" data-label="${h(label ?? '')}" src="/${dir}/${encodeURIComponent(src.cover_path)}">`;
   }
   return edPlaceholder(ed, cls, label);
 }
@@ -123,11 +133,36 @@ function firstCover(tiles) {
 }
 
 /** Carte de grille : couverture, pastilles, titre, ligne grise. */
+/** Texte d'un fragment HTML de l'application (balises retirées, entités rendues). */
+const plainText = (html) => html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+
+/**
+ * Ce que disent les pastilles d'une carte, en mots : « La suite », « chez Bruno », « Lu », « 2 exemplaires »… Elles
+ * sont masquées aux lecteurs d'écran (une lettre « B », une coche « ✓ » ne disent rien), leur sens passe dans le nom.
+ */
+function pillWords(pills) {
+  const words = [];
+  for (const [, cls, title, inner] of pills.matchAll(/<span class="(?:pill|state)\b([^"]*)"(?: title="([^"]*)")?>(.*?)<\/span>/g)) {
+    const text = plainText(inner).trim();
+    if (/\bown\b/.test(cls)) {
+      const who = inner.match(/title="([^"]*)"/)?.[1];
+      if (who) words.push(`chez ${plainText(who).replace(/ \(vous\)$/, '')}`);
+    } else if (/\bnum\b/.test(cls)) words.push(`tome ${text}`);
+    else if (/^×\d+$/.test(text)) words.push(`${text.slice(1)} exemplaires`);
+    else if (text === 'EO') words.push('édition originale');
+    else if (text === 'HS') words.push('hors-série');
+    else if (title || text) words.push(plainText(title || text));
+  }
+  return words;
+}
+
 function card({ attrs, cov, pills = '', title, sub = '', cls = '' }) {
-  // Nom accessible : titre puis sous-titre, pas le texte collé des pastilles (« 8ManqueThe blade… »).
-  const plain = sub.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-  const label = [title, plain].filter(Boolean).join(', ');
-  return `<button class="card ${cls}" ${attrs} aria-label="${h(label)}"><span class="cv"><span class="cvi">${cov}${pills}</span></span><span class="t">${h(title)}</span>${sub ? `<span class="a">${sub}</span>` : ''}</button>`;
+  // Nom accessible tiré du texte visible (WCAG 2.5.3) : titre, sous-titre, puis l'état que disent les pastilles, en
+  // mots (« La suite », « chez Bruno », « Lu »), lu seulement par les lecteurs d'écran. Les pastilles elles-mêmes sont
+  // masquées : leur texte collé donnait « 8ManqueThe blade… », et l'ancien aria-label taisait l'état.
+  const said = pillWords(pills);
+  const subHtml = sub.replace(/<\/span><span/g, '</span> <span'); // deux lignes : deux mots, pas un
+  return `<button class="card ${cls}" ${attrs}><span class="cv"><span class="cvi">${cov}${pills ? `<span class="pills" aria-hidden="true">${pills}</span>` : ''}</span></span><span class="t">${h(title)}</span> ${sub ? `<span class="a">${subHtml}</span>` : ''}${said.length ? `<span class="sr-only">${h(said.join(', '))}</span>` : ''}</button>`;
 }
 
 function ownerName(o) {
@@ -378,13 +413,74 @@ function copyMarks(c) {
   ].filter(Boolean).map(h).join(' · ');
 }
 
-function toast(html, action, ms = 5000) {
+/**
+ * Messages éphémères, un seul emplacement (role="status"), avec des priorités :
+ * - un message qui propose une action (« Annuler », « Se reconnecter ») n'est jamais remplacé par un message sans
+ *   action : celui-ci attend qu'il se ferme (s'il n'a pas attendu plus de 10 s) ;
+ * - une invitation (`low` : installer l'appli, être prévenu) attend un emplacement libre, et revient si un autre
+ *   message prend sa place ;
+ * - le délai s'arrête tant que le pointeur ou le focus est sur le message (WCAG 2.2.1), et reprend ensuite.
+ * La nouvelle version de l'application a son propre bandeau, qui ne disparaît pas (showUpdateBar).
+ */
+const toasts = { now: null, waiting: [], invites: [], left: 0, since: 0, timer: null, paused: false, hover: false };
+function toast(html, action, ms = 5000, { low = false } = {}) {
+  const t = { html, action, ms, low, at: Date.now() };
+  const cur = toasts.now;
+  if (cur && (low || (cur.action && !cur.low && !action))) {
+    (low ? toasts.invites : toasts.waiting).push(t);
+    return;
+  }
+  if (cur?.low) toasts.invites.unshift(cur); // l'invitation remplacée reviendra
+  showToast(t);
+}
+function showToast(t) {
   const el = $('#toast');
-  el.innerHTML = `<span>${html}</span>${action ? `<button class="link">${h(action.label)}</button>` : ''}`;
+  toasts.now = t;
+  el.innerHTML = `<span>${t.html}</span>${t.action ? `<button class="link">${h(t.action.label)}</button>` : ''}`;
   el.hidden = false;
-  clearTimeout(el._t);
-  if (action) $('button', el).onclick = () => { el.hidden = true; action.run(); };
-  el._t = setTimeout(() => (el.hidden = true), ms);
+  if (t.action) $('button', el).onclick = () => { hideToast(); t.action.run(); };
+  toasts.paused = toasts.hover || el.contains(document.activeElement);
+  armToast(t.ms);
+}
+function armToast(ms) {
+  clearTimeout(toasts.timer);
+  toasts.left = ms;
+  toasts.since = Date.now();
+  if (!toasts.paused) toasts.timer = setTimeout(hideToast, ms);
+}
+function hideToast() {
+  clearTimeout(toasts.timer);
+  $('#toast').hidden = true;
+  toasts.now = null;
+  toasts.paused = false;
+  // Le suivant : un message en attente (encore d'actualité), sinon une invitation.
+  while (toasts.waiting.length && Date.now() - toasts.waiting[0].at > 10000) toasts.waiting.shift();
+  const next = toasts.waiting.shift() ?? toasts.invites.shift();
+  if (next) setTimeout(() => !toasts.now && showToast(next), 400);
+}
+function pauseToast() {
+  if (!toasts.now || toasts.paused) return;
+  toasts.paused = true;
+  clearTimeout(toasts.timer);
+  toasts.left -= Date.now() - toasts.since;
+}
+function resumeToast() {
+  if (!toasts.now || !toasts.paused || toasts.hover || $('#toast').contains(document.activeElement)) return;
+  toasts.paused = false;
+  armToast(Math.max(toasts.left, 2000)); // le temps de relire après avoir quitté le message
+}
+
+/** Nouvelle version prête : un bandeau qui reste jusqu'à « Recharger » ou « Plus tard » (jamais effacé par un message). */
+function showUpdateBar() {
+  const bar = $('#update-bar');
+  if (!bar.hidden) return;
+  bar.hidden = false;
+  $('[data-a="reload"]', bar).onclick = async () => {
+    const reg = await navigator.serviceWorker.getRegistration();
+    reg?.waiting?.postMessage({ type: 'skipWaiting' });
+    setTimeout(() => location.reload(), 300);
+  };
+  $('[data-a="later"]', bar).onclick = () => (bar.hidden = true);
 }
 
 /**
@@ -426,6 +522,7 @@ async function reload() {
   gifts = (await store.getMeta('gifts')) ?? [];
   // Lecteur : consulter seulement ; le panier commun n'est pas à lui (cases masquées, le serveur refuse aussi).
   document.body.classList.toggle('role-lecteur', myRole() === 'lecteur');
+  if (!canEdit() && mode !== 'verifier' && mode !== 'associer') setMode('verifier');
   // Une fois par appareil (aussi pour qui avait déjà réglé le filtre avant les profils) : un membre qui a une
   // petite part des livres du foyer voit les siens ; « Tout le foyer » reste à un toucher.
   if (!prefs.profileSet && me && cat.copies.length) {
@@ -501,8 +598,13 @@ async function startScanner() {
 }
 
 function setMode(m) {
+  // Lecteur : consulter seulement. Ajouter et Inventaire enregistreraient des livres que le serveur refuse.
+  if (!canEdit()) m = 'verifier';
   mode = m;
-  for (const b of $$('.segmented button')) b.classList.toggle('on', b.dataset.mode === m);
+  for (const b of $$('.segmented button')) {
+    b.classList.toggle('on', b.dataset.mode === m);
+    b.setAttribute('aria-pressed', String(b.dataset.mode === m));
+  }
   $('#inventory-bar').hidden = m !== 'inventaire';
   const owner = burstOwner ?? me;
   const imported = m === 'inventaire' && cat.copies.some((c) => !c.edition_verified && c.owner === owner);
@@ -565,7 +667,7 @@ function onCode(code) {
 }
 
 async function resolveOnline(isbn) {
-  const id = await sync.lookup(isbn);
+  const { id, error } = await sync.lookupDetail(isbn);
   if ($('#verdict').hidden || $('#verdict').dataset.isbn !== isbn) return;
   if (id) {
     await reload();
@@ -573,9 +675,11 @@ async function resolveOnline(isbn) {
     feedback(v.kind);
     showVerdict(v);
   } else {
-    $('#verdict .status').textContent = sync.state.online
+    $('#verdict .status').textContent = !error
       ? 'Introuvable dans les catalogues. Vous pouvez l’ajouter à la main.'
-      : 'Hors ligne : le livre sera cherché à la prochaine connexion.';
+      : error === 'hors ligne'
+        ? 'Hors ligne : le livre sera cherché à la prochaine connexion.'
+        : `Recherche en ligne impossible (${error}) : vous pouvez l’ajouter à la main.`;
   }
 }
 
@@ -779,7 +883,7 @@ async function assocScan(code, force = false) {
           <p>Ce code est celui du <b>${h(lab(sameSeries, v.edition))}</b>${entryTitle(sameSeries) ? ` (${h(entryTitle(sameSeries))})` : ''}, marqué manquant. Vous l’avez sur l’étagère ?</p>
           <div class="actions"><button class="btn primary" data-a="add">Je l’ai : l’ajouter</button><button class="btn" data-a="no">Non, rescanner</button></div>
           <p class="hint"><button class="link" data-a="yes">C’est en fait le ${h(lab(curEn, cur))} : lui associer ce code</button></p>`
-          : `<h2>Ce n'est pas le même livre ?</h2>
+          : `<h2>Ce n’est pas le même livre ?</h2>
           <p>Ce code est celui du <b>${h(lab(sameSeries, v.edition))}</b>, ${twice ? 'qui a déjà reçu un code tout à l’heure : l’un des deux scans s’est trompé de livre' : 'qui n’est pas dans la liste à confirmer'}. L’associer quand même au <b>${h(lab(curEn, cur))}</b> ?</p>
           <div class="actions"><button class="btn primary" data-a="no">Non, rescanner</button><button class="btn" data-a="yes">Associer quand même</button></div>`);
         $('#sheet').onclick = async (e) => {
@@ -807,7 +911,7 @@ async function assocScan(code, force = false) {
     scanner?.pause();
     feedback('unknown');
     logScan(code, 'question', { scanMode: 'associer', copyId: c.id, detail: `code de « ${v.edition.title} », autre série que ${bookLabel(c)}` });
-    openSheet(`<h2>Ce n'est pas le même livre ?</h2>
+    openSheet(`<h2>Ce n’est pas le même livre ?</h2>
       <p>Ce code-barre est celui de <b>${h(v.edition.title)}</b>${v.entry ? ` (${h(seriesLabel(v.entry))})` : ''}, pas de <b>${h(ed.title)}</b>.</p>
       <div class="actions"><button class="btn" data-a="no">Non, rescanner</button><button class="btn primary" data-a="yes">Associer quand même</button></div>`);
     onForceAnswer(code);
@@ -818,7 +922,7 @@ async function assocScan(code, force = false) {
     scanner?.pause();
     feedback('unknown');
     logScan(code, 'question', { scanMode: 'associer', copyId: c.id, detail: `code de « ${v.edition.title} », livre affiché : ${bookLabel(c)}` });
-    openSheet(`<h2>Ce n'est pas le même livre ?</h2>
+    openSheet(`<h2>Ce n’est pas le même livre ?</h2>
       <p>Ce code-barre est celui de <b>${h(v.edition.title)}</b>. L’associer quand même à <b>${h(ed.title)}</b> ?</p>
       <div class="actions"><button class="btn primary" data-a="no">Non, rescanner</button><button class="btn" data-a="yes">Associer quand même</button></div>`);
     onForceAnswer(code);
@@ -969,11 +1073,11 @@ function showVerdict(v) {
     const int = v.integrales?.[0];
     detail = `<p>Vous collectionnez ${h(v.series.name)} en intégrales : n’achetez pas cet album${int ? `, il est dans « ${h(displayTitle(int.ed))} »${tomeBudget(int.ed, v.series.id) ? ` (${euros(tomeBudget(int.ed, v.series.id).cents)})` : ''}` : ' (son intégrale n’est pas encore connue)'}.</p>`;
   } else if (v.kind === 'missing') {
-    detail = `<p>Ce tome ${h(de(v.series.name))} n'est pas dans la bibliothèque.${v.series.followed ? '' : ' Vous ne complétez pas cette série.'}</p>`;
+    detail = `<p>Ce tome ${h(de(v.series.name))} n’est pas dans la bibliothèque.${v.series.followed ? '' : ' Vous ne complétez pas cette série.'}</p>`;
   } else if (v.kind === 'unknown') {
     detail = `<p class="status">${sync.state.needLogin ? 'Session expirée : le livre sera cherché à la reconnexion.' : 'Recherche en ligne…'}</p>`;
   } else if (v.kind === 'unknown_known') {
-    detail = `<p>Ce livre n'est pas dans la bibliothèque.</p>`;
+    detail = `<p>Ce livre n’est pas dans la bibliothèque.</p>`;
   }
   const next =
     v.next && v.kind !== 'missing'
@@ -1048,6 +1152,7 @@ function showVerdict(v) {
     ${mini}${mini ? legend(new Set(['possede', 'manque', 'a_paraitre'])) : ''}
     <div class="v-actions">${actions.join('')}</div></div>`;
   el.hidden = false;
+  pageInert(true);
   verdictHash = location.hash;
   // Le focus entre dans le verdict (lecteur d'écran, clavier) : sur sa première action, sans faire défiler.
   requestAnimationFrame(() => $('.v-actions button', el)?.focus({ preventScroll: true }));
@@ -1088,8 +1193,19 @@ function showVerdict(v) {
   };
 }
 
+/**
+ * Le verdict couvre tout l'écran : la page, la barre du haut et les onglets dessous deviennent inertes (ni focus, ni
+ * toucher, ni lecteur d'écran), au lieu de rester atteignables sous lui (WCAG 2.4.11 et 2.5.8).
+ */
+function pageInert(on) {
+  for (const sel of ['#main', '#apptop', '.skip']) $(sel)?.toggleAttribute('inert', on);
+  // À partir de 700 px, les onglets sont à gauche et restent visibles à côté du verdict : ils restent utilisables.
+  $('.tabbar').toggleAttribute('inert', on && narrow());
+}
+
 function closeVerdict(resume = true) {
   $('#verdict').hidden = true;
+  pageInert(false);
   if (resume) scanner?.pause(false);
 }
 
@@ -1147,6 +1263,23 @@ const buy = exclusive(async (v, fields = null, owner = me) => {
   toast(`Ajouté à la collection${already ? ' (doublon)' : ''}`, { label: 'Annuler', run: () => undoAdd(copyId) }, 8000);
 });
 
+/**
+ * Erreur de saisie d'un formulaire : `bad` = [champ, message] l'affiche dans `sel` (role="alert"), marque le champ
+ * (aria-invalid) et lui donne le focus ; null efface l'erreur. Renvoie vrai s'il y a une erreur.
+ */
+function formError(form, sel, bad) {
+  const box = $(sel, form);
+  for (const el of $$('[aria-invalid]', form)) el.removeAttribute('aria-invalid');
+  box.hidden = !bad;
+  if (!bad) return false;
+  const [field, message] = bad;
+  box.textContent = message;
+  const input = form.elements[field];
+  input?.setAttribute('aria-invalid', 'true');
+  input?.focus();
+  return true;
+}
+
 /** Bouton bloqué le temps de l'action (pas de second envoi), rendu ensuite s'il est encore là. */
 async function busy(button, action) {
   if (button) button.disabled = true;
@@ -1191,6 +1324,8 @@ function openAddForm(v, keep = null) {
   };
   // Doublon : seulement chez la même personne ; sinon on dit qui l'a déjà (son exemplaire à lui).
   const holders = [...new Set((v.copies ?? []).map((c) => c.owner))];
+  // Fiche à chercher en ligne : seulement pour un ISBN (un autre code-barre n'est dans aucun catalogue).
+  const searchable = !ed && !v.noIsbn && !!isbn13(v.isbn ?? '');
   const ownedNote =
     v.kind === 'owned' && holders.includes(keep?.owner ?? me) ? `<p class="warn">Vous l’avez déjà : ce sera un doublon.</p>`
     : v.kind === 'owned' ? `<p class="sub">${h(holders.map(ownerName).join(', '))} l’${holders.length > 1 ? 'ont' : 'a'} déjà : ce sera votre exemplaire.</p>`
@@ -1198,7 +1333,7 @@ function openAddForm(v, keep = null) {
   openSheet(`
     <h2>Ajouter un livre</h2>
     <div class="add-head">${ed ? cover(ed) : placeholder('?', '', '', v.isbn)}
-      <div><div class="sub">${codeName(v.isbn)} ${h(v.isbn)}</div><div class="status sub">${ed ? h(authorsLine(ed.id)) : 'Recherche de la fiche…'}</div></div></div>
+      <div><div class="sub">${codeName(v.isbn)} ${h(v.isbn)}</div><div class="status sub" role="status">${ed ? h(authorsLine(ed.id)) : !v.isbn ? 'Saisissez le titre du livre.' : searchable ? 'Recherche de la fiche…' : 'Code-barre sans ISBN : saisissez le titre.'}</div></div></div>
     ${ownedNote}
     <form id="add-form" class="form">
       <label>Titre<input name="title" value="${h(initial.title || keep?.title || '')}" maxlength="${EDIT_LIMITS.text}" required></label>
@@ -1211,36 +1346,43 @@ function openAddForm(v, keep = null) {
         <label>Propriétaire<select name="owner">${ownerOptions(keep?.owner ?? me)}</select></label>
         <label>Type<select name="book_type">${Object.entries(TYPES).map(([k, l]) => `<option value="${k}" ${k === initial.book_type ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       </div>
-      <label>Prix d'achat (€, facultatif)<input name="price" inputmode="decimal" placeholder="0,00" value="${h(keep?.price ?? '')}"></label>
+      <label>Prix d’achat (€, facultatif)<input name="price" inputmode="decimal" placeholder="0,00" value="${h(keep?.price ?? '')}"></label>
+      <p class="warn" id="add-error" role="alert" hidden></p>
       <div class="actions"><button type="button" class="btn" data-act="cancel">Annuler</button><button class="btn primary">Enregistrer</button></div>
     </form>`);
   const form = $('#add-form');
   form.onsubmit = (e) => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(form));
-    // Un titre fait d'espaces n'est pas un titre (l'attribut required les accepte).
+    // Un titre fait d'espaces n'est pas un titre (l'attribut required les accepte) ; un prix se vérifie comme sur
+    // le serveur (ni « -5 », ni « 1e6 »). L'erreur s'affiche sous le formulaire, le champ reçoit le focus.
     f.title = String(f.title ?? '').trim();
-    if (!f.title) {
-      form.title.focus();
-      return toast('Le titre ne peut pas être vide.');
-    }
+    const price = parseAmount(f.price, 'Prix d’achat');
+    const bad = !f.title ? ['title', 'Le titre ne peut pas être vide.'] : price.error ? ['price', price.error] : null;
+    if (formError(form, '#add-error', bad)) return;
     const fields = {};
     // Seuls les champs modifiés à la main sont envoyés : le serveur les protège des mises à jour automatiques.
     for (const k of ['title', 'book_type', 'series', 'number']) if ((f[k] ?? '') !== (initial[k] ?? '')) fields[k] = f[k];
     if (fields.number && !fields.series) fields.series = f.series;
     if (fields.series && !fields.number) fields.number = f.number;
-    const price = parseFloat(String(f.price).replace(',', '.'));
-    if (!Number.isNaN(price)) fields.purchase_price_cents = Math.round(price * 100);
+    if (price.cents != null) fields.purchase_price_cents = price.cents;
     busy(form.querySelector('button.primary'), () => buy(v, fields, f.owner));
   };
   $('[data-act=cancel]', form).onclick = () => {
     closeSheet();
     scanner?.pause(false);
   };
-  // Fiche inconnue : on la cherche en ligne et on préremplit si elle arrive avant la saisie.
-  if (!ed) {
-    sync.lookup(v.isbn).then(async (id) => {
-      if (!id || $('#sheet').hidden || !$('#add-form')) return;
+  // Fiche inconnue : on la cherche en ligne et on préremplit si elle arrive avant la saisie ; sinon on dit pourquoi
+  // elle ne viendra pas, au lieu de laisser « Recherche de la fiche… » sans fin. Un code-barre qui n'est pas un ISBN
+  // n'est cherché nulle part.
+  const status = (text) => {
+    const el = $('#add-form') === form && $('#sheet .add-head .status');
+    if (el) el.textContent = text;
+  };
+  if (searchable) {
+    sync.lookupDetail(v.isbn).then(async ({ id, error }) => {
+      if (!id) return status(error ? `Recherche en ligne impossible (${error}) : saisissez le titre.` : 'Fiche introuvable en ligne : saisissez le titre.');
+      if ($('#sheet').hidden || !$('#add-form')) return;
       await reload();
       const nv = cat.verdict(v.isbn);
       // La fiche arrive : on préremplit sans perdre ce qui a déjà été choisi (propriétaire, type changé, prix).
@@ -1491,6 +1633,9 @@ function rememberScroll() {
 /** Appelé à chaque changement d'adresse (seul écouteur : hashchange). */
 function onRoute({ replaced = false } = {}) {
   const hash = location.hash || '#/';
+  // Une navigation l'emporte sur une recherche tapée juste avant et pas encore affichée.
+  clearTimeout(searchTimer);
+  searchTimer = null;
   // Geste retour (ou lien) pendant qu'une feuille, un verdict ou un menu est ouvert : on le referme.
   if (!$('#sheet').hidden && location.hash !== sheetHash) closeSheet();
   if (!$('#verdict').hidden && location.hash !== verdictHash) closeVerdict(false);
@@ -1701,10 +1846,35 @@ function mountSearch() {
   if (pill.parentElement !== home) home.append(pill);
 }
 
+/**
+ * Frappe dans la recherche. Une seule lettre ne change pas l'accueil (la recherche commence à deux) : l'adresse suit,
+ * sans rien redessiner. Sinon le rendu attend une pause de frappe de 80 ms : chaque touche reste immédiate, et la
+ * liste n'est dessinée qu'une fois pour un mot tapé d'un trait (web.dev, INP).
+ */
+let searchTimer = null;
 function onSearchInput() {
   const q = $('#q');
+  const wasSearching = ui.search.trim().length >= 2;
   ui.search = q.value;
   syncClear();
+  if (route.kind === 'home' && !wasSearching && ui.search.trim().length < 2 && !searchTimer) {
+    history.replaceState(null, '', listHash('home'));
+    if (visited.length) visited[visited.length - 1] = location.hash;
+    return;
+  }
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(applySearch, 80);
+}
+
+/** Rendu en attente de la recherche, tout de suite (Entrée, Échap, ↓ : ils agissent sur les résultats à jour). */
+function flushSearch() {
+  if (!searchTimer) return;
+  clearTimeout(searchTimer);
+  applySearch();
+}
+
+function applySearch() {
+  searchTimer = null;
   if (route.kind === 'serieslist') return goto(listHash('serieslist'), { replace: true });
   if (route.kind === 'home') return goto(listHash('home'), { replace: true });
   // À acheter : la recherche filtre la liste sur place (on reste dans l'onglet, en boutique).
@@ -1719,6 +1889,8 @@ function onSearchInput() {
 }
 
 function clearSearch(focus = true) {
+  clearTimeout(searchTimer);
+  searchTimer = null;
   ui.search = '';
   $('#q').value = '';
   syncClear();
@@ -2100,7 +2272,11 @@ function renderLibraryResults() {
   // « Mes livres / Tout le foyer » : le filtre de propriétaire le plus courant, à un toucher. Quand il le montre
   // déjà (« Mes livres »), ni pastille ni compte de filtres en plus : un seul endroit pour un même réglage.
   const who = $('#f-who');
-  who.hidden = !me || !sharedHousehold();
+  // Pendant le premier téléchargement, sa place est gardée (invisible) : un foyer à plusieurs, le cas courant, ne
+  // voit pas la barre d'outils grandir d'une ligne à l'arrivée du catalogue (CLS).
+  const waiting = catState() === 'loading';
+  who.hidden = !waiting && (!me || !sharedHousehold());
+  who.classList.toggle('reserved', waiting);
   const ownerInSeg = !who.hidden && ui.owner === me;
   const shownFilters = ['type', 'owner', 'status', 'lu'].filter((k) => ui[k] && !(k === 'owner' && ownerInSeg));
   const nActive = shownFilters.length;
@@ -2172,9 +2348,9 @@ function renderLibraryResults() {
         <li>Chaque livre arrive avec sa fiche (titre, auteurs, couverture) et sa série : Tranche sait alors quels tomes vous manquent.</li>
         <li>En librairie : Scanner → <b>Vérifier</b> dit tout de suite si vous l’avez déjà, dans quelle édition, et ce qui manque à la série.</li>
       </ol>
-      <div class="actions"><button class="btn primary" id="welcome-scan">Commencer l’inventaire</button><button class="btn" id="welcome-add">Ajouter un livre sans code-barre</button></div></section>`;
-    $('#welcome-scan').onclick = () => { onTab('scan'); setMode('inventaire'); };
-    $('#welcome-add').onclick = () => openAddForm({ kind: 'unknown', isbn: '', noIsbn: true });
+      ${canEdit() ? '<div class="actions"><button class="btn primary" id="welcome-scan">Commencer l’inventaire</button><button class="btn" id="welcome-add">Ajouter un livre sans code-barre</button></div>' : ''}</section>`;
+    $('#welcome-scan')?.addEventListener('click', () => { onTab('scan'); setMode('inventaire'); });
+    $('#welcome-add')?.addEventListener('click', () => openAddForm({ kind: 'unknown', isbn: '', noIsbn: true }));
     return;
   }
   const items = libraryItems();
@@ -2261,10 +2437,10 @@ function renderLibraryResults() {
   const shelves = big.map(([sid, list]) => {
     const se = cat.series.get(sid);
     return shelfOf(
-      `<button class="shelf-title" data-series="${h(sid)}"><h2>${h(se.name)}</h2><span class="sub">${seriesSummary(sid, true)}</span></button>`,
+      `<h2 class="shelf-t"><button class="shelf-title" data-series="${h(sid)}"><span class="shelf-name">${h(se.name)}</span><span class="sub">${seriesSummary(sid, true)}</span></button></h2>`,
       list.map((x) => bookCard(x, 'shelf')).join(''),
       ` data-sid="${h(sid)}"`,
-      `<button class="link more" data-series="${h(sid)}" aria-label="Toute la série ${h(se.name)}"><span class="more-t">Tout voir </span>›</button>`,
+      `<button class="link more" data-series="${h(sid)}" aria-label="Tout voir : la série ${h(se.name)}"><span class="more-t">Tout voir </span>›</button>`,
     );
   });
   const rest = [...small.map(([sid]) => ({ k: normalize(cat.series.get(sid).name), html: seriesCard(cat.series.get(sid)) })), ...loose.map((x) => ({ k: normalize(x.ed.title), html: bookCard(x) }))].sort((a, b) => a.k.localeCompare(b.k));
@@ -2353,7 +2529,7 @@ function renderSearchResults(out, count) {
     if (bySeries.size > 1) {
       mineHtml = head + [...bySeries].map(([sid, list]) => {
         const se = cat.series.get(sid);
-        return `<section class="shelf"><div class="shelf-h">${se ? `<button class="shelf-title" data-series="${h(sid)}"><h2>${h(se.name)}</h2><span class="sub">${seriesSummary(sid, true)}</span></button>` : '<h2>Livres seuls</h2>'}</div>
+        return `<section class="shelf"><div class="shelf-h">${se ? `<h2 class="shelf-t"><button class="shelf-title" data-series="${h(sid)}"><span class="shelf-name">${h(se.name)}</span><span class="sub">${seriesSummary(sid, true)}</span></button></h2>` : '<h2>Livres seuls</h2>'}</div>
           <div class="strip-wrap"><button class="strip-nav prev" aria-label="Précédents" tabindex="-1">‹</button><div class="strip">${list.map((d) => bookCard(asItem(d), se ? 'shelf' : '')).join('')}</div><button class="strip-nav next" aria-label="Suivants" tabindex="-1">›</button></div></section>`;
       }).join('');
     } else mineHtml = `${head}<div class="grid">${mine.map((d) => bookCard(asItem(d), 'search')).join('')}</div>`;
@@ -2374,7 +2550,7 @@ function renderSearchResults(out, count) {
   // Code inconnu de la bibliothèque : l'ajouter, ou l'avoir en envie (pour plus tard, pour un cadeau).
   const code = a.kind === 'isbn' && v?.kind === 'unknown' ? v : null;
   const codeHtml = code
-    ? `<div class="actions pad code-actions"><button class="btn primary" data-a="add-code">Ajouter ce livre</button>${me && !code.noIsbn ? `<button class="btn" data-a="wish-code">♡ Envie</button>${users.length > 1 ? '<button class="link" data-a="wish-code-for">Envie pour quelqu’un d’autre…</button>' : ''}` : ''}</div>`
+    ? `<div class="actions pad code-actions">${canEdit() ? '<button class="btn primary" data-a="add-code">Ajouter ce livre</button>' : ''}${me && !code.noIsbn ? `<button class="btn" data-a="wish-code">♡ Envie</button>${users.length > 1 && canEdit() ? '<button class="link" data-a="wish-code-for">Envie pour quelqu’un d’autre…</button>' : ''}` : ''}</div>`
     : '';
   // Treize chiffres (ou dix) qui ne sont ni un ISBN ni un EAN valides : un chiffre est faux, on le dit.
   const raw = ui.search.trim();
@@ -2505,7 +2681,7 @@ function renderUniversePage(name) {
   const first = list.map((s) => firstCover(cat.grid(s.id))).find(Boolean);
   const n = new Set(list.flatMap((s) => cat.grid(s.id).flatMap((t) => t.copies.map((c) => c.edition_id)))).size;
   $('#lib-page').innerHTML = `<div class="page">${backdrop(first)}${crumbs([h(name)])}
-    <h1>${h(name)}</h1><p class="sub">${list.length} séries · ${n} livres, dans l'ordre de parution</p>
+    <h1>${h(name)}</h1><p class="sub">${list.length} séries · ${n} livres, dans l’ordre de parution</p>
     <div class="grid" style="margin-top:1.4rem">${list.map(seriesCard).join('')}</div></div>`;
 }
 
@@ -2551,6 +2727,10 @@ function renderSeriesPage(seriesId) {
   }
   const view = $('#view-library');
   const keepY = page.dataset.sid === seriesId ? view.scrollTop : null; // re-rendu de la même page (mode Cocher) : on garde la place
+  // Même page redessinée (une bascule des réglages, une synchro) : les réglages restent ouverts, le focus reste sur
+  // la bascule touchée (B9 du tour 1).
+  const settingsOpen = page.dataset.sid === seriesId && !!$('#series-settings', page)?.open;
+  const focusAct = page.dataset.sid === seriesId && page.contains(document.activeElement) ? document.activeElement.dataset?.act : null;
   page.dataset.sid = seriesId;
   const tiles = cat.grid(seriesId);
   pageTiles = tiles;
@@ -2638,7 +2818,7 @@ function renderSeriesPage(seriesId) {
     const doubt = cat.doubt(seriesId, t.entry);
     const b = t.state === 'a_paraitre' || doubt ? null : tomeBudget(ed, seriesId);
     const price = b ? `${b.est ? '≈ ' : ''}${euros(b.cents)}${b.est ? ' (estimé)' : ''}` : '';
-    const sub = t.state === 'a_paraitre' ? `Annoncé${t.entry.published ? ` · dépôt légal ${h(t.entry.published)}` : ''}` : doubt ? 'à vérifier : sans doute dans l’intégrale' : price || priceLine(ed, { ean: false });
+    const sub = t.state === 'a_paraitre' ? `Annoncé${t.entry.published ? ` · ${releaseText(t.entry.published)}` : ''}` : doubt ? 'à vérifier : sans doute dans l’intégrale' : price || priceLine(ed, { ean: false });
     const canBasket = t.state === 'manquant' && !doubt && cat.isPublished(t.entry);
     const inB = canBasket && basket.has(t.entry.id);
     return `<li data-tile="${h(t.entry.id)}"${inB ? ' class="in-basket"' : ''}>${cover(ed, 'small')}<div><b>Tome ${h(t.entry.number)}</b>${tt ? ` · ${h(tt)}` : ''}${inB ? ' <span class="basket-tag">Dans le panier</span>' : ''}${sub ? `<div class="sub">${sub}</div>` : ''}</div><span class="line-acts">${canBasket ? `${basketChk(t.entry.id, inB, `${s.name} tome ${t.entry.number}`)}` : '<span class="basket-chk empty" aria-hidden="true"></span>'}${wishChk(ed && !cat.isBundle(ed) ? ed : null, `${s.name} tome ${t.entry.number}`)}</span></li>`;
@@ -2708,14 +2888,14 @@ function renderSeriesPage(seriesId) {
     ${hsList.length ? `<h2 class="sec">Hors-séries <span class="sub">${hsList.length}</span></h2><div class="grid">${hsList.map(unplacedCard).join('')}</div>` : ''}
     ${upcoming.length ? `<h2 class="sec">À paraître <span class="sub">${upcoming.length}</span></h2><ul class="list cols">${upcoming.map(missingRow).join('')}</ul>` : ''}
     ${siblings.length ? `<h2 class="sec">Dans le même univers</h2><div class="grid">${siblings.map(seriesCard).join('')}</div>` : ''}
-    ${canEdit() ? `<details class="settings" id="series-settings"><summary>Réglages de la série</summary>
+    ${canEdit() ? `<details class="settings" id="series-settings" ${settingsOpen ? 'open' : ''}><summary>Réglages de la série</summary>
       <label class="switch-row"><input type="checkbox" role="switch" data-act="follow" ${s.followed ? 'checked' : ''}><span><b>Compléter cette série</b><span class="hint">Ses tomes manquants apparaissent dans « À acheter » et au scanner.</span></span></label>
       <label class="switch-row"><input type="checkbox" role="switch" data-act="collect" ${s.collect === 'integrales' ? 'checked' : ''}><span><b>Je la collectionne en intégrales</b><span class="hint">Un tome paru en album n’est plus proposé à l’achat : on attend l’intégrale qui le contiendra.</span></span></label>
       <p class="hint">Tomes connus de la BnF, mis à jour le ${h(refreshed)}.
         <button class="link bnf-link" data-act="refresh" ${recent ? 'disabled' : ''}>Mettre à jour depuis la BnF</button><br>
         À utiliser avec parcimonie : la BnF bloque après quelques dizaines d’appels.${recent ? ' Déjà mise à jour il y a moins de 24 h.' : ''}</p>
       <form id="uni-form" class="form uni-form">
-        <label>Univers <span class="hint">pour ranger ensemble les séries d'un même monde (Descender et Ascender)</span>
+        <label>Univers <span class="hint">pour ranger ensemble les séries d’un même monde (Descender et Ascender)</span>
           <input name="u" list="uni-names" value="${h(s.universe ?? '')}" placeholder="Aucun : série seule" autocomplete="off"></label>
         <datalist id="uni-names">${[...new Set([...cat.universeNames(), ...cat.ownedSeries().map((x) => x.name)])].map((n) => `<option value="${h(n)}">`).join('')}</datalist>
         <button class="btn">Ranger</button>
@@ -2725,6 +2905,7 @@ function renderSeriesPage(seriesId) {
   </div>`;
   page.classList.toggle('with-bar', checking);
   if (keepY != null) view.scrollTop = keepY;
+  if (focusAct) $(`[data-act="${CSS.escape(focusAct)}"]`, page)?.focus({ preventScroll: true });
   page.onchange = (e) => {
     const id = e.target.dataset?.basket;
     if (!id || route.kind !== 'series') return;
@@ -2746,7 +2927,7 @@ function renderSeriesPage(seriesId) {
     await store.putPending('series', { ...s, universe: u || null, updated_at: Date.now() });
     await sync.queue({ kind: 'update_series', series_id: s.id, universe: u });
     await reload();
-    toast(u ? `${h(s.name)} rangée dans « ${h(u)} »` : `${h(s.name)} n'a plus d'univers`);
+    toast(u ? `${h(s.name)} rangée dans « ${h(u)} »` : `${h(s.name)} n’a plus d’univers`);
   };
   page.onclick = async (e) => {
     if (route.kind !== 'series') return;
@@ -3496,20 +3677,20 @@ function openCopySheet(ed, c) {
         <label class="tt-num">n°<input name="ttNum" value="${h(tags.ttNum)}" placeholder="12/500" autocomplete="off"></label>
       </div>
       <label>Notes<textarea name="notes" rows="2">${h(tags.text)}</textarea></label>
+      <p class="warn" id="copy-error" role="alert" hidden></p>
       <div class="actions"><button type="button" class="btn danger" data-act="del">Retirer de la bibliothèque</button><button class="btn primary">Enregistrer</button></div>
     </form>`);
   const form = $('#copy-form');
-  const cents = (v) => {
-    const x = parseFloat(String(v ?? '').replace(',', '.'));
-    return Number.isNaN(x) ? null : Math.round(x * 100);
-  };
   form.onsubmit = async (e) => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(form));
+    const paid = parseAmount(f.paid, 'Prix payé');
+    const value = parseAmount(f.value, 'Cote de revente');
+    if (formError(form, '#copy-error', paid.error ? ['paid', paid.error] : value.error ? ['value', value.error] : null)) return;
     const next = {
       owner: f.owner, status: f.status, condition: f.condition || null, purchase_date: f.purchase_date || null,
       // Un champ vidé part à null : le serveur l'efface vraiment.
-      purchase_price_cents: cents(f.paid), estimated_value_cents: cents(f.value),
+      purchase_price_cents: paid.cents, estimated_value_cents: value.cents,
       notes: copyNotes({ eo: !!f.eo, signed: !!f.signed, tt: !!f.tt || !!f.ttNum?.trim(), ttNum: f.ttNum ?? '', exlibris: !!f.exlibris }, f.notes) ?? (c.notes ? '' : null),
     };
     const changed = Object.fromEntries(Object.entries(next).filter(([k, v]) => (v ?? null) !== (c[k] ?? null)));
@@ -3947,6 +4128,12 @@ function buyMatches(g, q) {
 }
 
 const HEART_ICON = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>';
+/**
+ * L'EAN d'une ligne d'achat, qui se copie d'un toucher : un vrai bouton, à côté du bouton de la ligne et pas dedans
+ * (un contrôle dans un autre est interdit en HTML et illisible au lecteur d'écran ; WCAG 4.1.2).
+ */
+const eanButton = (ean) => `<button type="button" class="ean" data-ean="${h(ean)}" title="Copier l’EAN" aria-label="Copier l’EAN ${h(ean)}">EAN ${h(ean)}</button>`;
+
 /** Le cœur d'une ligne d'achat : envie de cet album, à côté du panier (pas pour un tome sans édition connue). */
 function wishChk(ed, label) {
   // Pas d'édition connue : un emplacement vide de même taille (la colonne d'actions ne se décale jamais).
@@ -4001,10 +4188,10 @@ function renderBuy() {
     const old = !soon && onlyOldEdition(ed);
     const b = soon ? null : tomeBudget(ed, g.s.id);
     const estTxt = b?.est ? `<span class="est-price" title="Estimation d’après le prix actuel des autres tomes de la série${ed?.price_cents ? ` (prix connu : ${euros(ed.price_cents)} en ${yearOf(ed) || '?'})` : ''}">≈ ${euros(b.cents)} (estimé)</span>` : '';
-    const sub = soon ? `Annoncé${/^\d{4}-\d{2}-\d{2}/.test(t.entry.published ?? '') ? ` · ${releaseText(t.entry.published)}` : t.entry.published ? ` · dépôt légal ${h(t.entry.published)}` : ''}` : old ? `<span class="wrap">${h(oldEditionNote(ed))}</span>${estTxt ? ` · ${estTxt}` : ''}` : b?.est ? [!g.publisher && ed && cat.publisherOf(ed) && h(cat.publisherOf(ed)), estTxt].filter(Boolean).join(' · ') : priceLine(ed, { ean: false, publisher: !g.publisher });
+    const sub = soon ? `Annoncé${t.entry.published ? ` · ${releaseText(t.entry.published)}` : ''}` : old ? `<span class="wrap">${h(oldEditionNote(ed))}</span>${estTxt ? ` · ${estTxt}` : ''}` : b?.est ? [!g.publisher && ed && cat.publisherOf(ed) && h(cat.publisherOf(ed)), estTxt].filter(Boolean).join(' · ') : priceLine(ed, { ean: false, publisher: !g.publisher });
     const inB = basket.has(t.entry.id);
     return `<li class="${soon ? 'soon' : ''}${inB ? ' in-basket' : ''}">${soon ? '' : `<span class="line-acts">${basketChk(t.entry.id, inB, `${g.s.name} tome ${t.entry.number}`)}${wishChk(cat.isBundle(t.edition) ? null : t.edition, `${g.s.name} tome ${t.entry.number}`)}</span>`}
-      <div class="buy-main"><button class="buy-item" ${ed ? `data-edition="${h(ed.id)}"` : `data-series="${h(t.entry.series_id)}" data-entry="${h(t.entry.id)}"`}>${cover(cat.coverOf(coverEd) ? coverEd : ed, 'small')}<span><b>T.${h(t.entry.number)}${tt ? ` · ${h(tt)}` : ''}</b>${inB ? '<span class="basket-tag">Dans le panier</span>' : ''}${(() => { const m = me && (cat.linksByEntry.get(t.entry.id) ?? []).map((id) => cat.readOf(id, me)).find(Boolean); return m ? `<span class="read-tag" title="${h(readNote(m))}">déjà lu${m.source ? ` · ${h(m.source)}` : ''}</span>` : ''; })()}${sub ? `<span class="sub">${sub}</span>` : ''}${!soon && !old && ed?.isbn13 ? `<span class="ean" data-ean="${h(ed.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(ed.isbn13)}</span>` : ''}</span></button></div></li>`;
+      <div class="buy-main"><button class="buy-item" ${ed ? `data-edition="${h(ed.id)}"` : `data-series="${h(t.entry.series_id)}" data-entry="${h(t.entry.id)}"`}>${cover(cat.coverOf(coverEd) ? coverEd : ed, 'small')}<span><b>T.${h(t.entry.number)}${tt ? ` · ${h(tt)}` : ''}</b>${inB ? '<span class="basket-tag">Dans le panier</span>' : ''}${(() => { const m = me && (cat.linksByEntry.get(t.entry.id) ?? []).map((id) => cat.readOf(id, me)).find(Boolean); return m ? `<span class="read-tag" title="${h(readNote(m))}">déjà lu${m.source ? ` · ${h(m.source)}` : ''}</span>` : ''; })()}${sub ? `<span class="sub">${sub}</span>` : ''}</span></button>${!soon && !old && ed?.isbn13 ? eanButton(ed.isbn13) : ''}</div></li>`;
   };
   const fold = (rows, max) => (rows.length > max
     ? `${rows.slice(0, max).join('')}<li class="more-li"><button class="link" data-unfold>${rows.length - max > 1 ? `voir les ${rows.length - max} autres` : 'voir l’autre'}</button></li>${rows.slice(max).map((x) => x.replace('<li class="', '<li hidden class="extra ')).join('')}`
@@ -4017,7 +4204,7 @@ function renderBuy() {
       if (!int) return '';
       const key = `ed:${int.id}`;
       const inB = basket.has(key);
-      return `<li class="${inB ? 'in-basket' : ''}"><span class="line-acts">${basketChk(key, inB, displayTitle(int))}${wishChk(int, displayTitle(int))}</span><div class="buy-main"><button class="buy-item" data-edition="${h(int.id)}">${cover(int, 'small')}<span><b><span class="next-series">${label(g.s)}</span> Intégrale${numbersIn(int.id, g.s.id) ? ` T.${h(numbersIn(int.id, g.s.id).replace('-', ' à '))}` : ''}</b><span class="sub">${h(g.st.label)}${intBudget(int) ? ` · ${euros(intBudget(int).cents)}` : ''}</span>${int.isbn13 ? `<span class="ean" data-ean="${h(int.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(int.isbn13)}</span>` : ''}</span></button></div></li>`;
+      return `<li class="${inB ? 'in-basket' : ''}"><span class="line-acts">${basketChk(key, inB, displayTitle(int))}${wishChk(int, displayTitle(int))}</span><div class="buy-main"><button class="buy-item" data-edition="${h(int.id)}">${cover(int, 'small')}<span><b><span class="next-series">${label(g.s)}</span> Intégrale${numbersIn(int.id, g.s.id) ? ` T.${h(numbersIn(int.id, g.s.id).replace('-', ' à '))}` : ''}</b><span class="sub">${h(g.st.label)}${intBudget(int) ? ` · ${euros(intBudget(int).cents)}` : ''}</span></span></button>${int.isbn13 ? eanButton(int.isbn13) : ''}</div></li>`;
     }
     const more = g.holes.length + g.after.length - 1;
     return line(t, g)
@@ -4040,7 +4227,7 @@ function renderBuy() {
         const key = `ed:${ed.id}`;
         const inB = basket.has(key);
         return `<li class="${inB ? 'in-basket' : ''}"><span class="line-acts">${basketChk(key, inB, displayTitle(ed))}${wishChk(ed, displayTitle(ed))}</span>
-          <div class="buy-main"><button class="buy-item" data-edition="${h(ed.id)}">${cover(ed, 'small')}<span><b>${h(displayTitle(ed))}</b>${inB ? '<span class="basket-tag">Dans le panier</span>' : ''}<span class="sub">${numbersIn(ed.id, g.s.id) ? `tomes ${h(numbersIn(ed.id, g.s.id))} · ` : ''}${priceLine(ed, { ean: false })}</span>${ed.isbn13 ? `<span class="ean" data-ean="${h(ed.isbn13)}" role="button" tabindex="0" title="Copier l’EAN">EAN ${h(ed.isbn13)}</span>` : ''}</span></button></div></li>`;
+          <div class="buy-main"><button class="buy-item" data-edition="${h(ed.id)}">${cover(ed, 'small')}<span><b>${h(displayTitle(ed))}</b>${inB ? '<span class="basket-tag">Dans le panier</span>' : ''}<span class="sub">${numbersIn(ed.id, g.s.id) ? `tomes ${h(numbersIn(ed.id, g.s.id))} · ` : ''}${priceLine(ed, { ean: false })}</span></span></button>${ed.isbn13 ? eanButton(ed.isbn13) : ''}</div></li>`;
       }).join('')}</ul>` : ''}
       ${g.soon.length ? `<h4>À paraître</h4><ul class="list">${g.soon.slice(0, 2).map((t) => line(t, g, true)).join('')}</ul>` : ''}</section>`;
   };
@@ -4212,7 +4399,7 @@ function renderBuy() {
 function hbars(title, rows, total) {
   if (!rows.length) return '';
   const max = Math.max(...rows.map(([, n]) => n));
-  return `<div class="stat-block"><h4 class="cap">${title}</h4><ul class="hbars">${rows.map(([label, n]) => `<li title="${h(label)} : ${n} livre${n > 1 ? 's' : ''}${total ? ` (${Math.round((n / total) * 100)} %)` : ''}"><span class="hb-l">${h(label)}</span><span class="hb-t"><span class="hb-b" style="width:${Math.max(2, (n / max) * 100)}%"></span></span><span class="hb-n">${n}</span></li>`).join('')}</ul></div>`;
+  return `<div class="stat-block"><h3 class="cap">${title}</h3><ul class="hbars">${rows.map(([label, n]) => `<li title="${h(label)} : ${n} livre${n > 1 ? 's' : ''}${total ? ` (${Math.round((n / total) * 100)} %)` : ''}"><span class="hb-l">${h(label)}</span><span class="hb-t"><span class="hb-b" style="width:${Math.max(2, (n / max) * 100)}%"></span></span><span class="hb-n">${n}</span></li>`).join('')}</ul></div>`;
 }
 
 /** Colonnes par mois (12 derniers mois), une seule série ; le nombre au survol et au-dessus des colonnes non vides. */
@@ -4229,7 +4416,7 @@ function monthCols(title, stamps) {
   }
   const max = Math.max(1, ...counts.values());
   if (![...counts.values()].some(Boolean)) return '';
-  return `<div class="stat-block"><h4 class="cap">${title}</h4><div class="mcols" role="img" aria-label="${title} : ${months.map((m) => `${m.toLocaleDateString('fr-FR', { month: 'long' })} ${counts.get(key(m))}`).join(', ')}">${months.map((m) => {
+  return `<div class="stat-block"><h3 class="cap">${title}</h3><div class="mcols" role="img" aria-label="${title} : ${months.map((m) => `${m.toLocaleDateString('fr-FR', { month: 'long' })} ${counts.get(key(m))}`).join(', ')}">${months.map((m) => {
     const n = counts.get(key(m));
     const lbl = m.toLocaleDateString('fr-FR', { month: 'short', year: m.getMonth() === 0 || m === months[0] ? '2-digit' : undefined }).replace('.', '');
     return `<div class="mc" title="${h(m.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' }))} : ${n}"><span class="mc-n">${n || ''}</span><span class="mc-b" style="height:${(n / max) * 100}%"></span><span class="mc-l">${h(lbl)}</span></div>`;
@@ -4256,7 +4443,7 @@ function statsHtml() {
   for (const c of copies) if (!firstCopy.has(c.edition_id) || c.created_at < firstCopy.get(c.edition_id)) firstCopy.set(c.edition_id, c.created_at);
   const reader = who ?? me;
   const reads = reader ? [...cat.reads.values()].map((m) => m.get(reader)).filter(Boolean).map((m) => m.read_at).filter(Boolean) : [];
-  return `<section class="panel stats"><details${ui.statsOpen ? ' open' : ''}><summary><h3>Statistiques${who ? ` · ${h(ownerName(who))}` : ''}</h3><span class="sub">éditeurs, auteurs, années, ajouts et lectures</span></summary>
+  return `<section class="panel stats"><details${ui.statsOpen ? ' open' : ''}><summary><h2 class="panel-t">Statistiques${who ? ` · ${h(ownerName(who))}` : ''}</h2><span class="sub">éditeurs, auteurs, années, ajouts et lectures</span></summary>
     ${who ? `<p class="sub stats-who">Livres ${h(de(ownerName(who)))} seulement · <button class="link" data-stats-who="">Tout le foyer</button></p>` : me && sharedHousehold() ? `<p class="sub stats-who">Tout le foyer · <button class="link" data-stats-who="${h(me)}">Mes livres</button></p>` : ''}<div class="stat-grid">
     ${hbars(`Éditeurs <span class="sub">${pubs.length}</span>`, top(pubs), eds.length)}
     ${hbars(`Auteurs <span class="sub">${authors.length}</span>`, top(authors), eds.length)}
@@ -4302,10 +4489,15 @@ const avgOf = (r) => (r && r.n > r.none ? Math.round(r.cents / (r.n - r.none)) :
 function valueTable(title, dim, copies, flat = false) {
   const rows = valueBy(dim, copies);
   if (rows.length < 2 && !flat) return '';
-  return `<table class="vals"><caption class="cap">${title}</caption><tbody>${rows.map(([k, r]) => `<tr${flat ? '' : ` data-val="${dim}:${h(k)}" tabindex="0" role="button" aria-label="Détail : ${h(dim === 'owner' ? ownerName(k) : TYPES[k] ?? k)}"`}>
-      <th scope="row"><span class="vl">${valLabel(dim, k)}${flat ? '' : ' <span class="chev" aria-hidden="true">›</span>'}</span>
-        <span class="sub">${[`${r.n} livre${r.n > 1 ? 's' : ''}`, avgOf(r) && `moy. ${euros(avgOf(r))}`, r.none && `${r.none} sans prix`].filter(Boolean).join(' · ')}</span></th>
-      <td><b>${euros(r.cents)}</b></td></tr>`).join('')}</tbody></table>`;
+  // La ligne reste une ligne de tableau (en-tête, valeur) : le détail s'ouvre par un vrai bouton dans l'en-tête de
+  // ligne, nommé par son texte visible (WCAG 1.3.1, 4.1.2 et 2.5.3) ; toute la ligne reste cliquable à la souris.
+  return `<table class="vals"><caption class="cap">${title}</caption><tbody>${rows.map(([k, r]) => {
+    const label = `<span class="vl">${valLabel(dim, k)}${flat ? '' : ' <span class="chev" aria-hidden="true">›</span>'}</span>
+        <span class="sub">${[`${r.n} livre${r.n > 1 ? 's' : ''}`, avgOf(r) && `moy. ${euros(avgOf(r))}`, r.none && `${r.none} sans prix`].filter(Boolean).join(' · ')}</span>`;
+    return `<tr${flat ? '' : ` data-val="${dim}:${h(k)}"`}>
+      <th scope="row">${flat ? label : `<button type="button" class="val-btn">${label}</button>`}</th>
+      <td><b>${euros(r.cents)}</b></td></tr>`;
+  }).join('')}</tbody></table>`;
 }
 
 /** Une personne : sa valeur par type ; un type : sa valeur par personne. */
@@ -4332,13 +4524,16 @@ function openAnnounceSheet(s) {
       <div class="row"><label>Tome n°<input name="number" inputmode="numeric" required value="${next}"></label>
         <label>Sortie<input name="published" type="date" required></label></div>
       <label>Titre <span class="sub">(facultatif)</span><input name="title" autocomplete="off"></label>
+      <p class="warn" id="announce-error" role="alert" hidden></p>
       <div class="actions"><button type="button" class="btn" data-act="close">Annuler</button><button class="btn primary">Ajouter</button></div></form>`);
   $('#sheet').onclick = (e) => e.target.closest('[data-act=close]') && closeSheet();
   $('#announce-form').onsubmit = async (e) => {
     e.preventDefault();
     const f = e.target;
     const number = f.number.value.trim();
-    if (!/^\d+$/.test(number) || !f.published.value) return;
+    // « abc » passait l'attribut required et l'envoi s'arrêtait sans rien dire (B10 du tour 1).
+    const bad = !/^\d+$/.test(number) ? ['number', 'Numéro de tome : des chiffres (par exemple 42).'] : !f.published.value ? ['published', 'Date de sortie : choisissez une date.'] : null;
+    if (formError(f, '#announce-error', bad)) return;
     closeSheet();
     await sync.queue({ kind: 'announce_entry', series_id: s.id, number, title: f.title.value.trim(), published: f.published.value });
     await sync.sync();
@@ -4497,7 +4692,7 @@ function openOnlineInfo(isbn, back = null) {
       <div><h2>${h(title)}</h2>${r.authors?.length ? `<p>${h(r.authors.join(', '))}</p>` : ''}
         <p class="sub">${h(facts.join(' · '))}</p>
         ${langName(r.language) ? `<p class="warn">Édition ${h(langName(r.language))}</p>` : ''}
-        <p class="sub">EAN <b class="ean" data-ean="${h(isbn)}" role="button" tabindex="0" title="Copier l’EAN">${h(isbn)}</b></p></div></div>
+        <p class="sub">EAN <button type="button" class="ean" data-ean="${h(isbn)}" title="Copier l’EAN">${h(isbn)}</button></p></div></div>
     ${owned ? `<p class="v-read-plain">✓ Cette édition est dans la bibliothèque. <button class="link" data-act="open-known">Voir la fiche</button></p>` : ''}
     ${others.length ? `<div class="oinfo-others"><p><b>Déjà dans la bibliothèque, autre édition :</b></p><ul>${others.map((e) => `<li><button class="link" data-open-ed="${h(e.id)}">${h(displayTitle(e))}</button> <span class="sub">${h([seriesLabel(cat.entriesOf(e.id)[0], e), cat.publisherOf(e), yearOf(e) || '', e.pages > 4 ? `${e.pages} p.` : ''].filter(Boolean).join(' · '))}</span></li>`).join('')}</ul></div>` : ''}
     ${read ? `<p class="v-read-plain">✓ ${h(readNote(read))}</p>` : ''}
@@ -4764,7 +4959,7 @@ function membersHtml() {
     return `<li>${ownerBadge(u.name)}${nameEl}<span class="member-role">${roleSel}</span><span class="member-acct">${acct}</span></li>`;
   }).join('');
   const note = mode === 'proxy' ? 'Les rôles suivent les groupes d’Authelia (admins, lecteurs).' : mode === 'oidc' ? 'Les comptes viennent de votre fournisseur d’identité : un nouveau membre se connecte simplement.' : '';
-  return `<section class="panel members"><h3>Membres du foyer</h3><ul class="member-list">${rows}</ul>
+  return `<section class="panel members"><h2 class="panel-t">Membres du foyer</h2><ul class="member-list">${rows}</ul>
     ${note ? `<p class="sub">${note}</p>` : ''}
     <div class="actions">${mode === 'local' ? '<button class="btn small" id="invite-new">Inviter quelqu’un</button>' : ''}${sync.state.online ? '<button class="btn small" id="add-member">Ajouter un membre sans compte (un enfant)</button>' : ''}</div></section>`;
 }
@@ -4897,7 +5092,7 @@ function renderCollection() {
     </section>
     <div class="panel-stack">
     <section class="panel">
-      <h3>À faire</h3>
+      <h2 class="panel-t">À faire</h2>
       ${todo.unverified ? `<div class="todo-row"><span><b>${todo.unverified}</b> livre${todo.unverified > 1 ? 's' : ''} à confirmer <span class="sub">(édition exacte : scanner le code-barre)</span></span><button class="btn small primary" id="go-assoc">Confirmer par étagère</button></div>` : ''}
       ${unplaced.length ? `<div class="todo-row"><span><b>${unplaced.length}</b> livre${unplaced.length > 1 ? 's' : ''} sans numéro de tome <span class="sub">(intégrales : tomes à préciser)</span></span><button class="btn small" id="go-unplaced">Préciser</button></div>` : ''}
       ${drafts ? `<div class="todo-row"><span><b>${drafts}</b> fiche${drafts > 1 ? 's' : ''} à compléter <span class="sub">(titre provisoire${draftsBy.length > 1 || draftsBy[0]?.[0] !== me ? ` : ${draftsBy.map(([o, n]) => `${h(ownerName(o))} ${n}`).join(', ')}` : ''})</span></span>${canEdit() ? '<button class="btn small" id="go-drafts">Compléter</button>' : ''}</div>` : ''}
@@ -4911,7 +5106,7 @@ function renderCollection() {
     ${membersHtml()}
     </div>
     <section class="panel">
-      <h3>Valeurs</h3>
+      <h2 class="panel-t">Valeurs</h2>
       <p>Valeur à neuf <span class="sub" title="Prix éditeur, à défaut le prix actuel en librairie">(prix éditeur)</span> <b>${euros(value)}</b>${noPrice ? ` <span class="sub">· ${noPrice} livre${noPrice > 1 ? 's' : ''} sans prix connu</span>` : ''}</p>
       ${avgOf(VAL_ALL) ? `<p>Prix moyen <b>${euros(avgOf(VAL_ALL))}</b></p>` : ''}
       ${valueTable('Par personne', 'owner', cat.copies)}
@@ -4920,15 +5115,15 @@ function renderCollection() {
       ${estimated ? `<p>Cote de revente <span class="sub">(${nEstimated} livre${nEstimated > 1 ? 's' : ''} estimé${nEstimated > 1 ? 's' : ''} à la main)</span> <b>${euros(estimated)}</b></p>` : '<p class="sub">Cote de revente : à saisir livre par livre (Gérer → l’exemplaire), faute de source fiable.</p>'}
     </section>
     <section class="panel">
-      <h3>Cet appareil</h3>
+      <h2 class="panel-t">Cet appareil</h2>
       <div class="dev-secs"><div class="dev-sec">
-      <h4 class="cap">Couvertures</h4>
+      <h3 class="cap">Couvertures</h3>
       ${'caches' in window ? `<p class="sub">Pour voir les couvertures sans réseau.</p><div class="actions"><button class="btn" id="keep-covers">Garder hors ligne</button></div><p><span class="sub" id="keep-covers-state">${coversKept != null ? `${coversKept} couvertures gardées` : ''}</span></p>` : ''}
       </div><div class="dev-sec">
-      <h4 class="cap">Notifications</h4>
+      <h3 class="cap">Notifications</h3>
       <div id="push-state">${pushSupported() ? '<p class="sub">…</p>' : `<p class="sub">${/iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone ? 'Sur iPhone, ajoutez Tranche à l’écran d’accueil (Partager → Sur l’écran d’accueil) pour recevoir les nouveaux tomes.' : 'Ce navigateur ne reçoit pas de notifications.'}</p>`}</div>
       </div><div class="dev-sec">
-      <h4 class="cap">Synchronisation</h4>
+      <h3 class="cap">Synchronisation</h3>
       <p>${me ? `Connecté : <b>${h(ownerName(me))}</b> <span class="sub">(${h(ROLE_FR[myRole()] ?? myRole())})</span>` : 'Pas encore connecté'}</p>
       ${sync.state.authMode && sync.state.authMode !== 'proxy' ? `<p>${sync.state.authMode === 'local' ? '<button class="link" id="pw-change">Changer de mot de passe</button> · ' : ''}<button class="link" id="logout">Se déconnecter</button></p>` : ''}
       <p class="sub">${st.online ? 'Serveur joignable' : 'Serveur injoignable (hors ligne ou VPN coupé) : tout reste utilisable'}${ago != null ? ` · dernière synchro ${ago < 1 ? 'à l’instant' : `il y a ${ago} min`}` : ''}</p>
@@ -4937,11 +5132,11 @@ function renderCollection() {
       ${st.needLogin ? `<p class="warn">Session expirée : les changements attendent sur cet appareil.</p>` : ''}
       <div class="actions">${st.needLogin ? `<button class="btn primary" id="do-login">Se reconnecter</button>` : ''}<button class="btn" id="do-sync">Synchroniser</button></div>
       </div><div class="dev-sec">
-      <h4 class="cap">Export</h4>
+      <h3 class="cap">Export</h3>
       <p class="sub">${filtered() ? 'La vue filtrée de la bibliothèque' : 'Toute la bibliothèque'} (${libraryItems().length} livres), fabriquée sur cet appareil.</p>
       <div class="actions"><button class="btn" data-export="csv">Tableur (CSV)</button><button class="btn" data-export="json" title="Toute la copie locale, pour une sauvegarde">Sauvegarde (JSON)</button></div>
       </div><div class="dev-sec">
-      <h4 class="cap">Journal des scans</h4>
+      <h3 class="cap">Journal des scans</h3>
       <p class="sub">Chaque code lu : quand, par qui, ce que l’app en a fait et la fiche qu’il désigne.</p>
       <div class="actions"><button class="btn" id="go-journal">Ouvrir le journal</button></div>
       </div></div>
@@ -4973,8 +5168,8 @@ function renderCollection() {
   });
   $('.panel.stats details')?.addEventListener('toggle', (e) => (ui.statsOpen = e.target.open));
   if (pushSupported()) renderPushState();
+  // Le bouton de l'en-tête de ligne (clavier, lecteur d'écran) et toute la ligne (souris, toucher).
   for (const tr of $$('.vals [data-val]', el)) tr.addEventListener('click', () => openValueSheet(tr.dataset.val));
-  for (const tr of $$('.vals [data-val]', el)) tr.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), openValueSheet(tr.dataset.val)));
   $('#go-journal')?.addEventListener('click', () => openJournal());
   $('#keep-covers')?.addEventListener('click', keepCoversOffline);
   $('#go-drafts')?.addEventListener('click', openDraftsSheet);
@@ -5194,9 +5389,9 @@ function startupNudges() {
   if (standalone() || prefs.visits < 2 || cat.copies.length < 10) return;
   const ios = /iPhone|iPad/.test(navigator.userAgent);
   if (ios && nudgedOnce('install')) {
-    toast('Ajoutez Tranche à l’écran d’accueil (Partager → Sur l’écran d’accueil) : elle s’ouvre comme une appli et garde le catalogue hors ligne.', null, 12000);
+    toast('Ajoutez Tranche à l’écran d’accueil (Partager → Sur l’écran d’accueil) : elle s’ouvre comme une appli et garde le catalogue hors ligne.', null, 12000, { low: true });
   } else if (installEvent && nudgedOnce('install')) {
-    toast('Installer Tranche sur cet appareil : elle s’ouvre comme une appli et garde le catalogue hors ligne.', { label: 'Installer', run: () => installEvent?.prompt() }, 12000);
+    toast('Installer Tranche sur cet appareil : elle s’ouvre comme une appli et garde le catalogue hors ligne.', { label: 'Installer', run: () => installEvent?.prompt() }, 12000, { low: true });
   }
 }
 
@@ -5209,7 +5404,7 @@ function nudgeNotifications(ed) {
   const owned = cat.grid(entry.series_id).filter((t) => t.regular && t.state === 'possede');
   const allRead = owned.length >= 2 && owned.every((t) => (cat.linksByEntry.get(t.entry.id) ?? []).some((id) => cat.readOf(id, me)));
   if (!allRead || !nudgedOnce('push')) return;
-  toast(`Vous avez tout lu ${h(de(s?.name ?? 'la série'))}. Être prévenu quand le prochain tome sort ?`, { label: 'Oui', run: pushOn }, 12000);
+  toast(`Vous avez tout lu ${h(de(s?.name ?? 'la série'))}. Être prévenu quand le prochain tome sort ?`, { label: 'Oui', run: pushOn }, 12000, { low: true });
 }
 
 /**
@@ -5408,7 +5603,7 @@ function exportCsv(items) {
   const cell = (v) => {
     if (v == null) return '';
     let t = typeof v === 'number' ? (v / 100).toFixed(2).replace('.', ',') : String(v);
-    if (typeof v !== 'number' && /^[=+\-@]/.test(t)) t = `'${t}`; // jamais une formule dans le tableur
+    if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(t)) t = `'${t}`; // jamais une formule dans le tableur
     return /[;"\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
   };
   const csv = `﻿${cols.join(';')}\r\n${rows.map((r) => cols.map((k) => cell(r[k])).join(';')).join('\r\n')}\r\n`;
@@ -5509,8 +5704,8 @@ function openManual() {
       ${list.length ? `<ul class="list">${list.map(row).join('')}</ul>` : a.verdict ? '' : '<p class="empty">Aucun livre de ce nom chez nous.</p>'}
       ${a.near.length ? `<h3 class="cap">Résultats proches</h3><ul class="list near">${a.near.slice(0, 6).map(row).join('')}</ul>` : ''}
 
-      ${isbn && a.verdict.kind === 'unknown' ? `<h3 class="cap">${a.verdict.noIsbn ? 'Code-barre sans ISBN' : 'Ajouter un livre par son ISBN'}</h3><ul class="list"><li data-isbn="${isbn}"><b>${a.verdict.noIsbn ? `Ajouter le livre au code-barre ${isbn}` : `Ajouter ce livre (ISBN ${isbn})`}</b></li></ul>` : ''}
-      ${isbn && a.verdict.kind !== 'unknown' && mode === 'ajouter' ? `<ul class="list"><li data-add-known="${isbn}"><b>Ajouter mon exemplaire</b><div class="sub">Pour l’enregistrer à votre nom, même si le foyer l’a déjà</div></li></ul>` : ''}`;
+      ${isbn && a.verdict.kind === 'unknown' && canEdit() ? `<h3 class="cap">${a.verdict.noIsbn ? 'Code-barre sans ISBN' : 'Ajouter un livre par son ISBN'}</h3><ul class="list"><li data-isbn="${isbn}"><b>${a.verdict.noIsbn ? `Ajouter le livre au code-barre ${isbn}` : `Ajouter ce livre (ISBN ${isbn})`}</b></li></ul>` : ''}
+      ${isbn && a.verdict.kind !== 'unknown' && mode === 'ajouter' && canEdit() ? `<ul class="list"><li data-add-known="${isbn}"><b>Ajouter mon exemplaire</b><div class="sub">Pour l’enregistrer à votre nom, même si le foyer l’a déjà</div></li></ul>` : ''}`;
   };
   $('#manual-form').onsubmit = (e) => {
     e.preventDefault();
@@ -5613,32 +5808,53 @@ function renderSyncPill(st) {
   const title = st.error ? `${st.error}. ${last}` : last;
   pill.title = title;
   pill.setAttribute('aria-label', `${text}. ${title}`);
+  // Annoncé par une zone vivante à part : le bouton garde son rôle de bouton (« Se reconnecter »).
+  const live = $('#sync-live');
+  if (live && live.textContent !== text) live.textContent = text;
+}
+
+/**
+ * Service worker, enregistré après la première synchro : sur un appareil neuf, son installation télécharge toute
+ * l'application et le lecteur de codes-barres (zxing, 415 Ko compressés), qui partageaient la bande passante avec le
+ * catalogue et retardaient son affichage d'autant (Core Web Vitals, LCP). Déjà installé, il sert l'application
+ * dès l'ouverture, avant cet appel, qui ne fait que chercher une nouvelle version.
+ */
+function registerWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.register('/sw.js').then((r) => {
+    if (r.waiting && navigator.serviceWorker.controller) r.waiting.postMessage({ type: 'hello' });
+    // Nouvelle version installée pendant que la page est ouverte : le bandeau la propose tout de suite (le message
+    // du service worker reste un second chemin).
+    const watch = (w) => w?.addEventListener('statechange', () => {
+      if (w.state === 'installed' && navigator.serviceWorker.controller) showUpdateBar();
+    });
+    watch(r.installing);
+    r.addEventListener('updatefound', () => watch(r.installing));
+    return r.update();
+  }).catch(() => {});
 }
 
 async function boot() {
   if ('serviceWorker' in navigator) {
     // Nouvelle version : le service worker attend ; on propose de recharger plutôt que de couper l'utilisateur.
     navigator.serviceWorker.addEventListener('message', (e) => {
-      if (e.data?.type !== 'update') return;
-      toast('Nouvelle version', {
-        label: 'Recharger',
-        run: async () => {
-          const reg = await navigator.serviceWorker.getRegistration();
-          reg?.waiting?.postMessage({ type: 'skipWaiting' });
-          setTimeout(() => location.reload(), 300);
-        },
-      }, 60000);
+      if (e.data?.type === 'update') showUpdateBar();
     });
     let reloading = false;
+    // Premier passage sur cet appareil : le service worker qui s'installe prend la main (clients.claim) sans rien
+    // changer à la page, déjà à jour ; la recharger coupait la synchro en cours et refaisait tout l'affichage.
+    let hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (reloading) return;
+      // Plus aucun service worker (déconnexion : Clear-Site-Data l'a retiré) : pas de rechargement, qui annulerait
+      // la page de déconnexion en cours d'ouverture. Seule une nouvelle version qui prend la main recharge.
+      if (reloading || !navigator.serviceWorker.controller) return;
+      if (!hadController) {
+        hadController = true;
+        return;
+      }
       reloading = true;
       location.reload();
     });
-    navigator.serviceWorker.register('/sw.js').then((r) => {
-      if (r.waiting && navigator.serviceWorker.controller) r.waiting.postMessage({ type: 'hello' });
-      return r.update();
-    }).catch(() => {});
   }
   if (!location.hash) history.replaceState(null, '', '#/');
   route = parseRoute();
@@ -5710,6 +5926,7 @@ async function boot() {
   // Clavier : Entrée ouvre la réponse (carte verdict) ou va au premier résultat ; ↓ descend dans les résultats ;
   // Échap efface d'abord, puis quitte le champ.
   q.onkeydown = (e) => {
+    if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'Escape') flushSearch();
     const results = () => $$('#view-library:not([hidden]) #lib-results .vcard[data-edition], #view-library:not([hidden]) #lib-results [data-edition], #view-library:not([hidden]) #lib-results [data-series], #view-series:not([hidden]) .vcard[data-edition], #view-series:not([hidden]) .card');
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -5782,7 +5999,21 @@ async function boot() {
     if (tab === 'scan') scanner?.pause(false);
   };
   $('#sheet-backdrop').onclick = dismiss;
+  // Un message survolé ou atteint au clavier ne disparaît pas pendant qu'on le lit (WCAG 2.2.1).
+  const toastEl = $('#toast');
+  toastEl.addEventListener('pointerenter', () => { toasts.hover = true; pauseToast(); });
+  toastEl.addEventListener('pointerleave', () => { toasts.hover = false; resumeToast(); });
+  toastEl.addEventListener('focusin', pauseToast);
+  toastEl.addEventListener('focusout', () => setTimeout(resumeToast, 0));
   $('#sheet').addEventListener('click', (e) => e.target.closest('.sheet-close') && dismiss());
+  // Couverture chargée : ses vraies proportions remplacent la place réservée, et servent aux rendus suivants.
+  document.addEventListener('load', (e) => {
+    const img = e.target;
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains('sized') || !img.naturalHeight) return;
+    const name = decodeURIComponent(img.src.split('/').pop());
+    coverRatios.set(name, (img.naturalWidth / img.naturalHeight).toFixed(3));
+    img.classList.remove('sized');
+  }, true);
   // Une image de couverture qui ne charge pas : d'abord la miniature (gardée hors ligne), puis la vignette dessinée.
   document.addEventListener('error', (e) => {
     const img = e.target;
@@ -5855,7 +6086,7 @@ async function boot() {
   });
 
   // Captures d'écran en local seulement : afficher un verdict sans caméra (aucune opération envoyée).
-  if (location.hostname === '127.0.0.1') window.__tranche = { showVerdict: (isbn) => showVerdict(cat.verdict(isbn)), onCode: (c) => onCode(c) };
+  if (location.hostname === '127.0.0.1') window.__tranche = { showVerdict: (isbn) => showVerdict(cat.verdict(isbn)), onCode: (c) => onCode(c), toast };
   setMode('verifier');
   visited.push(location.hash);
   onRoute({ replaced: true });
@@ -5863,6 +6094,7 @@ async function boot() {
   if (store.volatile) toast('Stockage indisponible ici : le catalogue n’est pas gardé hors ligne. Ouvrez Tranche dans Safari pour l’installer.', null, 8000);
   await sync.sync();
   renderSyncPill(sync.state);
+  registerWorker();
   if (tab === 'scan' && !cat.copies.length) startScanner();
   // Une fois l'écran affiché, les miniatures manquantes arrivent en fond (quelques Ko chacune).
   setTimeout(() => keepCoversOffline(true).catch(() => {}), 3000);

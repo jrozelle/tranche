@@ -66,8 +66,23 @@ export function forgetRefused(pending, refusedOps) {
   return pending;
 }
 
-/** Bornes d'une fiche corrigée à la main : les mêmes que le serveur (src/api.rs, checked_field). */
+/** Bornes d'une fiche corrigée à la main : les mêmes que le serveur (src/api.rs, checked_field, checked_cents). */
 export const EDIT_LIMITS = { text: 300, pages: 5000, priceCents: 500_000 };
+
+/**
+ * Montant saisi en euros (« 14,95 », « 1 499,00 », « 15 € ») : { cents } (null pour un champ vide), ou { error }.
+ * Le seul analyseur des formulaires (prix éditeur, prix d'achat, prix payé, cote) : ni signe, ni exposant, ni point
+ * de milliers ambigu, et les bornes du serveur (0 à 5 000 €). `parseFloat` lisait « -5 » (-5 €), « 1e6 » (1 M€) et
+ * « 1 499,00 » (1 €).
+ */
+export function parseAmount(raw, label = 'Montant') {
+  const t = String(raw ?? '').replace(/[\s€]/g, '');
+  if (t === '') return { cents: null };
+  const m = t.match(/^(\d{1,7})(?:[.,](\d{1,2}))?$/);
+  const cents = m ? Number(m[1]) * 100 + Number((m[2] ?? '0').padEnd(2, '0')) : NaN;
+  if (cents >= 0 && cents <= EDIT_LIMITS.priceCents) return { cents };
+  return { error: `${label} : un montant entre 0 et ${(EDIT_LIMITS.priceCents / 100).toLocaleString('fr-FR')} € (par exemple 14,95).` };
+}
 
 /**
  * « Corriger la fiche » : les champs modifiés, nettoyés ({ changed }), ou la première erreur ({ error, field }).
@@ -99,11 +114,9 @@ export function editionChanges(form, ed, { provisional = false } = {}) {
   const priceRaw = String(form.price ?? '').replace(/[\s €]/g, '');
   const shown = ed.price_cents != null ? (ed.price_cents / 100).toFixed(2).replace('.', ',') : '';
   if (priceRaw !== shown) {
-    const m = priceRaw.match(/^(\d{1,7})(?:[.,](\d{1,2}))?$/);
-    const cents = priceRaw === '' ? null : m ? Number(m[1]) * 100 + Number((m[2] ?? '0').padEnd(2, '0')) : NaN;
-    const max = EDIT_LIMITS.priceCents / 100;
-    if (cents !== null && !(cents >= 0 && cents <= EDIT_LIMITS.priceCents)) return fail('price', `Prix éditeur : un montant entre 0 et ${max.toLocaleString('fr-FR')} € (par exemple 14,95).`);
-    if (cents !== (ed.price_cents ?? null)) changed.price_cents = cents;
+    const p = parseAmount(priceRaw, 'Prix éditeur');
+    if (p.error) return fail('price', p.error);
+    if (p.cents !== (ed.price_cents ?? null)) changed.price_cents = p.cents;
   }
   return { changed };
 }

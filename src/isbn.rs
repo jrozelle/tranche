@@ -48,7 +48,7 @@ fn valid10(s: &str) -> bool {
         _ => return false,
     };
     let sum: u32 = b[..9].iter().enumerate().map(|(i, d)| (10 - i as u32) * (d - b'0') as u32).sum::<u32>() + last;
-    sum % 11 == 0
+    sum.is_multiple_of(11)
 }
 
 #[cfg(test)]

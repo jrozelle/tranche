@@ -36,11 +36,10 @@ pub struct Merged {
 
 impl Merged {
     fn put(&mut self, field: &'static str, v: Option<Value>, src: &'static str) {
-        if let Some(v) = v.filter(|v| !v.is_null() && v.as_str() != Some("")) {
-            if !self.fields.iter().any(|(f, _, _)| *f == field) {
+        if let Some(v) = v.filter(|v| !v.is_null() && v.as_str() != Some(""))
+            && !self.fields.iter().any(|(f, _, _)| *f == field) {
                 self.fields.push((field, v, src));
             }
-        }
     }
 }
 
@@ -74,23 +73,20 @@ pub fn merge(notice: Option<&bnf::Notice>, google: Option<&sources::Partial>, ol
         }
     }
     // Pas de notice BnF : le type se devine d'après Google (catégories, éditeur, pages), plutôt que « autre ».
-    if notice.is_none() {
-        if let Some(t) = google.and_then(type_from_google) {
+    if notice.is_none()
+        && let Some(t) = google.and_then(type_from_google) {
             m.put("book_type", Some(t.into()), "devine");
         }
-    }
     // Une intégrale que la BnF décrit comme un tome (titre « Gideon Falls », n° 2) quand une autre source la nomme
     // « Intégrale Volume 2 » : ce n'est pas le tome 2. Rangée « Intégrale 2 », hors numérotation, sous le titre parlant.
-    if let (Some(n), Some(s)) = (notice, m.series.as_mut()) {
-        if !says_integrale(&n.title) {
-            if let Some(t) = [google, ol].into_iter().flatten().filter_map(|p| p.title.as_deref()).find(|t| says_integrale(t)) {
+    if let (Some(n), Some(s)) = (notice, m.series.as_mut())
+        && !says_integrale(&n.title)
+            && let Some(t) = [google, ol].into_iter().flatten().filter_map(|p| p.title.as_deref()).find(|t| says_integrale(t)) {
                 s.number = s.number.take().map(|v| format!("Intégrale {v}"));
                 if let Some(f) = m.fields.iter_mut().find(|(f, _, _)| *f == "title") {
                     *f = ("title", t.into(), "google");
                 }
             }
-        }
-    }
     // Couverture : celle de la BnF correspond à l'édition française exacte ; Open Library puis Google en repli.
     m.cover_url = notice
         .and_then(|n| n.ark.as_deref())
@@ -1098,11 +1094,10 @@ impl Resolver {
         if let Some(i) = &isbn {
             out.push(("Place des Libraires".into(), format!("https://images.epagine.fr/{}/{i}_1_75.jpg", &i[i.len() - 3..])));
             out.push(("Open Library".into(), format!("https://covers.openlibrary.org/b/isbn/{i}-L.jpg?default=false")));
-            if let Ok(Some(g)) = sources::google_books(&self.http, i).await {
-                if let Some(u) = g.cover_url {
+            if let Ok(Some(g)) = sources::google_books(&self.http, i).await
+                && let Some(u) = g.cover_url {
                     out.push(("Google Livres".into(), u));
                 }
-            }
         }
         if let Some(u) = url {
             let source = if u.contains("bnf.fr") { "BnF" } else if u.contains("google") { "Google Livres" } else { "Open Library" };
@@ -1117,7 +1112,10 @@ impl Resolver {
     /// gardent pas l'ancienne en cache) et verrouillée : aucune source ne la remplacera.
     pub async fn save_cover(&self, database: &db::Db, edition_id: &str, bytes: Vec<u8>) -> Result<String> {
         let eid = edition_id.to_string();
-        let key: String = with_db(database, move |c| Ok(c.query_row("SELECT COALESCE(isbn13, id) FROM edition WHERE id = ?1", [&eid], |r| r.get(0))?)).await?;
+        let key: String = with_db(database, move |c| {
+            c.query_row("SELECT COALESCE(isbn13, id) FROM edition WHERE id = ?1", [&eid], |r| r.get(0)).optional()?.ok_or_else(|| crate::auth::refused("livre inconnu"))
+        })
+        .await?;
         let small = tokio::task::spawn_blocking(move || shrink(&bytes)).await??;
         tokio::fs::create_dir_all(&self.covers_dir).await?;
         let name = format!("{key}-{}.jpg", db::now_ms());
@@ -1144,7 +1142,9 @@ impl Resolver {
     /// « edition_actuelle » : c'est ce que coûterait le remplacer). Chaque recherche une seule fois par livre,
     /// `pace` entre deux. Renvoie le nombre de prix trouvés.
     pub async fn fill_missing_prices(&self, database: &db::Db, pace: std::time::Duration) -> Result<usize> {
-        let todo: Vec<(String, String, String, Option<String>, bool, Option<String>)> = with_db(database, |c| {
+        // (édition, ISBN, titre, premier auteur, prix déjà cherché, éditeur)
+        type Todo = (String, String, String, Option<String>, bool, Option<String>);
+        let todo: Vec<Todo> = with_db(database, |c| {
             Ok(c.prepare(
                 "SELECT DISTINCT e.id, e.isbn13, e.title,
                         (SELECT p.name FROM edition_contributor ec JOIN contributor p ON p.id = ec.contributor_id
@@ -1325,11 +1325,10 @@ pub fn thumbnail(covers_dir: &std::path::Path, name: &str) -> Result<Option<Vec<
     let Ok(src_meta) = std::fs::metadata(&src) else { return Ok(None) };
     let dir = covers_dir.join("vignettes");
     let dst = dir.join(name);
-    if let (Ok(m), Ok(src_time)) = (std::fs::metadata(&dst), src_meta.modified()) {
-        if m.modified().map(|t| t >= src_time).unwrap_or(false) {
+    if let (Ok(m), Ok(src_time)) = (std::fs::metadata(&dst), src_meta.modified())
+        && m.modified().map(|t| t >= src_time).unwrap_or(false) {
             return Ok(Some(std::fs::read(&dst)?));
         }
-    }
     let img = image::open(&src)?;
     let img = if img.width() > THUMB_WIDTH { img.resize(THUMB_WIDTH, 10_000, image::imageops::FilterType::Triangle) } else { img };
     let mut out = Vec::new();
@@ -1349,10 +1348,16 @@ pub fn cover_host_allowed(url: &str) -> bool {
         && matches!(u.host_str(), Some("images.epagine.fr" | "covers.openlibrary.org" | "catalogue.bnf.fr" | "books.google.com" | "books.googleusercontent.com"))
 }
 
+/// Un fichier qui n'est pas une image, ou trop petite, est un refus (400) qui dit quoi faire, pas une erreur du serveur.
 fn shrink(bytes: &[u8]) -> Result<Vec<u8>> {
-    let img = image::load_from_memory(bytes)?;
+    let img = image::load_from_memory(bytes).map_err(|e| {
+        tracing::info!("image illisible : {e}");
+        crate::auth::refused("ce fichier n’est pas une image lisible (JPEG, PNG ou WebP)")
+    })?;
     // Vignettes « image non disponible » des sources : trop petites pour être une vraie couverture.
-    anyhow::ensure!(img.width() >= 200 && img.height() >= 250, "vignette de remplacement ({}x{})", img.width(), img.height());
+    if img.width() < 200 || img.height() < 250 {
+        return Err(crate::auth::refused(&format!("image trop petite pour une couverture ({} × {} pixels ; 200 × 250 au moins)", img.width(), img.height())));
+    }
     let img = if img.height() > 480 { img.resize(10_000, 480, image::imageops::FilterType::Lanczos3) } else { img };
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82).encode_image(&img.to_rgb8())?;

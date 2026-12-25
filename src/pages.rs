@@ -5,7 +5,7 @@ use crate::api::AppState;
 use crate::{auth, resolve};
 use axum::{
     extract::{Form, Path, Query, State},
-    http::{header, Extensions, HeaderMap, HeaderValue, StatusCode},
+    http::{header, Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -64,11 +64,10 @@ pub struct LoginQuery {
 pub async fn login_page(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
     let next = auth::safe_next(&q.next);
     // Déjà connecté : pas de formulaire, retour direct.
-    if let Some(token) = st.auth.session_token(&headers) {
-        if let Ok(Some(_)) = resolve::with_db(&st.db, move |c| auth::session_user(c, &token)).await {
+    if let Some(token) = st.auth.session_token(&headers)
+        && let Ok(Some(_)) = resolve::with_db(&st.db, move |c| auth::session_user(c, &token)).await {
             return (StatusCode::FOUND, [(header::LOCATION, next)]).into_response();
         }
-    }
     match st.auth.mode {
         auth::Mode::Proxy => (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response(),
         auth::Mode::Oidc => {
@@ -78,7 +77,7 @@ pub async fn login_page(State(st): State<AppState>, headers: HeaderMap, Query(q)
                 Ok(ep) => ep,
                 Err(e) => {
                     tracing::warn!("découverte OIDC : {e:#}");
-                    return page("Connexion impossible", "<p class=\"err\">Le fournisseur d’identité ne répond pas. Réessayez dans un instant.</p><a class=\"btn\" href=\"/login\">Réessayer</a>");
+                    return login_failed(&e);
                 }
             };
             let auth_url = ep.authorization.clone();
@@ -193,19 +192,43 @@ pub async fn setup_post(State(st): State<AppState>, headers: HeaderMap, Form(f):
     }
 }
 
-fn urlencode(s: &str) -> String {
+pub fn urlencode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// Déconnexion : session effacée, cookies retirés (l'ancien nom compris), retour à la connexion.
+/// Déconnexion : session effacée, cookies retirés (l'ancien nom compris), données du site effacées du navigateur.
+/// En OIDC, retourner à /login rouvrait aussitôt une session sans rien demander tant que celle du fournisseur
+/// vivait : on passe donc par la déconnexion du fournisseur (auth::provider_logout), ou à défaut on s'arrête sur
+/// une page « Vous êtes déconnecté », sans redirection automatique (OpenID Connect RP-Initiated Logout 1.0 ;
+/// ASVS 5.0 V7.4.1).
 pub async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
     for token in [st.auth.session_token(&headers), auth::cookie(&headers, auth::COOKIE)].into_iter().flatten() {
         let _ = resolve::with_db(&st.db, move |c| auth::end_session(c, &token)).await;
     }
-    let to = if st.auth.mode == auth::Mode::Proxy { "/" } else { "/login" };
     let mut cookies = vec![st.auth.session_cookie(None, 0)];
     cookies.extend(st.auth.legacy_cookie_clear());
-    with_cookies((StatusCode::SEE_OTHER, [(header::LOCATION, to)]).into_response(), cookies)
+    let mut res = match (&st.auth.mode, st.auth.oidc.clone()) {
+        (auth::Mode::Oidc, Some(cfg)) => {
+            let http = st.resolver.http.clone();
+            let ep = st.oidc.get_or_try_init(|| auth::discover(&http, &cfg.issuer)).await.ok();
+            match auth::provider_logout(&cfg, ep) {
+                Some(url) => (StatusCode::SEE_OTHER, [(header::LOCATION, url)]).into_response(),
+                None => page(
+                    "Vous êtes déconnecté",
+                    "<p>Tranche est fermé sur cet appareil : le catalogue, la file d’envoi et les couvertures gardées hors ligne en ont été effacés.</p>\
+<p class=\"hint\">Votre session chez le fournisseur d’identité reste ouverte : « Se reconnecter » ne vous demandera sans doute pas de mot de passe. Pour la fermer aussi, déconnectez-vous de son portail.</p>\
+<a class=\"btn\" href=\"/login\">Se reconnecter</a>",
+                ),
+            }
+        }
+        (auth::Mode::Local, _) => (StatusCode::SEE_OTHER, [(header::LOCATION, "/login")]).into_response(),
+        _ => (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response(),
+    };
+    // Rien de la personne ne reste dans ce navigateur : cache HTTP, IndexedDB, couvertures (Cache Storage) et service
+    // worker. L'application vide déjà IndexedDB et les couvertures avant de venir ici ; l'en-tête couvre une
+    // déconnexion ouverte directement. Pas "cookies" : il effacerait ceux des autres applications du domaine.
+    res.headers_mut().insert(HeaderName::from_static("clear-site-data"), HeaderValue::from_static("\"cache\", \"storage\""));
+    with_cookies(res, cookies)
 }
 
 pub async fn invitation_page(State(st): State<AppState>, Path(token): Path<String>) -> Response {
@@ -309,12 +332,10 @@ pub async fn oidc_callback(State(st): State<AppState>, headers: HeaderMap, ext: 
     let result = async {
         let ep = st.oidc.get_or_try_init(|| auth::discover(&http, &cfg.issuer)).await?;
         let (name, display, groups, sub) = auth::oidc_identity(&http, &cfg, ep, &q.code, &verifier).await?;
-        if let Some(f) = &forwarded {
-            anyhow::ensure!(
-                auth::clean_login(&f.user).as_deref() == Some(name.as_str()),
-                "le portail vous connaît comme « {} », le fournisseur d’identité comme « {name} » : reconnectez-vous",
-                f.user
-            );
+        if let Some(f) = &forwarded
+            && auth::clean_login(&f.user).as_deref() != Some(name.as_str())
+        {
+            return Err(auth::refused(&format!("le portail vous connaît comme « {} », le fournisseur d’identité comme « {name} » : reconnectez-vous", f.user)));
         }
         let ua = agent(&headers);
         resolve::with_db(&st.db, move |c| {
@@ -328,7 +349,26 @@ pub async fn oidc_callback(State(st): State<AppState>, headers: HeaderMap, ext: 
         Ok(token) => signed_in(&st, &token, &next),
         Err(e) => {
             tracing::warn!("connexion OIDC : {e:#}");
-            page("Connexion impossible", &format!("<p class=\"err\">{}</p><a class=\"btn\" href=\"/login\">Réessayer</a>", esc(&format!("{e:#}"))))
+            login_failed(&e)
         }
     }
+}
+
+/// Connexion OIDC impossible, dit à la personne sans détail technique (le journal le garde) : ce qui la concerne
+/// (compte sans accès, autre personne au portail) tel quel ; un fournisseur injoignable ; sinon une configuration à
+/// revoir (issuer, jeton d'identité…), que seule une personne qui administre Tranche peut corriger (Nielsen n° 9).
+fn login_failed(e: &anyhow::Error) -> Response {
+    let msg = if let Some(r) = e.chain().find_map(|c| c.downcast_ref::<auth::Refused>()) {
+        format!("{}.", capitalize(&r.0))
+    } else if e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some()) {
+        "Le fournisseur d’identité ne répond pas. Réessayez dans un instant.".into()
+    } else {
+        "La connexion au fournisseur d’identité est mal réglée : prévenez la personne qui administre Tranche (le détail est dans le journal du serveur).".into()
+    };
+    page("Connexion impossible", &format!("<p class=\"err\">{}</p><a class=\"btn\" href=\"/login\">Réessayer</a>", esc(&msg)))
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }

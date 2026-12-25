@@ -191,31 +191,28 @@ fn parse_record(rec: roxmltree::Node) -> Notice {
     n.audience = sub(first("100"), 'a').and_then(|a| a.get(17..20).map(|x| x.trim().to_string())).filter(|x| !x.is_empty());
 
     // 461 est la vraie série ; 225 est parfois une collection d'éditeur, en repli seulement.
-    if let Some(f) = first("461") {
-        if let Some(t) = sub(Some(f), 't') {
+    if let Some(f) = first("461")
+        && let Some(t) = sub(Some(f), 't') {
             n.series = Some(SeriesRef { title: clean_title(t), number: sub(Some(f), 'v'), bnf_id: sub(Some(f), '0') });
         }
-    }
-    if n.series.is_none() {
-        if let (Some(t), Some(v)) = (sub(first("225"), 'a'), sub(first("225"), 'v')) {
+    if n.series.is_none()
+        && let (Some(t), Some(v)) = (sub(first("225"), 'a'), sub(first("225"), 'v')) {
             // Une collection (225) ne fait une série que si elle numérote vraiment ses livres (« 12 », pas « [3] »
             // ni « coffret ») : sinon un simple livre d'une collection d'éditeur devenait une série suivie.
             if !publisher_collection(&t, &v) && crate::db::is_regular_number(v.trim()) {
                 n.series = Some(SeriesRef { title: clean_title(t), number: Some(v), bnf_id: None });
             }
         }
-    }
     // Un titre propre vaut mieux qu'un titre égal à la série (« Lanfeust de Troy », $e « l'ivoire… »).
     // Une simple mention de genre (« roman », « récit ») n'est pas un titre : on garde alors le titre, sans elle.
     if n.subtitle.as_deref().is_some_and(is_genre) {
         n.subtitle = None;
     }
-    if let (Some(s), Some(sub_t)) = (&n.series, &n.subtitle) {
-        if crate::db::name_key(&s.title) == crate::db::name_key(&n.title) {
+    if let (Some(s), Some(sub_t)) = (&n.series, &n.subtitle)
+        && crate::db::name_key(&s.title) == crate::db::name_key(&n.title) {
             n.title = sub_t.clone();
             n.subtitle = None;
         }
-    }
 
     for (_, f) in fields.iter().filter(|(t, _)| matches!(*t, "700" | "701" | "702")) {
         let Some(last) = sub(Some(f), 'a') else { continue };

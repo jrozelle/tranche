@@ -49,6 +49,12 @@ pub async fn refresh_trickle(database: db::Db, http: reqwest::Client, pace: std:
         }
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
+    // Puis les tomes connus par leur seul titre : leur édition, et avec elle leur couverture.
+    match editions_for_bare_tomes(&database, &http, None, 100).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("{n} tome(s) sans édition pourvus d'après Google Books"),
+        Err(e) => tracing::warn!("tomes sans édition : {e:#}"),
+    }
     loop {
         let next: Option<(String, String)> = resolve::with_db(&database, |c| {
             Ok(c.query_row(
@@ -164,6 +170,115 @@ pub async fn fill_gaps(database: &db::Db, http: &reqwest::Client, series_id: &st
     })
     .await?;
     Ok(n)
+}
+
+/// Tomes connus sans aucune édition (titres venus de Wikidata ou saisis à la main) : une recherche Google Books par
+/// tome, sur son titre et l'auteur principal de la série. Retenue : la première édition française papier, de l'un
+/// des auteurs de la série, dont le titre (ou le sous-titre) est celui du tome, pas une intégrale ; celle du même
+/// éditeur que les livres connus d'abord. Sa couverture viendra ensuite par la reprise des couvertures.
+/// `series_id` à None : toutes les séries. Renvoie le nombre de tomes pourvus.
+pub async fn editions_for_bare_tomes(database: &db::Db, http: &reqwest::Client, series_id: Option<&str>, limit: usize) -> Result<usize> {
+    struct Bare { entry: String, series: String, series_name: String, title: String, authors: Vec<String>, publishers: Vec<String> }
+    let sid = series_id.map(str::to_string);
+    let todo: Vec<Bare> = resolve::with_db(database, move |c| {
+        let rows: Vec<(String, String, String, String)> = c
+            .prepare(
+                "SELECT e.id, s.id, s.name, e.title FROM series_entry e JOIN series s ON s.id = e.series_id AND s.deleted_at IS NULL
+                  WHERE e.deleted_at IS NULL AND e.title IS NOT NULL AND (?1 IS NULL OR s.id = ?1)
+                    AND NOT EXISTS (SELECT 1 FROM series_entry_edition l WHERE l.entry_id = e.id AND l.deleted_at IS NULL)
+                  ORDER BY s.followed DESC, s.name, e.sort_key LIMIT ?2",
+            )?
+            .query_map(rusqlite::params![sid, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::new();
+        for (entry, series, series_name, title) in rows {
+            // Auteurs de la série, le plus fréquent d'abord.
+            let authors: Vec<String> = c
+                .prepare(
+                    "SELECT co.name FROM series_entry e JOIN series_entry_edition l ON l.entry_id = e.id AND l.deleted_at IS NULL
+                       JOIN edition_contributor ec ON ec.edition_id = l.edition_id AND ec.deleted_at IS NULL AND ec.role IN ('auteur', 'scenario')
+                       JOIN contributor co ON co.id = ec.contributor_id
+                      WHERE e.series_id = ?1 AND e.deleted_at IS NULL GROUP BY co.id ORDER BY count(*) DESC, co.name",
+                )?
+                .query_map([&series], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if authors.is_empty() {
+                continue;
+            }
+            let publishers: Vec<String> = c
+                .prepare(
+                    "SELECT DISTINCT ed.publisher FROM series_entry e JOIN series_entry_edition l ON l.entry_id = e.id AND l.deleted_at IS NULL
+                       JOIN edition ed ON ed.id = l.edition_id WHERE e.series_id = ?1 AND ed.publisher IS NOT NULL",
+                )?
+                .query_map([&series], |r| r.get::<_, String>(0))?
+                .filter_map(|p| p.ok().map(|p| db::name_key(&p)))
+                .collect();
+            out.push(Bare { entry, series, series_name, title, authors, publishers });
+        }
+        Ok(out)
+    })
+    .await?;
+    let mut found = Vec::new();
+    for b in &todo {
+        let hits = sources::google_search(http, &format!("intitle:\"{}\" inauthor:\"{}\"", b.title, b.authors[0])).await?;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if let Some((isbn, p)) = pick_tome_edition(&hits, &b.title, &b.series_name, &b.authors, &b.publishers) {
+            found.push((b.entry.clone(), b.series.clone(), b.series_name.clone(), b.title.clone(), isbn.clone(), p.clone()));
+        }
+    }
+    let n = found.len();
+    if n == 0 {
+        return Ok(0);
+    }
+    resolve::with_db(database, move |c| {
+        let tx = c.transaction()?;
+        for (entry, sid, sname, title, isbn, p) in &found {
+            // Déjà rangée ailleurs (un autre tome, une autre série) : on ne la déplace pas.
+            let elsewhere: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM edition ed JOIN series_entry_edition l ON l.edition_id = ed.id AND l.deleted_at IS NULL WHERE ed.isbn13 = ?1)",
+                [isbn],
+                |r| r.get(0),
+            )?;
+            if elsewhere {
+                continue;
+            }
+            let eid = resolve::upsert_edition(&tx, isbn, &resolve::merge(None, Some(p), None), false)?;
+            db::link_entry_edition(&tx, entry, &eid)?;
+            tracing::info!("série {sid} ({sname}) : « {title} » trouvé chez Google Books ({isbn})");
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    Ok(n)
+}
+
+/// L'édition d'un tome parmi des résultats Google Books : voir `editions_for_bare_tomes`.
+fn pick_tome_edition<'a>(
+    hits: &'a [(String, sources::Partial)],
+    title: &str,
+    series_name: &str,
+    authors: &[String],
+    publishers: &[String],
+) -> Option<&'a (String, sources::Partial)> {
+    let k = db::name_key(title);
+    let skey = db::name_key(series_name);
+    // Un auteur se reconnaît à son nom de famille (« R.A. Salvatore » / « R. A. Salvatore »).
+    let surnames: Vec<String> = authors.iter().filter_map(|a| db::name_key(a).split_whitespace().last().map(str::to_string)).collect();
+    let ok = |(isbn, p): &&(String, sources::Partial)| {
+        let t = db::name_key(p.title.as_deref().unwrap_or(""));
+        let sub = db::name_key(p.subtitle.as_deref().unwrap_or(""));
+        let named = t == k || sub == k || (t.starts_with(&skey) && t.ends_with(&format!(" {k}")));
+        (isbn.starts_with("9782") || isbn.starts_with("97910"))
+            && !p.ebook
+            && named
+            && !resolve::says_integrale(&format!("{t} {sub}"))
+            && p.authors.iter().any(|a| { let a = db::name_key(a); surnames.iter().any(|s| a.split_whitespace().any(|w| w == s)) })
+    };
+    let same_publisher = |p: &sources::Partial| {
+        p.publisher.as_deref().is_some_and(|x| { let x = db::name_key(x); publishers.iter().any(|k| k.contains(&x) || x.contains(k.as_str())) })
+    };
+    hits.iter().filter(ok).find(|(_, p)| same_publisher(p)).or_else(|| hits.iter().find(ok))
 }
 
 /// Intégrales que la BnF numérote comme des tomes (« Gideon Falls » n° 2, à côté de « Péché originel » n° 2) :
@@ -376,6 +491,30 @@ pub async fn complete_from_wikidata(database: &db::Db, http: &reqwest::Client, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edition_d_un_tome_par_son_titre() {
+        let hit = |isbn: &str, title: &str, sub: Option<&str>, author: &str, publisher: Option<&str>, ebook: bool| {
+            (isbn.to_string(), sources::Partial {
+                title: Some(title.into()), subtitle: sub.map(Into::into), authors: vec![author.into()],
+                publisher: publisher.map(Into::into), ebook, ..Default::default()
+            })
+        };
+        let hits = vec![
+            hit("9782221127520", "Saga - Tome 5 Les Hérétiques", None, "Alice Martin", Some("Laffont"), true),
+            hit("9781111111111", "Les Hérétiques", None, "Alice Martin", Some("Pocket"), false),
+            hit("9782221252338", "Les hérétiques", None, "Alice Martin", None, false),
+            hit("9782266028134", "La Saga Tome 5", Some("Les Hérétiques"), "Alice Martin", Some("Pocket"), false),
+            hit("9782000000001", "Les hérétiques", None, "Bob Durand", Some("Pocket"), false),
+        ];
+        let pick = |pubs: &[&str]| {
+            let pubs: Vec<String> = pubs.iter().map(|p| db::name_key(p)).collect();
+            pick_tome_edition(&hits, "Les hérétiques", "La saga", &["A. Martin".into()], &pubs).map(|(i, _)| i.as_str())
+        };
+        // Même éditeur que les livres connus d'abord ; ni ebook, ni édition étrangère, ni autre auteur.
+        assert_eq!(pick(&["Pocket"]), Some("9782266028134"));
+        assert_eq!(pick(&[]), Some("9782221252338"));
+    }
 
     fn notice(title: &str, number: &str, pages: i64) -> bnf::Notice {
         bnf::Notice {

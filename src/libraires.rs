@@ -148,7 +148,7 @@ pub async fn fetch(http: &reqwest::Client, isbn13: &str) -> Result<Option<Detail
 /// du titre et le nom de l'auteur (ou de l'éditeur) sont écartés. Renvoie (prix, ISBN de cette édition).
 pub async fn current_edition_price(http: &reqwest::Client, title: &str, author: Option<&str>, publisher: Option<&str>, pace: Duration) -> Result<Option<(i64, String)>> {
     let words: Vec<String> = db::name_key(title).split(' ').filter(|w| w.len() >= 3).map(str::to_string).collect();
-    let last = author.and_then(|a| db::name_key(a).split(' ').filter(|w| w.len() >= 3).last().map(str::to_string));
+    let last = author.and_then(|a| db::name_key(a).split(' ').rfind(|w| w.len() >= 3).map(str::to_string));
     // La maison telle que l'écrivent les adresses du site (« le-livre-de-poche », « pocket ») ; la Librairie
     // générale française est Le Livre de poche.
     let house = publisher.map(db::name_key).map(|p| {

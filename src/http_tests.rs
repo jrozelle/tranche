@@ -20,10 +20,20 @@ async fn spawn(app: Router) -> SocketAddr {
     addr
 }
 
-fn temp_dir(tag: &str) -> std::path::PathBuf {
+/// Dossier temporaire d'un essai, effacé à la fin de l'essai (Drop), même en échec : `cargo test` ne laisse plus
+/// une douzaine de dossiers dans /tmp (en mémoire sur certaines machines) à chaque passage.
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(tag: &str) -> TempDir {
     let d = std::env::temp_dir().join(format!("tranche-essai-{tag}-{}", db::new_id()));
     std::fs::create_dir_all(&d).unwrap();
-    d
+    TempDir(d)
 }
 
 /// Fournisseur OIDC simulé : découverte, jeton (avec un jeton d'identité, non signé : Tranche n'en lit que les
@@ -37,8 +47,13 @@ async fn fake_idp(identity: Arc<Mutex<Value>>, forge: Arc<Mutex<Value>>) -> Stri
     let discovery = get(move || {
         let b = b.lock().unwrap().clone();
         let issuer = f.lock().unwrap()["issuer"].as_str().map_or_else(|| b.clone(), str::to_string);
+        let end = f.lock().unwrap()["end_session_endpoint"].clone();
         async move {
-            Json(json!({ "issuer": issuer, "authorization_endpoint": format!("{b}/authorize"), "token_endpoint": format!("{b}/token"), "userinfo_endpoint": format!("{b}/userinfo") }))
+            let mut meta = json!({ "issuer": issuer, "authorization_endpoint": format!("{b}/authorize"), "token_endpoint": format!("{b}/token"), "userinfo_endpoint": format!("{b}/userinfo") });
+            if !end.is_null() {
+                meta["end_session_endpoint"] = end;
+            }
+            Json(meta)
         }
     });
     let (b, i) = (base.clone(), identity.clone());
@@ -68,6 +83,8 @@ struct Server {
     base: String,
     db: db::Db,
     http: Client,
+    /// Données de l'essai (page d'accueil, couvertures, clé VAPID), effacées avec le serveur.
+    _dir: TempDir,
 }
 
 impl Server {
@@ -77,7 +94,13 @@ impl Server {
     }
 
     async fn start_mode(mode: auth::Mode, trusted: &str, issuer: &str) -> Self {
-        let dir = temp_dir("serveur");
+        Self::start_with(mode, trusted, issuer, None).await
+    }
+
+    /// `logout_url` : TRANCHE_OIDC_LOGOUT_URL.
+    async fn start_with(mode: auth::Mode, trusted: &str, issuer: &str, logout_url: Option<&str>) -> Self {
+        let tmp = temp_dir("serveur");
+        let dir = tmp.0.clone();
         let web = dir.join("web");
         std::fs::create_dir_all(&web).unwrap();
         std::fs::write(web.join("index.html"), "<!DOCTYPE html><title>Tranche</title>").unwrap();
@@ -91,6 +114,7 @@ impl Server {
                 public_url: "https://tranche.example.org".into(),
                 admin_group: "admins".into(),
                 allowed_groups: vec!["famille".into(), "admins".into()],
+                logout_url: logout_url.map(str::to_string),
             }),
             cookie_secure: true,
             admin_group: "admins".into(),
@@ -106,7 +130,7 @@ impl Server {
         };
         let addr = spawn(api::app(state, web)).await;
         let http = Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-        Self { base: format!("http://{addr}"), db: database, http }
+        Self { base: format!("http://{addr}"), db: database, http, _dir: tmp }
     }
 
     fn sql<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> T) -> T {
@@ -232,7 +256,13 @@ async fn oidc_login_bound_to_browser() {
     // Le portail de confiance connaît quelqu'un d'autre dans ce navigateur : refusé, plutôt qu'une session aussitôt fermée.
     let oidc_cookie = format!("__Host-tranche_oidc={state}");
     let r = s.get(&callback, &[("Cookie", &oidc_cookie), ("Remote-User", "bob"), ("Remote-Groups", "famille")]).await;
-    assert!(r.text().await.unwrap().contains("le portail vous connaît comme « bob »"));
+    assert!(r.text().await.unwrap().contains("Le portail vous connaît comme « bob »"));
+
+    // Reconnexion après une session expirée : retour à la page où l'on était (et jamais ailleurs que sur le site).
+    let r = s.get("/api/login?next=%2F%23livre%2Fabc", &[]).await;
+    assert_eq!(location(&r), "/login?next=%2F%23livre%2Fabc");
+    let r = s.get("/api/login?next=https%3A%2F%2Fevil.example", &[]).await;
+    assert_eq!(location(&r), "/login?next=%2F");
 
     // Le bon navigateur.
     let start = s.get("/login", &[]).await;
@@ -263,7 +293,9 @@ async fn oidc_rejects_other_issuer() {
     let s = Server::start("", &idp).await;
     let r = s.get("/login", &[]).await;
     assert_eq!(r.status(), StatusCode::OK, "pas de redirection vers un fournisseur qui se dit un autre");
-    assert!(r.text().await.unwrap().contains("Connexion impossible"));
+    let html = r.text().await.unwrap();
+    // Un réglage à revoir, pas « ne répond pas » (Nielsen n° 9), et sans le détail technique (il est au journal).
+    assert!(html.contains("Connexion impossible") && html.contains("mal réglée") && !html.contains("ne répond pas") && !html.contains("faux.example"), "{html}");
 
     /// Une connexion complète dans le même navigateur : /login, puis le retour du fournisseur.
     async fn callback(s: &Server) -> Response {
@@ -283,7 +315,8 @@ async fn oidc_rejects_other_issuer() {
         let r = callback(&s).await;
         assert_eq!(r.status(), StatusCode::OK, "{claims}");
         assert!(set_cookies(&r).iter().all(|c| !c.starts_with("__Host-tranche_session=")), "pas de session : {claims}");
-        assert!(r.text().await.unwrap().contains("Connexion impossible"), "{claims}");
+        let html = r.text().await.unwrap();
+        assert!(html.contains("Connexion impossible") && html.contains("mal réglée") && !html.contains("jeton d"), "{claims} : {html}");
     }
     assert_eq!(s.sql(|c| c.query_row("SELECT count(*) FROM session", [], |r| r.get::<_, i64>(0)).unwrap()), 0);
     // Le vrai fournisseur : la session s'ouvre (le refus ci-dessus tient bien au faux issuer).
@@ -291,6 +324,42 @@ async fn oidc_rejects_other_issuer() {
     let r = callback(&s).await;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
     assert!(set_cookies(&r).iter().any(|c| c.starts_with("__Host-tranche_session=")));
+}
+
+/// OIDC : « Se déconnecter » ne rouvre pas aussitôt une session. Sans déconnexion connue du fournisseur, une page
+/// « Vous êtes déconnecté » sans redirection ; avec TRANCHE_OIDC_LOGOUT_URL, ou un end_session_endpoint annoncé
+/// (prioritaire), le navigateur y est envoyé. Toujours : session effacée, Clear-Site-Data.
+#[tokio::test]
+async fn oidc_logout() {
+    let identity = Arc::new(Mutex::new(json!({ "sub": "s-alice", "preferred_username": "alice", "groups": ["famille"] })));
+    let forge = Arc::new(Mutex::new(json!({})));
+    let idp = fake_idp(identity, forge.clone()).await;
+    async fn logout(s: &Server) -> Response {
+        let token = s.sql(|c| {
+            db::ensure_user(c, "alice", "Alice", "member").unwrap();
+            auth::create_session(c, "alice", "essai").unwrap()
+        });
+        let r = s.get("/logout", &[("Cookie", &format!("__Host-tranche_session={token}"))]).await;
+        assert_eq!(s.sql(|c| c.query_row("SELECT count(*) FROM session", [], |r| r.get::<_, i64>(0)).unwrap()), 0, "session effacée");
+        assert_eq!(r.headers()["clear-site-data"], "\"cache\", \"storage\"");
+        assert!(set_cookies(&r).iter().any(|c| c.starts_with("__Host-tranche_session=;") && c.contains("Max-Age=0")));
+        r
+    }
+    let s = Server::start("", &idp).await;
+    let r = logout(&s).await;
+    assert_eq!(r.status(), StatusCode::OK, "pas de retour automatique vers /login");
+    let html = r.text().await.unwrap();
+    assert!(html.contains("Vous êtes déconnecté") && html.contains("href=\"/login\""), "{html}");
+
+    let rd = "https://auth.example.org/logout?rd=https://tranche.example.org/";
+    let s = Server::start_with(auth::Mode::Oidc, "", &idp, Some(rd)).await;
+    let r = logout(&s).await;
+    assert_eq!((r.status(), location(&r)), (StatusCode::SEE_OTHER, rd.to_string()));
+
+    *forge.lock().unwrap() = json!({ "end_session_endpoint": format!("{idp}/end") });
+    let s = Server::start_with(auth::Mode::Oidc, "", &idp, Some(rd)).await;
+    let r = logout(&s).await;
+    assert_eq!((r.status(), location(&r)), (StatusCode::SEE_OTHER, format!("{idp}/end?client_id=tranche")));
 }
 
 /// Cookie de session renommé : l'ancien est accepté une fois, puis remplacé ; pas de reconnexion.
@@ -392,6 +461,99 @@ async fn share_cookies_host_prefix() {
     assert!(r.text().await.unwrap().contains("code-barre de livre"));
 }
 
+/// Deux onglets envoient en même temps la même file d'opérations : chaque opération est appliquée une fois, et
+/// chaque envoi reçoit un succès (RFC 9110 § 9.2.2), jamais « UNIQUE constraint failed ».
+#[tokio::test]
+async fn concurrent_duplicate_ops() {
+    let s = Server::start("", "http://127.0.0.1:1").await;
+    let (token, ed) = s.sql(|c| {
+        db::ensure_user(c, "alice", "Alice", "member").unwrap();
+        let ed = db::new_id();
+        c.execute("INSERT INTO edition (id, title, created_at, updated_at) VALUES (?1, 'Largo Winch 3', 0, 0)", [&ed]).unwrap();
+        (auth::create_session(c, "alice", "essai").unwrap(), ed)
+    });
+    let cookie = format!("__Host-tranche_session={token}");
+    let ops: Vec<Value> = (0..6).map(|i| json!({ "op_id": format!("panier-{i}"), "kind": "basket", "key": format!("t{i}"), "on": true })).chain([json!({ "op_id": "ajout", "kind": "add_copy", "copy_id": "c1", "edition_id": ed })]).collect();
+    // Quatre envois partis ensemble (tâches distinctes), comme deux onglets qui reviennent en ligne.
+    let tasks: Vec<_> = (0..4)
+        .map(|_| {
+            let req = s.http.post(format!("{}/api/ops", s.base)).header("Cookie", &cookie).header("X-Requested-With", "x").json(&json!({ "ops": ops }));
+            tokio::spawn(async move { req.send().await.unwrap().json::<Value>().await.unwrap() })
+        })
+        .collect();
+    for t in tasks {
+        let body = t.await.unwrap();
+        for res in body["results"].as_array().unwrap() {
+            assert_eq!(res["ok"], true, "{res}");
+        }
+    }
+    let (copies, applied) = s.sql(|c| {
+        let n = |q: &str| c.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap();
+        (n("SELECT count(*) FROM copy"), n("SELECT count(*) FROM applied_op"))
+    });
+    assert_eq!((copies, applied), (1, 7));
+}
+
+/// Erreurs de la demande : 400 avec une phrase en français, jamais 500 ni le texte d'une bibliothèque (RFC 9110
+/// § 15.5) : partage d'un objet absent, fichier qui n'est pas une image, couverture d'un livre inconnu.
+#[tokio::test]
+async fn client_errors_are_400() {
+    let s = Server::start("", "http://127.0.0.1:1").await;
+    let (token, ed) = s.sql(|c| {
+        db::ensure_user(c, "alice", "Alice", "member").unwrap();
+        let ed = db::new_id();
+        c.execute("INSERT INTO edition (id, title, created_at, updated_at) VALUES (?1, 'Largo Winch 3', 0, 0)", [&ed]).unwrap();
+        (auth::create_session(c, "alice", "essai").unwrap(), ed)
+    });
+    let cookie = format!("__Host-tranche_session={token}");
+    let send = |req: reqwest::RequestBuilder| req.header("Cookie", &cookie).header("X-Requested-With", "x").send();
+    let r = send(s.http.post(format!("{}/api/share", s.base)).json(&json!({ "kind": "livre", "target": "absent" }))).await.unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(r.json::<Value>().await.unwrap()["error"].as_str().unwrap().starts_with("rien à partager"));
+    for id in [ed.as_str(), "inconnue"] {
+        let r = send(s.http.put(format!("{}/api/covers/{id}", s.base)).body("ceci n'est pas une image")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{id}");
+        let msg = r.json::<Value>().await.unwrap()["error"].as_str().unwrap().to_string();
+        assert!(msg == "ce fichier n’est pas une image lisible (JPEG, PNG ou WebP)" || msg == "livre inconnu", "{msg}");
+    }
+}
+
+/// Pages partagées : en prod, Traefik remplace l'en-tête Referrer-Policy de Tranche (no-referrer) par le sien sur
+/// toutes les réponses. La balise <meta name="referrer"> l'emporte pour le document (Referrer Policy § 4.1, HTML) :
+/// le jeton de l'adresse ne part chez aucun libraire ; les liens sortants portent aussi rel="noreferrer".
+fn referrer_meta(html: &str) {
+    assert!(html.contains(r#"<meta name="referrer" content="no-referrer">"#), "{html}");
+    for link in html.split("<a ").skip(1) {
+        let tag = &link[..link.find('>').unwrap()];
+        if tag.contains("href=\"http") {
+            assert!(tag.contains("noreferrer"), "lien sortant sans noreferrer : {tag}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn share_pages_referrer() {
+    let s = Server::start("", "http://127.0.0.1:1").await;
+    let links = s.sql(|c| {
+        db::declare_user(c, "alice", "Alice").unwrap();
+        let ed = db::new_id();
+        c.execute("INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES (?1, '9782800117911', 'Un titre', 0, 0)", [&ed]).unwrap();
+        c.execute("INSERT INTO wish (id, user, edition_id, created_at, updated_at) VALUES ('w', 'alice', ?1, 1, 1)", [&ed]).unwrap();
+        let se = db::ensure_series(c, "Largo Winch", "bd").unwrap();
+        [share::create(c, "envies", "alice", "alice").unwrap(), share::create(c, "livre", &ed, "alice").unwrap(), share::create(c, "serie", &se, "alice").unwrap()]
+    });
+    for link in links {
+        let r = s.get(&format!("/partage/{link}"), &[]).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let html = r.text().await.unwrap();
+        referrer_meta(&html);
+    }
+    let r = s.get("/partage/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", &[]).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
+    referrer_meta(&r.text().await.unwrap());
+}
+
 /// ASVS V14.3.2 : la synchronisation et les exports (tout le catalogue du foyer) ne restent dans aucun cache HTTP.
 #[tokio::test]
 async fn household_data_not_cached() {
@@ -432,6 +594,7 @@ async fn security_headers() {
     let csp = r.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
     assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
     let html = r.text().await.unwrap();
+    referrer_meta(&html);
     let css = &html[html.find("<style>").unwrap() + 7..html.find("</style>").unwrap()];
     assert_eq!(csp, crate::headers::page_csp(css));
     assert!(csp.starts_with("default-src 'none'; style-src 'sha256-") && csp.contains("frame-ancestors 'none'") && !csp.contains("script-src"), "{csp}");

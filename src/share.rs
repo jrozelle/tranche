@@ -20,14 +20,19 @@ pub const FAMILY: &str = "*";
 
 /// Le lien actif de cet objet, créé au besoin (un seul par objet : le repartager donne le même).
 pub fn create(c: &Connection, kind: &str, target: &str, user: &str) -> Result<String> {
-    anyhow::ensure!(KINDS.contains(&kind), "partage inconnu");
+    // Erreurs de la demande (400, en français), pas du serveur.
+    if !KINDS.contains(&kind) {
+        return Err(crate::auth::refused("partage inconnu"));
+    }
     let exists: bool = match kind {
         "envies" if target == FAMILY => true,
         "envies" => c.query_row("SELECT EXISTS (SELECT 1 FROM user WHERE name = ?1 AND deleted_at IS NULL)", [target], |r| r.get(0))?,
         "livre" => c.query_row("SELECT EXISTS (SELECT 1 FROM edition WHERE id = ?1 AND deleted_at IS NULL)", [target], |r| r.get(0))?,
         _ => c.query_row("SELECT EXISTS (SELECT 1 FROM series WHERE id = ?1 AND deleted_at IS NULL)", [target], |r| r.get(0))?,
     };
-    anyhow::ensure!(exists, "rien à partager");
+    if !exists {
+        return Err(crate::auth::refused("rien à partager : ce livre, cette série ou cette personne n’existe plus"));
+    }
     if let Some(t) = c
         .query_row("SELECT token FROM share WHERE kind = ?1 AND target = ?2 AND revoked_at IS NULL", [kind, target], |r| r.get(0))
         .optional()?
@@ -434,7 +439,9 @@ pub fn page_for(
         }
         _ => {
             let name: String = c.query_row("SELECT name FROM series WHERE id = ?1 AND deleted_at IS NULL", [&target], |r| r.get(0))?;
-            let tomes: Vec<(String, Option<String>, Option<String>, bool, Option<String>)> = c
+            // (numéro, titre, parution, possédé, couverture)
+            type Tome = (String, Option<String>, Option<String>, bool, Option<String>);
+            let tomes: Vec<Tome> = c
                 .prepare(
                     "SELECT en.number, en.title, en.published,
                             EXISTS (SELECT 1 FROM series_entry_edition l JOIN copy k ON k.edition_id = l.edition_id AND k.deleted_at IS NULL
@@ -454,7 +461,7 @@ pub fn page_for(
                 .iter()
                 .map(|(n, t, p, have, cover)| {
                     let soon = p.as_deref().is_some_and(|p| if p.len() >= 10 { p[..10] > *today } else { p.get(..4).and_then(|y| y.parse::<i64>().ok()).is_some_and(|y| y > year) });
-                    let (cls, word) = if *have { ("ok", "Nous l'avons") } else if soon { ("soon", "À paraître") } else { ("miss", "Manque") };
+                    let (cls, word) = if *have { ("ok", "Nous l’avons") } else if soon { ("soon", "À paraître") } else { ("miss", "Manque") };
                     format!(
                         r#"<li class="{cls}">{}<div><b>T.{} {}</b><span class="tag">{word}</span></div></li>"#,
                         img(cover, &mut covers, "c"),
@@ -482,8 +489,8 @@ pub fn csp() -> &'static str {
 }
 
 const CSS: &str = "
-:root{color-scheme:light dark;--bg:#f6f4ef;--fg:#1d1d1f;--mut:#6b6b70;--line:#e2ded5;--ok:#2f8f58;--miss:#a3520f;--card:#fff}
-@media (prefers-color-scheme:dark){:root{--bg:#16171b;--fg:#ececef;--mut:#a0a3ab;--line:#33363e;--card:#1e2025}}
+:root{color-scheme:light dark;--bg:#f6f4ef;--fg:#1d1d1f;--mut:#6b6b70;--line:#e2ded5;--ok:#24774a;--miss:#a3520f;--card:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#16171b;--fg:#ececef;--mut:#a0a3ab;--line:#33363e;--card:#1e2025;--ok:#3fb470;--miss:#ec8a3e}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif}
 main{max-width:760px;margin:0 auto;padding:1.5rem 1rem 3rem}h1{font-size:1.5rem;margin:.2rem 0 .4rem}
 .m{color:var(--mut);margin:.2rem 0 1rem}.l{list-style:none;padding:0;margin:0;display:grid;gap:.6rem}

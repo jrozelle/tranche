@@ -27,7 +27,8 @@ pub struct AppError(anyhow::Error);
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        if let Some(r) = self.0.downcast_ref::<auth::Refused>() {
+        // Une demande refusée (saisie, rôle, objet absent) : 400 et sa phrase, jamais 500 (RFC 9110 § 15.5).
+        if let Some(r) = self.0.chain().find_map(|c| c.downcast_ref::<auth::Refused>()) {
             tracing::info!("refusé : {r}");
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": r.0 }))).into_response();
         }
@@ -37,10 +38,21 @@ impl IntoResponse for AppError {
 }
 
 /// Texte d'une erreur, sans l'adresse des appels réseau : reqwest la cite, clé d'API comprise (Google Books).
-/// Pour le client, une erreur réseau devient une phrase en français ; le journal (`technical`) garde ses causes.
+/// Pour le client, une erreur réseau devient une phrase en français, de même une erreur de la base (« FOREIGN KEY
+/// constraint failed : Error code 787 ») ou d'une image ; le journal (`technical`) garde les causes.
 pub fn describe(err: &anyhow::Error, technical: bool) -> String {
     let mut parts = Vec::new();
     for cause in err.chain() {
+        if !technical {
+            if cause.downcast_ref::<rusqlite::Error>().is_some() {
+                parts.push("le serveur n’a pas pu enregistrer ce changement (livre ou série introuvable, ou déjà modifié ailleurs)".to_string());
+                break;
+            }
+            if cause.downcast_ref::<image::ImageError>().is_some() {
+                parts.push("image illisible".to_string());
+                break;
+            }
+        }
         let Some(r) = cause.downcast_ref::<reqwest::Error>() else {
             parts.push(cause.to_string());
             continue;
@@ -151,15 +163,20 @@ impl FromRequestParts<AppState> for Auth {
     }
 }
 
-/// Après une session expirée, la PWA ouvre cette adresse en navigation complète : Traefik renvoie vers
-/// la page de connexion d'Authelia, qui ramène ici, puis à l'accueil. Le service worker ne l'intercepte pas.
-async fn login(State(st): State<AppState>, parts: Parts) -> Response {
+#[derive(Deserialize)]
+struct LoginNext {
+    #[serde(default)]
+    next: String,
+}
+
+/// Après une session expirée, la PWA ouvre cette adresse en navigation complète (`next` : la page où l'on était) :
+/// Traefik renvoie vers la page de connexion d'Authelia, qui ramène ici, puis à cette page. Le service worker ne
+/// l'intercepte pas.
+async fn login(State(st): State<AppState>, Query(q): Query<LoginNext>) -> Response {
+    let next = auth::safe_next(&q.next);
     // Mode proxy : on n'arrive ici qu'authentifié (Authelia a fait le reste) ; sinon la page de connexion de Tranche.
-    if st.auth.mode == auth::Mode::Proxy {
-        return (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response();
-    }
-    let _ = parts;
-    (StatusCode::FOUND, [(header::LOCATION, "/login")]).into_response()
+    let to = if st.auth.mode == auth::Mode::Proxy { next } else { format!("/login?next={}", crate::pages::urlencode(&next)) };
+    (StatusCode::FOUND, [(header::LOCATION, to)]).into_response()
 }
 
 pub fn router(state: AppState) -> Router {
@@ -311,6 +328,23 @@ fn users(c: &Connection) -> Result<Vec<Value>> {
 const SYNCED: &[&str] =
     &["edition", "contributor", "edition_contributor", "series", "series_entry", "series_entry_edition", "copy", "read_mark", "loan", "wish", "basket", "reading"];
 
+/// Colonnes d'une table envoyées aux appareils : celles dont l'application se sert. Pour les éditions, restent sur le
+/// serveur l'adresse d'origine de la couverture, les champs verrouillés, les dates de contrôle des tâches de fond, et
+/// le détail des sources, dont l'application ne lit que celle du prix (« edition_actuelle ») : la synchronisation
+/// complète, refaite à chaque nouvel appareil et après chaque déconnexion, pèse ainsi environ 15 % de moins.
+fn synced_columns(table: &str) -> &'static str {
+    match table {
+        "edition" => {
+            "id, isbn13, title, subtitle, publisher, published, pages, language, book_type, cover_path, price_cents, description,
+             CASE WHEN json_valid(sources) THEN
+               CASE WHEN json_extract(sources, '$.price_cents') IS NOT NULL THEN json_object('price_cents', json_extract(sources, '$.price_cents')) END
+             END AS sources,
+             fetched_at, created_at, updated_at, deleted_at, format, dimensions, collection, current_price_cents"
+        }
+        _ => "*",
+    }
+}
+
 fn rows_as_json(c: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<Value>> {
     let mut st = c.prepare(sql)?;
     let names: Vec<String> = st.column_names().map(|s| s.to_string()).collect();
@@ -354,7 +388,7 @@ async fn sync(auth: Auth, State(st): State<AppState>, Query(q): Query<SyncQuery>
         out.insert("auth".into(), mode.into());
         out.insert("role".into(), role.into());
         for t in SYNCED {
-            let rows = rows_as_json(c, &format!("SELECT * FROM {t} WHERE updated_at > ?1"), &[&since])?;
+            let rows = rows_as_json(c, &format!("SELECT {} FROM {t} WHERE updated_at > ?1", synced_columns(t)), &[&since])?;
             out.insert(t.to_string(), rows.into());
         }
         out.insert("users".into(), users(c)?.into());
@@ -398,14 +432,6 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
         bail!("op_id manquant");
     }
     auth::op_allowed(&auth.role, op["kind"].as_str().unwrap_or_default(), op, &auth.user)?;
-    let oid = op_id.to_string();
-    let done = resolve::with_db(&st.db, move |c| {
-        Ok(c.query_row("SELECT result FROM applied_op WHERE op_id = ?1", [&oid], |r| r.get::<_, String>(0)).optional()?)
-    })
-    .await?;
-    if let Some(r) = done {
-        return Ok(serde_json::from_str(&r).unwrap_or(Value::Null));
-    }
 
     // La fiche en ligne (BnF, Open Library, Google) est cherchée après coup, en arrière-plan : un scan en rafale
     // ne doit jamais attendre la BnF, que le régulateur de bnf.rs fait patienter plusieurs secondes par appel.
@@ -424,40 +450,10 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
     let user = auth.user.clone();
     let device = auth.device_id.clone();
     let oid = op_id.to_string();
-    let result = resolve::with_db(&st.db, move |c| {
-        let tx = c.transaction()?;
-        let result = match kind.as_str() {
-            "add_copy" => add_copy(&tx, &op, isbn.as_deref(), &user)?,
-            "confirm_copy" => confirm_copy(&tx, &op, isbn.as_deref())?,
-            "update_copy" => update_copy(&tx, &op)?,
-            "delete_copy" => set_deleted(&tx, &op, true)?,
-            "restore_copy" => set_deleted(&tx, &op, false)?,
-            "update_edition" => update_edition(&tx, &op)?,
-            "update_series" => update_series(&tx, &op)?,
-            "merge_series" => merge_series(&tx, &op)?,
-            "delete_series" => delete_series(&tx, &op)?,
-            "place_edition" => place_edition(&tx, &op)?,
-            "scan" => record_scan(&tx, &op, &device, &user)?,
-            "set_read" => set_read(&tx, &op, isbn.as_deref(), &user)?,
-            "add_member" => add_member(&tx, &op)?,
-            "set_role" => set_role(&tx, &op, &user, proxy)?,
-            "rename_member" => rename_member(&tx, &op, proxy)?,
-            "announce_entry" => announce_entry(&tx, &op)?,
-            "set_wish" => set_wish(&tx, &op, isbn.as_deref(), &user)?,
-            "basket" => set_basket(&tx, &op, &user)?,
-            "set_reading" => set_reading(&tx, &op, &user)?,
-            "lend" => lend(&tx, &op, &user)?,
-            "return_loan" => return_loan(&tx, &op)?,
-            other => bail!("opération inconnue « {other} »"),
-        };
-        tx.execute(
-            "INSERT INTO applied_op (op_id, device_id, applied_at, result) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![oid, device, db::now_ms(), result.to_string()],
-        )?;
-        tx.commit()?;
-        Ok(result)
-    })
-    .await?;
+    let (result, replayed) = resolve::with_db(&st.db, move |c| apply_op_once(c, &oid, &kind, &op, isbn.as_deref(), &user, &device, proxy)).await?;
+    if replayed {
+        return Ok(result);
+    }
 
     if let Some(i) = to_resolve {
         let (resolver, database) = (st.resolver.clone(), st.db.clone());
@@ -466,8 +462,8 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
             match resolver.resolve(&database, &i).await {
                 Ok(Some(eid)) => {
                     // Rafale : un livre importé du même tome est confirmé plutôt que dédoublé.
-                    if let Some(copy_id) = added {
-                        if let Err(e) = resolve::with_db(&database, move |c| {
+                    if let Some(copy_id) = added
+                        && let Err(e) = resolve::with_db(&database, move |c| {
                             let tx = c.transaction()?;
                             let r = merge_imported(&tx, &copy_id)?;
                             tx.commit()?;
@@ -476,7 +472,6 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
                         .await {
                             tracing::warn!("fusion après {i} : {e:#}");
                         }
-                    }
                     resolver.fetch_cover(&database, &eid).await;
                 }
                 Ok(None) => {}
@@ -487,6 +482,49 @@ async fn apply_op(st: &AppState, auth: &Auth, op_id: &str, op: &Value) -> Result
         st.resolver.fetch_cover(&st.db, eid).await;
     }
     Ok(result)
+}
+
+/// Une opération appliquée une seule fois, de façon atomique : l'`op_id` est cherché puis l'opération appliquée et notée
+/// dans la même transaction, sous le verrou de la base. Deux envois de la même opération (deux onglets qui partagent
+/// leur file, un renvoi après une coupure) ne peuvent donc pas l'appliquer deux fois, ni se heurter sur la clé
+/// d'`applied_op` : le second reçoit le résultat gardé du premier (RFC 9110 § 9.2.2, idempotence). Renvoie le
+/// résultat, et vrai s'il s'agit d'une opération déjà appliquée.
+#[allow(clippy::too_many_arguments)]
+fn apply_op_once(c: &mut Connection, op_id: &str, kind: &str, op: &Value, isbn: Option<&str>, user: &str, device: &str, proxy: bool) -> Result<(Value, bool)> {
+    let tx = c.transaction()?;
+    if let Some(r) = tx.query_row("SELECT result FROM applied_op WHERE op_id = ?1", [op_id], |r| r.get::<_, String>(0)).optional()? {
+        return Ok((serde_json::from_str(&r).unwrap_or(Value::Null), true));
+    }
+    let result = match kind {
+        "add_copy" => add_copy(&tx, op, isbn, user)?,
+        "confirm_copy" => confirm_copy(&tx, op, isbn)?,
+        "update_copy" => update_copy(&tx, op)?,
+        "delete_copy" => set_deleted(&tx, op, true)?,
+        "restore_copy" => set_deleted(&tx, op, false)?,
+        "update_edition" => update_edition(&tx, op)?,
+        "update_series" => update_series(&tx, op)?,
+        "merge_series" => merge_series(&tx, op)?,
+        "delete_series" => delete_series(&tx, op)?,
+        "place_edition" => place_edition(&tx, op)?,
+        "scan" => record_scan(&tx, op, device, user)?,
+        "set_read" => set_read(&tx, op, isbn, user)?,
+        "add_member" => add_member(&tx, op)?,
+        "set_role" => set_role(&tx, op, user, proxy)?,
+        "rename_member" => rename_member(&tx, op, proxy)?,
+        "announce_entry" => announce_entry(&tx, op)?,
+        "set_wish" => set_wish(&tx, op, isbn, user)?,
+        "basket" => set_basket(&tx, op, user)?,
+        "set_reading" => set_reading(&tx, op, user)?,
+        "lend" => lend(&tx, op, user)?,
+        "return_loan" => return_loan(&tx, op)?,
+        other => bail!("opération inconnue « {other} »"),
+    };
+    tx.execute(
+        "INSERT INTO applied_op (op_id, device_id, applied_at, result) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![op_id, device, db::now_ms(), result.to_string()],
+    )?;
+    tx.commit()?;
+    Ok((result, false))
 }
 
 fn check_owner(c: &Connection, owner: &str) -> Result<()> {
@@ -537,6 +575,7 @@ fn add_copy(c: &Connection, op: &Value, isbn13: Option<&str>, user: &str) -> Res
         |r| r.get(0),
     )?;
     let status = op["status"].as_str().unwrap_or(if owned { "doublon" } else { "possede" });
+    check_status(status)?;
     let now = db::now_ms();
     c.execute(
         "INSERT INTO copy (id, edition_id, owner, status, purchase_price_cents, purchase_date, notes, created_by, created_at, updated_at, edition_verified)
@@ -547,7 +586,7 @@ fn add_copy(c: &Connection, op: &Value, isbn13: Option<&str>, user: &str) -> Res
             edition_id,
             owner,
             status,
-            op["purchase_price_cents"].as_i64(),
+            checked_cents("purchase_price_cents", &op["purchase_price_cents"])?,
             op["purchase_date"].as_str(),
             op["notes"].as_str(),
             user,
@@ -929,6 +968,7 @@ fn update_copy(c: &Connection, op: &Value) -> Result<Value> {
         c.execute("UPDATE copy SET owner = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![copy_id, owner, now])?;
     }
     if let Some(v) = op["status"].as_str() {
+        check_status(v)?;
         c.execute("UPDATE copy SET status = ?2, updated_at = ?3 WHERE id = ?1", rusqlite::params![copy_id, v, now])?;
     }
     // Champs facultatifs : une valeur nulle (ou un texte vide) efface vraiment le champ.
@@ -943,9 +983,9 @@ fn update_copy(c: &Connection, op: &Value) -> Result<Value> {
         }
     }
     for field in ["purchase_price_cents", "estimated_value_cents"] {
+        // Absent : rien ; null : champ vidé ; sinon un montant dans les bornes.
         let v = match op.get(field) {
-            Some(Value::Null) => Some(None),
-            Some(x) => x.as_i64().map(Some),
+            Some(x) => Some(checked_cents(field, x)?),
             None => None,
         };
         if let Some(v) = v {
@@ -1034,6 +1074,24 @@ fn checked_field(f: &str, v: &Value) -> Result<Value> {
             _ => refuse("prix éditeur : entre 0 et 5 000 €"),
         },
         _ => refuse(&format!("valeur invalide pour {f}")),
+    }
+}
+
+/// Montant d'un exemplaire (prix payé, cote de revente) en centimes : null, ou un entier de 0 à 5 000 €, comme le
+/// prix éditeur. Sinon un refus (400) : ni « -5 € », ni « 1e6 » (1 M€) n'entrent dans la valeur de la Collection.
+/// Statuts d'un exemplaire : ceux que l'interface propose (`STATUS` de `web/js/app.js`). « Prêté » ne se stocke pas
+/// ici (il vient des prêts), « sans code-barre » non plus (`edition_verified`).
+const COPY_STATUSES: &[&str] = &["possede", "doublon", "a_vendre"];
+
+fn check_status(status: &str) -> Result<()> {
+    if COPY_STATUSES.contains(&status) { Ok(()) } else { Err(auth::refused("statut d'exemplaire inconnu")) }
+}
+
+fn checked_cents(field: &str, v: &Value) -> Result<Option<i64>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) if n.as_i64().is_some_and(|c| (0..=PRICE_MAX_CENTS).contains(&c)) => Ok(n.as_i64()),
+        _ => Err(auth::refused(if field == "estimated_value_cents" { "cote de revente : entre 0 et 5 000 €" } else { "prix payé : entre 0 et 5 000 €" })),
     }
 }
 
@@ -1338,7 +1396,7 @@ fn journal(c: &Connection, before: i64) -> Result<Vec<Value>> {
 /// Recherche en ligne d'un code lu, pour le verdict « inconnu » quand le réseau le permet.
 async fn lookup(_auth: Auth, State(st): State<AppState>, Path(code): Path<String>) -> ApiResult<Response> {
     let Some(isbn13) = isbn::normalize(&code) else {
-        return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": "ce code n'est pas un ISBN" }))).into_response());
+        return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": "ce code n’est pas un ISBN" }))).into_response());
     };
     let id = st.resolver.resolve(&st.db, &isbn13).await?;
     // Une nouvelle série connue : on va chercher ses autres tomes, sans faire attendre le verdict.
@@ -1556,7 +1614,12 @@ async fn share_page(State(st): State<AppState>, Path(token): Path<String>, heade
             }
             resp
         }
-        Ok(None) => (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "<!DOCTYPE html><meta charset=utf-8><title>Lien retiré</title><p>Ce lien de partage n’existe pas ou a été retiré.").into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")],
+            "<!DOCTYPE html><meta charset=utf-8><meta name=\"referrer\" content=\"no-referrer\"><title>Lien retiré</title><p>Ce lien de partage n’existe pas ou a été retiré.",
+        )
+            .into_response(),
         Err(e) => {
             tracing::warn!("page partagée : {e:#}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -1695,7 +1758,7 @@ struct CoverUrl {
 async fn cover_from_url(auth: Auth, State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<CoverUrl>) -> ApiResult<Response> {
     auth::require_edit(&auth.role)?;
     if !resolve::cover_host_allowed(&b.url) {
-        return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": "source d'image inconnue" }))).into_response());
+        return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": "source d’image inconnue" }))).into_response());
     }
     let bytes = st.resolver.http.get(&b.url).send().await?.error_for_status()?.bytes().await?;
     let name = st.resolver.save_cover(&st.db, &id, bytes.to_vec()).await?;
@@ -1738,13 +1801,17 @@ async fn export_json(_auth: Auth, State(st): State<AppState>) -> ApiResult<Respo
         .into_response())
 }
 
+/// Champ CSV. Un texte qui commence par =, +, -, @, une tabulation ou un retour chariot serait lu comme une formule
+/// par un tableur (« =HYPERLINK(…) » dans un titre venu d'une source) : il est préfixé d'une apostrophe, comme dans
+/// l'export de l'application (OWASP, CSV Injection). Les nombres restent des nombres.
 fn csv_field(v: &Value) -> String {
     let s = match v {
         Value::Null => String::new(),
+        Value::String(s) if s.starts_with(['=', '+', '-', '@', '\t', '\r']) => format!("'{s}"),
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    if s.contains([',', '"', '\n', ';']) {
+    if s.contains([',', '"', '\n', '\r', ';']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s
@@ -2109,6 +2176,22 @@ mod tests {
         assert!(v("c2"));
     }
 
+    /// Une même opération envoyée deux fois (deux onglets, un renvoi) : appliquée une fois, le second envoi reçoit le
+    /// résultat gardé, sans erreur de clé dans applied_op.
+    #[test]
+    fn op_applied_once() {
+        let mut c = base();
+        let ed = edition(&c, None, "Largo Winch 3");
+        let op = json!({ "op_id": "o1", "kind": "add_copy", "copy_id": "c1", "edition_id": ed });
+        let (first, replayed) = apply_op_once(&mut c, "o1", "add_copy", &op, None, "alice", "essai", false).unwrap();
+        assert!(!replayed);
+        let (again, replayed) = apply_op_once(&mut c, "o1", "add_copy", &op, None, "alice", "essai", false).unwrap();
+        assert!(replayed);
+        assert_eq!(first, again);
+        let n: i64 = c.query_row("SELECT count(*) FROM copy", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+
     #[test]
     fn update_copy_clears_fields() {
         let c = base();
@@ -2125,6 +2208,91 @@ mod tests {
         update_copy(&c, &json!({ "copy_id": "c1", "status": "doublon" })).unwrap();
         let v: Option<i64> = c.query_row("SELECT estimated_value_cents FROM copy WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
         assert_eq!(v, Some(1200));
+    }
+
+    /// Un statut hors de ceux que l'interface propose est refusé (400), à l'ajout comme à la modification, et rien
+    /// ne change.
+    #[test]
+    fn copy_status_checked() {
+        let c = base();
+        let ed = edition(&c, None, "Largo Winch 3");
+        let e = add_copy(&c, &json!({ "copy_id": "c0", "edition_id": ed, "status": "<b>vole</b>" }), None, "alice").unwrap_err();
+        assert!(e.downcast_ref::<auth::Refused>().is_some(), "{e}");
+        let n: i64 = c.query_row("SELECT count(*) FROM copy WHERE id = 'c0'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        add_copy(&c, &json!({ "copy_id": "c1", "edition_id": ed, "status": "a_vendre" }), None, "alice").unwrap();
+        let e = update_copy(&c, &json!({ "copy_id": "c1", "status": "perdu" })).unwrap_err();
+        assert!(e.downcast_ref::<auth::Refused>().is_some(), "{e}");
+        let st: String = c.query_row("SELECT status FROM copy WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(st, "a_vendre");
+    }
+
+    /// Synchronisation : les colonnes dont l'application se sert, sans les données internes des éditions ; des sources,
+    /// seulement celle du prix.
+    #[test]
+    fn sync_columns_light() {
+        let c = base();
+        let ed = edition(&c, Some("9782800117911"), "Largo Winch 3");
+        c.execute(
+            "UPDATE edition SET sources = '{\"price_cents\":\"edition_actuelle\",\"title\":\"bnf\"}', cover_url = 'https://x/y.jpg', details_checked_at = 1 WHERE id = ?1",
+            [&ed],
+        )
+        .unwrap();
+        let ed2 = edition(&c, None, "Sans source");
+        c.execute("UPDATE edition SET sources = 'pas du json' WHERE id = ?1", [&ed2]).unwrap();
+        let rows = rows_as_json(&c, &format!("SELECT {} FROM edition ORDER BY title", synced_columns("edition")), &[]).unwrap();
+        assert_eq!(rows[0]["sources"], "{\"price_cents\":\"edition_actuelle\"}");
+        assert!(rows[0].get("cover_url").is_none() && rows[0].get("details_checked_at").is_none() && rows[0].get("locked").is_none());
+        assert_eq!(rows[0]["title"], "Largo Winch 3");
+        assert!(rows[1]["sources"].is_null(), "sources illisibles : rien, sans faire échouer la synchro");
+        // Toutes les colonnes nommées existent (une migration qui en renommerait une casserait la synchro).
+        for t in SYNCED {
+            rows_as_json(&c, &format!("SELECT {} FROM {t} LIMIT 1", synced_columns(t)), &[]).unwrap();
+        }
+    }
+
+    /// Export CSV du serveur : aucune cellule ne devient une formule dans un tableur.
+    #[test]
+    fn csv_neutralizes_formulas() {
+        assert_eq!(csv_field(&json!("=HYPERLINK(\"https://x\",\"clic\")")), "\"'=HYPERLINK(\"\"https://x\"\",\"\"clic\"\")\"");
+        for f in ["+1+1", "-2+3", "@SUM(A1)", "\tx"] {
+            assert!(csv_field(&json!(f)).starts_with('\''), "{f}");
+        }
+        assert_eq!(csv_field(&json!(-500)), "-500", "un nombre reste un nombre");
+        assert_eq!(csv_field(&json!("Astérix, le Gaulois")), "\"Astérix, le Gaulois\"");
+    }
+
+    /// Erreurs montrées au client : en français, sans le texte de SQLite ni de la bibliothèque d'images ; le journal
+    /// (technique) les garde.
+    #[test]
+    fn describe_hides_internals() {
+        let c = base();
+        let sql = c.execute("INSERT INTO copy (id, edition_id, owner, status, created_at, updated_at) VALUES ('x', 'absente', 'alice', 'possede', 0, 0)", []).unwrap_err();
+        let e = anyhow::Error::from(sql).context("ajout");
+        assert!(describe(&e, false).starts_with("ajout : le serveur n’a pas pu enregistrer"), "{}", describe(&e, false));
+        assert!(describe(&e, true).contains("FOREIGN KEY"), "{}", describe(&e, true));
+        let img = image::load_from_memory(b"pas une image").unwrap_err();
+        assert_eq!(describe(&anyhow::Error::from(img), false), "image illisible");
+        // Partage d'un objet qui n'existe pas : un refus (400), pas une erreur du serveur.
+        let r = share::create(&c, "livre", "absent", "alice").unwrap_err();
+        assert!(r.downcast_ref::<auth::Refused>().is_some(), "{r}");
+    }
+
+    /// Prix payé et cote de revente : bornés comme le prix éditeur, refusés en 400 au-delà (ni négatif, ni 1 M€).
+    #[test]
+    fn copy_amounts_bounded() {
+        let c = base();
+        let ed = edition(&c, None, "Largo Winch 3");
+        let refused = |r: Result<Value>| r.err().and_then(|e| e.downcast::<auth::Refused>().ok()).map(|r| r.0);
+        assert!(refused(add_copy(&c, &json!({ "copy_id": "c0", "edition_id": ed, "purchase_price_cents": -500 }), None, "alice")).is_some());
+        add_copy(&c, &json!({ "copy_id": "c1", "edition_id": ed, "purchase_price_cents": 1499 }), None, "alice").unwrap();
+        for bad in [json!(-1200), json!(100_000_000), json!(12.5), json!("12")] {
+            assert!(refused(update_copy(&c, &json!({ "copy_id": "c1", "estimated_value_cents": bad }))).is_some(), "{bad}");
+            assert!(refused(update_copy(&c, &json!({ "copy_id": "c1", "purchase_price_cents": bad }))).is_some(), "{bad}");
+        }
+        update_copy(&c, &json!({ "copy_id": "c1", "estimated_value_cents": 500_000, "purchase_price_cents": 0 })).unwrap();
+        let v: (i64, i64) = c.query_row("SELECT purchase_price_cents, estimated_value_cents FROM copy WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(v, (0, 500_000));
     }
 
     /// Rafale : la résolution (simulée) rattache l'ISBN au tome 3 ; l'exemplaire importé du tome 3 est confirmé,
