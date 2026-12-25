@@ -175,7 +175,8 @@ pub async fn fill_gaps(database: &db::Db, http: &reqwest::Client, series_id: &st
 /// Tomes connus sans aucune édition (titres venus de Wikidata ou saisis à la main) : une recherche Google Books par
 /// tome, sur son titre et l'auteur principal de la série. Retenue : la première édition française papier, de l'un
 /// des auteurs de la série, dont le titre (ou le sous-titre) est celui du tome, pas une intégrale ; celle du même
-/// éditeur que les livres connus d'abord. Sa couverture viendra ensuite par la reprise des couvertures.
+/// éditeur que les livres connus d'abord, et la plus récente (la plus probablement encore en vente), hors club,
+/// gros caractères et collector. Sa couverture viendra ensuite par la reprise des couvertures.
 /// `series_id` à None : toutes les séries. Renvoie le nombre de tomes pourvus.
 pub async fn editions_for_bare_tomes(database: &db::Db, http: &reqwest::Client, series_id: Option<&str>, limit: usize) -> Result<usize> {
     struct Bare { entry: String, series: String, series_name: String, title: String, authors: Vec<String>, publishers: Vec<String> }
@@ -244,6 +245,11 @@ pub async fn editions_for_bare_tomes(database: &db::Db, http: &reqwest::Client, 
             }
             let eid = resolve::upsert_edition(&tx, isbn, &resolve::merge(None, Some(p), None), false)?;
             db::link_entry_edition(&tx, entry, &eid)?;
+            // Le même choix qu'un passage précédent dont le lien a été retiré : on le rétablit.
+            tx.execute(
+                "UPDATE series_entry_edition SET deleted_at = NULL, updated_at = ?3 WHERE entry_id = ?1 AND edition_id = ?2 AND deleted_at IS NOT NULL",
+                rusqlite::params![entry, eid, db::now_ms()],
+            )?;
             tracing::info!("série {sid} ({sname}) : « {title} » trouvé chez Google Books ({isbn})");
         }
         tx.commit()?;
@@ -269,8 +275,15 @@ fn pick_tome_edition<'a>(
         let t = db::name_key(p.title.as_deref().unwrap_or(""));
         let sub = db::name_key(p.subtitle.as_deref().unwrap_or(""));
         let named = t == k || sub == k || (t.starts_with(&skey) && t.ends_with(&format!(" {k}")));
+        let special = format!("{t} {sub} {}", db::name_key(p.publisher.as_deref().unwrap_or("")));
         (isbn.starts_with("9782") || isbn.starts_with("97910"))
             && !p.ebook
+            // Ni club (ses ISBN 2-298 et 2-7441), ni gros caractères, ni collector : pas ce qu'on achète en librairie.
+            && !isbn.starts_with("9782298")
+            && !isbn.starts_with("9782744")
+            && !["collector", "illustre", "coffret", "gros caracteres", "grands caracteres", "edition limitee", "france loisirs", "feryane", "a vue d oeil", "libra diffusio", "voir de pres"]
+                .iter()
+                .any(|w| special.contains(w))
             && named
             && !resolve::says_integrale(&format!("{t} {sub}"))
             && p.authors.iter().any(|a| { let a = db::name_key(a); surnames.iter().any(|s| a.split_whitespace().any(|w| w == s)) })
@@ -278,7 +291,9 @@ fn pick_tome_edition<'a>(
     let same_publisher = |p: &sources::Partial| {
         p.publisher.as_deref().is_some_and(|x| { let x = db::name_key(x); publishers.iter().any(|k| k.contains(&x) || x.contains(k.as_str())) })
     };
-    hits.iter().filter(ok).find(|(_, p)| same_publisher(p)).or_else(|| hits.iter().find(ok))
+    // La plus récente : la plus probablement encore en vente. Une date absente passe après toutes les autres.
+    let latest = |it: &mut dyn Iterator<Item = &'a (String, sources::Partial)>| it.max_by(|a, b| a.1.published.cmp(&b.1.published).then(b.0.cmp(&a.0)));
+    latest(&mut hits.iter().filter(ok).filter(|(_, p)| same_publisher(p))).or_else(|| latest(&mut hits.iter().filter(ok)))
 }
 
 /// Intégrales que la BnF numérote comme des tomes (« Gideon Falls » n° 2, à côté de « Péché originel » n° 2) :
@@ -494,26 +509,33 @@ mod tests {
 
     #[test]
     fn edition_d_un_tome_par_son_titre() {
-        let hit = |isbn: &str, title: &str, sub: Option<&str>, author: &str, publisher: Option<&str>, ebook: bool| {
+        let dated = |isbn: &str, title: &str, sub: Option<&str>, author: &str, publisher: Option<&str>, ebook: bool, published: Option<&str>| {
             (isbn.to_string(), sources::Partial {
                 title: Some(title.into()), subtitle: sub.map(Into::into), authors: vec![author.into()],
-                publisher: publisher.map(Into::into), ebook, ..Default::default()
+                publisher: publisher.map(Into::into), ebook, published: published.map(Into::into), ..Default::default()
             })
         };
+        let hit = |isbn: &str, title: &str, sub: Option<&str>, author: &str, publisher: Option<&str>, ebook: bool| dated(isbn, title, sub, author, publisher, ebook, None);
         let hits = vec![
             hit("9782221127520", "Saga - Tome 5 Les Hérétiques", None, "Alice Martin", Some("Laffont"), true),
             hit("9781111111111", "Les Hérétiques", None, "Alice Martin", Some("Pocket"), false),
             hit("9782221252338", "Les hérétiques", None, "Alice Martin", None, false),
             hit("9782266028134", "La Saga Tome 5", Some("Les Hérétiques"), "Alice Martin", Some("Pocket"), false),
             hit("9782000000001", "Les hérétiques", None, "Bob Durand", Some("Pocket"), false),
+            dated("9782266000002", "Les hérétiques", None, "Alice Martin", Some("Pocket"), false, Some("2019-03-01")),
+            dated("9782266000003", "Les hérétiques", Some("Édition collector"), "Alice Martin", Some("Pocket"), false, Some("2024")),
+            dated("9782298000004", "Les hérétiques", None, "Alice Martin", None, false, Some("2023")),
+            dated("9782221000005", "Les hérétiques", None, "Alice Martin", None, false, Some("2010")),
         ];
         let pick = |pubs: &[&str]| {
             let pubs: Vec<String> = pubs.iter().map(|p| db::name_key(p)).collect();
             pick_tome_edition(&hits, "Les hérétiques", "La saga", &["A. Martin".into()], &pubs).map(|(i, _)| i.as_str())
         };
-        // Même éditeur que les livres connus d'abord ; ni ebook, ni édition étrangère, ni autre auteur.
-        assert_eq!(pick(&["Pocket"]), Some("9782266028134"));
-        assert_eq!(pick(&[]), Some("9782221252338"));
+        // Même éditeur que les livres connus d'abord ; ni ebook, ni édition étrangère, ni autre auteur ;
+        // La plus récente, hors collector et club.
+        assert_eq!(pick(&["Pocket"]), Some("9782266000002"));
+        assert_eq!(pick(&[]), Some("9782266000002"));
+        assert_eq!(pick(&["Laffont"]), Some("9782266000002"));
     }
 
     fn notice(title: &str, number: &str, pages: i64) -> bnf::Notice {
