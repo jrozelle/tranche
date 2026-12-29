@@ -233,7 +233,8 @@ a { color: var(--accent); }
 .pill {
   position: absolute; top: 6px; right: 6px; min-width: 24px; height: 22px; padding: 0 7px; border-radius: 11px;
   display: inline-grid; place-items: center; font-size: .72rem; font-weight: 700;
-  background: rgb(10 10 12 / .78); color: #fff; backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);
+  /* Pas de backdrop-filter : une pastille par couverture, et le défilement saccade (iPad). */
+  background: rgb(10 10 12 / .82); color: #fff;
 }
 .pill.num { left: 6px; right: auto; }
 .pill.acc { background: var(--accent); color: var(--accent-fg); }
@@ -909,7 +910,7 @@ body[data-view=scan] main { height: 100%; }
 .sk-card { aspect-ratio: 2 / 3; }
 @keyframes sk { to { opacity: .55; } }
 .pill.eo { left: 6px; right: auto; top: 6px; background: var(--accent); color: var(--accent-fg); }
-.pill.own { top: auto; bottom: 6px; right: 6px; background: none; padding: 0; backdrop-filter: none; }
+.pill.own { top: auto; bottom: 6px; right: 6px; background: none; padding: 0; }
 /* Nouveau tome d'une série lue : pastille accent en haut à gauche. */
 .pill.new { left: 6px; right: auto; top: 6px; background: var(--accent); color: var(--accent-fg); font-weight: 700; }
 /* Lu : coche verte en bas à gauche de la couverture ; sur la fiche, le bouton passe au vert. */
