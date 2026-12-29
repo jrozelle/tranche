@@ -74,8 +74,8 @@ a { color: var(--accent); }
   position: sticky; top: 0; z-index: 6;
   display: flex; align-items: center; gap: 1rem;
   padding: calc(var(--safe-t) + .7rem) 1rem .7rem;
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
-  backdrop-filter: blur(14px) saturate(1.2); -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  /* Opaque : un flou pleine largeur se recalcule à chaque image du défilement (Safari). */
+  background: var(--bg);
   border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
 }
 .topbar h1 { font-size: 1.3rem; white-space: nowrap; }
@@ -129,8 +129,7 @@ a { color: var(--accent); }
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;
   display: grid; grid-template-columns: repeat(5, 1fr); align-items: end;
   height: calc(var(--tab-h) + var(--safe-b)); padding-bottom: var(--safe-b);
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
-  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  background: var(--surface);
   border-top: 1px solid var(--line);
 }
 .tabbar button {
