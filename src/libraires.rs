@@ -334,6 +334,75 @@ pub async fn current_edition_price(http: &reqwest::Client, title: &str, author: 
     Ok(None)
 }
 
+/// Range une fiche de libraire : seuls les champs vides se remplissent.
+fn store(c: &mut rusqlite::Connection, id: &str, d: &Details) -> Result<()> {
+    c.execute(
+        "UPDATE edition SET
+            description = COALESCE(description, ?2),
+            format = COALESCE(format, ?3),
+            dimensions = COALESCE(dimensions, ?4),
+            pages = COALESCE(pages, ?5),
+            published = CASE WHEN published IS NULL OR length(published) < length(?6) AND substr(?6, 1, 4) = published THEN COALESCE(?6, published) ELSE published END,
+            collection = COALESCE(collection, ?7),
+            current_price_cents = COALESCE(?9, current_price_cents),
+            current_price_at = CASE WHEN ?9 IS NULL THEN current_price_at ELSE ?8 END,
+            details_checked_at = ?8,
+            updated_at = ?8
+         WHERE id = ?1",
+        rusqlite::params![id, d.description, d.format, d.dimensions, d.pages, d.published, d.collection, db::now_ms(), d.price_cents],
+    )?;
+    name_draft(c, id, d)?;
+    Ok(())
+}
+
+/// « Chercher les infos » : une fiche, tout de suite. Les catalogues d'abord si elle n'a pas de titre, puis le libraire.
+/// Renvoie ce qui s'est rempli (« titre », « auteurs »…), vide si rien de neuf.
+pub async fn complete_now(database: &db::Db, resolver: &crate::resolve::Resolver, id: &str) -> Result<Vec<String>> {
+    type Seen = Vec<(String, bool)>;
+    fn seen(c: &rusqlite::Connection, id: &str) -> Result<Seen> {
+        Ok(c.query_row(
+            "SELECT title NOT LIKE '% (à compléter)', publisher IS NOT NULL, published IS NOT NULL, COALESCE(pages, 0) > 0,
+                    description IS NOT NULL, COALESCE(price_cents, current_price_cents) IS NOT NULL, cover_path IS NOT NULL,
+                    EXISTS (SELECT 1 FROM edition_contributor x WHERE x.edition_id = edition.id AND x.deleted_at IS NULL)
+               FROM edition WHERE id = ?1",
+            [id],
+            |r| ["titre", "éditeur", "parution", "pages", "résumé", "prix", "couverture", "auteurs"].iter().enumerate().map(|(i, n)| Ok((n.to_string(), r.get(i)?))).collect(),
+        )?)
+    }
+    let key = id.to_string();
+    let (isbn, before): (Option<String>, Seen) = with_db(database, move |c| {
+        Ok((c.query_row("SELECT isbn13 FROM edition WHERE id = ?1 AND deleted_at IS NULL", [&key], |r| r.get(0))?, seen(c, &key)?))
+    })
+    .await?;
+    let Some(isbn) = isbn else { return Ok(Vec::new()) };
+    if !before[0].1 && crate::isbn::normalize(&isbn).is_some() {
+        resolver.resolve(database, &isbn).await?;
+    }
+    // Le site refuse les rafales (503) : un second essai, puis on le dit.
+    let mut page = fetch(&resolver.http, &isbn).await;
+    if page.is_err() {
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        page = fetch(&resolver.http, &isbn).await;
+    }
+    let key = id.to_string();
+    let (found, failed) = match page {
+        Ok(d) => (d, None),
+        Err(e) => (None, Some(e)),
+    };
+    let after = with_db(database, move |c| {
+        if let Some(d) = &found {
+            store(c, &key, d)?;
+        }
+        seen(c, &key)
+    })
+    .await?;
+    let new: Vec<String> = before.iter().zip(&after).filter(|(b, a)| !b.1 && a.1).map(|(_, a)| a.0.clone()).collect();
+    match failed {
+        Some(e) if new.is_empty() => Err(e),
+        _ => Ok(new),
+    }
+}
+
 /// Complète les fiches (résumé, format, dimensions…) des éditions à ISBN, les livres possédés d'abord.
 /// Ne remplace jamais une valeur déjà renseignée. Renvoie (essayées, complétées).
 /// Une fiche possédée au titre provisoire revient chaque jour, par les catalogues (BnF, Google, Open Library) puis le
@@ -373,23 +442,7 @@ pub async fn fill_details(database: &db::Db, resolver: &crate::resolve::Resolver
         found += d.is_some() as usize;
         let d = d.unwrap_or_default();
         with_db(database, move |c| {
-            c.execute(
-                "UPDATE edition SET
-                    description = COALESCE(description, ?2),
-                    format = COALESCE(format, ?3),
-                    dimensions = COALESCE(dimensions, ?4),
-                    pages = COALESCE(pages, ?5),
-                    published = CASE WHEN published IS NULL OR length(published) < length(?6) AND substr(?6, 1, 4) = published THEN COALESCE(?6, published) ELSE published END,
-                    collection = COALESCE(collection, ?7),
-                    current_price_cents = COALESCE(?9, current_price_cents),
-                    current_price_at = CASE WHEN ?9 IS NULL THEN current_price_at ELSE ?8 END,
-                    details_checked_at = ?8,
-                    updated_at = ?8
-                 WHERE id = ?1",
-                rusqlite::params![id, d.description, d.format, d.dimensions, d.pages, d.published, d.collection, db::now_ms(), d.price_cents],
-            )?;
-            name_draft(c, &id, &d)?;
-            Ok(())
+            store(c, &id, &d)
         })
         .await?;
     }

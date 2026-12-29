@@ -1,11 +1,11 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=79';
-import * as sync from './sync.js?v=79';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=79';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=79';
-import { EDIT_LIMITS, basketView, catalogState, editionChanges, editionFacts, euros, exclusive, forgetRefused, h, parseAmount } from './helpers.js?v=79';
+import * as store from './store.js?v=80';
+import * as sync from './sync.js?v=80';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=80';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=80';
+import { EDIT_LIMITS, basketView, catalogState, editionChanges, editionFacts, euros, exclusive, forgetRefused, h, parseAmount } from './helpers.js?v=80';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -3821,6 +3821,27 @@ async function openCoverSheet(ed, { after } = {}) {
   }
 }
 
+/** « Chercher les infos » : le serveur interroge catalogues et libraire pour ce livre, tout de suite. */
+async function fetchInfos(btn, ed, done) {
+  if (!sync.state.online) return toast('Hors ligne : réessayez une fois connecté');
+  btn.disabled = true;
+  btn.textContent = 'Recherche…';
+  try {
+    const { filled } = await (await sync.api(`/api/editions/${encodeURIComponent(ed.id)}/complete`, { method: 'POST', timeout: 90000 })).json();
+    if (filled.length) {
+      await sync.sync();
+      await reload();
+    }
+    const t = displayTitle(cat.editions.get(ed.id));
+    toast(filled.length ? `${h(t)} : ${filled.join(', ')}` : PROVISIONAL.test(ed.title ?? '') ? 'Pas encore connu des catalogues : nouvel essai chaque jour' : 'Rien de plus à ajouter');
+    if (btn.isConnected) done(filled);
+  } catch (err) {
+    toast(`Recherche impossible : ${h(err.message)}`);
+  }
+  btn.disabled = false;
+  btn.textContent = 'Chercher les infos';
+}
+
 function openEditBook(editionId, { after } = {}) {
   const ed = cat.editions.get(editionId);
   // Titre provisoire (« Code-barre … (à compléter) ») : champ vide, le code reste visible en indication.
@@ -3834,6 +3855,7 @@ function openEditBook(editionId, { after } = {}) {
   openSheet(`
     <h2>Corriger la fiche</h2>
     <p class="sub">Vos corrections ne seront plus écrasées par la BnF ni les autres sources.</p>
+    ${ed.isbn13 ? '<p><button type="button" class="btn small" id="edit-fetch">Chercher les infos</button></p>' : ''}
     <form id="edit-form" class="form">
       ${fields.map(([k, l, v]) => `<label>${l}<input name="${k}" value="${h(v ?? '')}" maxlength="${EDIT_LIMITS.text}" ${k === 'title' ? `required${provisional ? ` placeholder="${h(ed.title.replace(/\s*\(à compléter\)$/, ''))}"` : ''}` : ''}${k === 'published' ? ' placeholder="2004"' : ''}></label>`).join('')}
       <div class="row">
@@ -3847,6 +3869,9 @@ function openEditBook(editionId, { after } = {}) {
     </form>`);
   const form = $('#edit-form');
   $('[data-act=cancel]', form).onclick = () => (after ? after() : closeSheet());
+  // Des infos trouvées : le formulaire se rouvre avec elles (sinon il reste tel quel, saisie comprise).
+  const find = $('#edit-fetch');
+  if (find) find.onclick = () => fetchInfos(find, ed, (filled) => filled.length && openEditBook(editionId, { after }));
   form.onsubmit = async (e) => {
     e.preventDefault();
     // Titre fait d'espaces, pages ou prix impossibles : refusés ici comme par le serveur. Un champ vidé efface
@@ -5292,9 +5317,11 @@ function openDraftsSheet() {
   if (!list.length) return closeSheet();
   openSheet(`<h2>Fiches à compléter</h2>
     <p class="sub">Rien à faire pour un livre tout juste paru : le serveur le cherche de nouveau chaque jour. Pour un code-barre qui n’est pas un ISBN, l’ISBN est souvent imprimé à l’intérieur, sur la page des mentions légales ; sinon, saisissez le titre.</p>
-    <ul class="list">${list.map(({ ed, owner }) => `<li>${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${ownerBadge(owner)} ${h(ownerName(owner))}${ed.created_at ? `\u00a0· scanné le ${h(frDate(ed.created_at))}` : ''}</div></div>
-      <div class="row-acts"><button class="btn small" data-draft="${h(ed.id)}">Compléter</button></div></li>`).join('')}</ul>`);
+    <ul class="list drafts">${list.map(({ ed, owner }) => `<li>${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${ownerBadge(owner)} ${h(ownerName(owner))}${ed.created_at ? `\u00a0· scanné le ${h(frDate(ed.created_at))}` : ''}</div></div>
+      <div class="row-acts">${ed.isbn13 ? `<button class="btn small primary" data-fetch="${h(ed.id)}">Chercher les infos</button>` : ''}<button class="btn small" data-draft="${h(ed.id)}">Saisir</button></div></li>`).join('')}</ul>`);
   $('#sheet').onclick = (e) => {
+    const f = e.target.closest('[data-fetch]');
+    if (f) return fetchInfos(f, cat.editions.get(f.dataset.fetch), (filled) => filled.length && openDraftsSheet());
     const b = e.target.closest('[data-draft]');
     if (b) openEditBook(b.dataset.draft, { after: openDraftsSheet });
   };

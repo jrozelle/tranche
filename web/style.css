@@ -1763,3 +1763,7 @@ body:has(#sheet:not([hidden])) .toast { top: calc(var(--safe-t) + .8rem); bottom
   .buy-main > .ean, .vals .val-btn { min-height: 44px; }
   .update-bar .btn.small { min-height: 44px; }
 }
+/* Fiches à compléter, sur téléphone : les deux boutons sous le livre, sinon ils écrasent son titre. */
+@media (max-width: 699px) { .list.drafts li { flex-wrap: wrap; } .list.drafts li > div:not(.row-acts) { flex: 1; } .list.drafts .row-acts { flex: 1 0 100%; } .list.drafts .row-acts .btn { flex: 1; } }
+.form .row > label { min-width: 0; }
+.form .row > label > :is(input, select) { width: 100%; min-width: 0; box-sizing: border-box; }

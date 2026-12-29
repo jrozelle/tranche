@@ -209,6 +209,7 @@ pub fn router(state: AppState) -> Router {
             get(cover_candidates).post(cover_from_url).put(cover_upload).layer(axum::extract::DefaultBodyLimit::max(12 << 20)),
         )
         .route("/api/series/{id}/refresh", post(refresh_series))
+        .route("/api/editions/{id}/complete", post(complete_edition))
         .route("/api/export.json", get(export_json).layer(axum::middleware::map_response(no_store)))
         .route("/api/export.csv", get(export_csv).layer(axum::middleware::map_response(no_store)))
         .route("/vignettes/{name}", get(vignette))
@@ -1769,6 +1770,18 @@ async fn cover_upload(auth: Auth, State(st): State<AppState>, Path(id): Path<Str
     auth::require_edit(&auth.role)?;
     let name = st.resolver.save_cover(&st.db, &id, body.to_vec()).await?;
     Ok(Json(json!({ "cover_path": name })))
+}
+
+/// « Chercher les infos » d'une fiche : ce qui s'est rempli.
+async fn complete_edition(auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+    auth::require_edit(&auth.role)?;
+    match crate::libraires::complete_now(&st.db, &st.resolver, &id).await {
+        Ok(filled) => Ok(Json(json!({ "filled": filled })).into_response()),
+        Err(e) => {
+            tracing::info!("infos demandées, {id} : {e:#}");
+            Ok((StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "le libraire ne répond pas pour l’instant, réessayez dans une minute" }))).into_response())
+        }
+    }
 }
 
 async fn refresh_series(auth: Auth, State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
