@@ -214,6 +214,8 @@ a { color: var(--accent); }
   border: 0; background: none; padding: 0; text-align: left; cursor: pointer; color: inherit;
 }
 .card .cv { position: relative; display: block; border-radius: var(--radius); transition: transform .15s ease, box-shadow .15s ease; }
+/* Tactile : pas d'ombre floue sous chaque couverture, à peine visible sur ce fond et coûteuse au défilement. */
+@media (any-pointer: coarse) { .card .cover { box-shadow: none; } }
 .card:hover .cv { transform: translateY(-3px); }
 .card:hover .cover { box-shadow: 0 10px 24px rgb(0 0 0 / .55); }
 .card:focus-visible .cover { outline: 2px solid var(--accent); outline-offset: 3px; }

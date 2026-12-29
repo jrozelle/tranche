@@ -1,11 +1,11 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=77';
-import * as sync from './sync.js?v=77';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=77';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=77';
-import { EDIT_LIMITS, basketView, catalogState, editionChanges, editionFacts, euros, exclusive, forgetRefused, h, parseAmount } from './helpers.js?v=77';
+import * as store from './store.js?v=78';
+import * as sync from './sync.js?v=78';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=78';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=78';
+import { EDIT_LIMITS, basketView, catalogState, editionChanges, editionFacts, euros, exclusive, forgetRefused, h, parseAmount } from './helpers.js?v=78';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -2459,7 +2459,30 @@ function updateStripNav(strip) {
   }
 }
 function afterShelves() {
-  requestAnimationFrame(() => updateStripNav());
+  requestAnimationFrame(() => {
+    updateStripNav();
+    skipFarCards();
+  });
+}
+/** Écrans tactiles : au-delà de deux hauteurs d'écran, étagères et cartes ne sont plus dessinées. Safari parcourt tout
+ * le contenu à chaque mouvement, et des centaines de cartes font saccader un iPad. Chacune garde sa hauteur mesurée :
+ * rien ne bouge, ni pendant le défilement ni au retour d'une fiche. */
+let farCards = null;
+function skipFarCards() {
+  farCards?.disconnect();
+  const els = $$('#lib-results .grid > .card, #lib-results .strip-wrap');
+  for (const el of els) el.style.contentVisibility = el.style.containIntrinsicBlockSize = '';
+  if (!(navigator.maxTouchPoints > 1) || !CSS.supports('content-visibility', 'hidden')) return;
+  farCards = new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting, boundingClientRect: r } of entries) {
+      if (isIntersecting) target.style.contentVisibility = '';
+      else if (r.height) { // 0 : la Bibliothèque est masquée derrière une fiche, on ne touche à rien.
+        target.style.containIntrinsicBlockSize = `${r.height}px`;
+        target.style.contentVisibility = 'hidden';
+      }
+    }
+  }, { root: $('#view-library'), rootMargin: '200% 0px' });
+  for (const el of els) farCards.observe(el);
 }
 
 /**
@@ -6031,7 +6054,12 @@ async function boot() {
   document.addEventListener('scroll', (e) => {
     if (e.target.classList?.contains('strip')) updateStripNav(e.target);
   }, true);
-  window.addEventListener('resize', () => updateStripNav());
+  let resized;
+  window.addEventListener('resize', () => {
+    updateStripNav();
+    clearTimeout(resized);
+    resized = setTimeout(skipFarCards, 200); // iPad tourné : les hauteurs changent, on les remesure.
+  });
   window.addEventListener('online', () => sync.sync());
   // En magasin à deux : le panier commun se met à jour tout seul tant que « À acheter » est à l'écran.
   setInterval(() => {
