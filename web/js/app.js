@@ -1,11 +1,11 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=78';
-import * as sync from './sync.js?v=78';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=78';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=78';
-import { EDIT_LIMITS, basketView, catalogState, editionChanges, editionFacts, euros, exclusive, forgetRefused, h, parseAmount } from './helpers.js?v=78';
+import * as store from './store.js?v=79';
+import * as sync from './sync.js?v=79';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=79';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=79';
+import { EDIT_LIMITS, basketView, catalogState, editionChanges, editionFacts, euros, exclusive, forgetRefused, h, parseAmount } from './helpers.js?v=79';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -5291,7 +5291,7 @@ function openDraftsSheet() {
   const list = draftEditions();
   if (!list.length) return closeSheet();
   openSheet(`<h2>Fiches à compléter</h2>
-    <p class="sub">Ces codes-barres ne sont pas des ISBN : aucun catalogue ne les connaît. L’ISBN est souvent imprimé à l’intérieur, sur la page des mentions légales ; sinon, saisissez le titre.</p>
+    <p class="sub">Rien à faire pour un livre tout juste paru : le serveur le cherche de nouveau chaque jour. Pour un code-barre qui n’est pas un ISBN, l’ISBN est souvent imprimé à l’intérieur, sur la page des mentions légales ; sinon, saisissez le titre.</p>
     <ul class="list">${list.map(({ ed, owner }) => `<li>${cover(ed, 'small')}<div><b>${h(displayTitle(ed))}</b><div class="sub">${ownerBadge(owner)} ${h(ownerName(owner))}${ed.created_at ? `\u00a0· scanné le ${h(frDate(ed.created_at))}` : ''}</div></div>
       <div class="row-acts"><button class="btn small" data-draft="${h(ed.id)}">Compléter</button></div></li>`).join('')}</ul>`);
   $('#sheet').onclick = (e) => {

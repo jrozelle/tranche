@@ -16,6 +16,129 @@ pub struct Details {
     pub collection: Option<String>,
     /// Prix actuel du neuf (première offre neuve de la fiche), en centimes.
     pub price_cents: Option<i64>,
+    /// Titre, série, éditeur et auteurs (nom, rôle) : ne servent qu'à une fiche au titre provisoire.
+    pub title: Option<String>,
+    pub series: Option<(String, String)>,
+    pub publisher: Option<String>,
+    pub people: Vec<(String, String)>,
+}
+
+/// Le texte entre `start` (balise repérée par un attribut) et `end`, sans la balise ouvrante.
+fn inner<'a>(page: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let rest = &page[page.find(start)? + start.len()..];
+    let rest = &rest[rest.find('>')? + 1..];
+    Some(&rest[..rest.find(end)?])
+}
+
+/// Titre d'une fiche, avec sa série quand le site la donne : `<a>Série</a> 3 - Titre`.
+/// Un titre qui ne fait que répéter la série cède la place au sous-titre (« T3 : Le vrai titre »).
+fn title_of(page: &str) -> (Option<String>, Option<(String, String)>) {
+    let Some(h1) = inner(page, "class=\"product-details__title\"", "</h1>") else { return (None, None) };
+    let full = Some(text(h1)).filter(|t| !t.is_empty());
+    let Some((link, rest)) = h1.split_once("</a>") else { return (full, None) };
+    let series = text(link).trim_end_matches(['.', ',']).to_string();
+    let rest = text(rest);
+    let Some((number, title)) = rest.split_once(" - ") else { return (full, None) };
+    let (number, title) = (number.trim(), title.trim());
+    let Ok(n) = number.parse::<u32>() else { return (full, None) };
+    let title = if db::name_key(title) != db::name_key(&series) {
+        title.to_string()
+    } else {
+        inner(page, "class=\"product-details__subtitle\"", "</h2>")
+            .map(text)
+            .map(|t| match t.split_once(':') {
+                Some((t1, name)) if t1.trim().trim_start_matches(['T', 't']).parse::<u32>().is_ok() => name.trim().to_string(),
+                _ => t,
+            })
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("{series}, tome {n}"))
+    };
+    // Le numéro 0 désigne ici un coffret ou un hors-série, pas un tome.
+    (Some(title), (n > 0 && !series.is_empty()).then(|| (series, n.to_string())))
+}
+
+/// « Jewell Lisa » → « Lisa Jewell » : sans page à lui, un auteur est écrit nom d'abord. Le prénom est le dernier
+/// mot, avec les initiales qui le précèdent.
+fn first_name_first(name: &str) -> String {
+    let w: Vec<&str> = name.split_whitespace().collect();
+    if w.len() < 2 {
+        return name.trim().to_string();
+    }
+    let mut k = w.len() - 1;
+    while k > 1 && w[k].trim_end_matches('.').chars().count() == 1 {
+        k -= 1;
+    }
+    w[k..].iter().chain(&w[..k]).copied().collect::<Vec<_>>().join(" ")
+}
+
+/// Auteurs de la fiche : « De X », « Dessins de Y », « Couleurs de Z »… (la page donne ce bloc deux fois).
+fn people_of(page: &str) -> Vec<(String, String)> {
+    const C: &str = "class=\"product-details__author\"";
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut rest = page;
+    while let Some(i) = rest.find(C) {
+        rest = &rest[i + C.len()..];
+        let Some(a) = rest.find('>') else { break };
+        let Some(b) = rest.find("</h2>").into_iter().chain(rest.find("</p>")).min() else { break };
+        if a >= b {
+            continue;
+        }
+        let html = &rest[a + 1..b];
+        let says = text(html.split("<a").next().unwrap_or("")).to_lowercase();
+        let names: Vec<String> = if html.contains("<a") {
+            html.split("<a").skip(1).filter_map(|x| x.split_once('>')).filter_map(|(_, x)| x.split("</a>").next()).map(text).collect()
+        } else {
+            text(html).split([',', '/', ';']).map(first_name_first).collect()
+        };
+        let role = if !html.contains("<a") { "auteur" }
+            else if says.starts_with("dessin") { "dessin" }
+            else if says.starts_with("couleur") { "couleurs" }
+            else if says.starts_with("scénario") { "scenario" }
+            else if says.starts_with("tradu") { "traduction" }
+            else if says.starts_with("illustr") { "illustration" }
+            else if says.starts_with("photo") { "photographie" }
+            else { "auteur" };
+        for n in names {
+            if !n.is_empty() && !out.iter().any(|(x, r)| *x == n && r == role) {
+                out.push((n, role.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Fiche au titre provisoire (« ISBN … (à compléter) ») : le titre, la série, l'éditeur et les auteurs du libraire.
+/// Un titre saisi à la main n'est plus provisoire : il n'est jamais remplacé.
+fn name_draft(c: &mut rusqlite::Connection, id: &str, d: &Details) -> Result<bool> {
+    let Some(title) = &d.title else { return Ok(false) };
+    let tx = c.transaction()?;
+    let n = tx.execute(
+        "UPDATE edition SET title = ?2, publisher = COALESCE(publisher, ?3), sources = json_set(sources, '$.title', 'libraire'), updated_at = ?4
+          WHERE id = ?1 AND title LIKE '% (à compléter)' AND NOT EXISTS (SELECT 1 FROM json_each(locked) WHERE value = 'title')",
+        rusqlite::params![id, title, d.publisher, db::now_ms()],
+    )?;
+    if n == 0 {
+        return Ok(false);
+    }
+    let known: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM edition_contributor WHERE edition_id = ?1 AND deleted_at IS NULL)", [id], |r| r.get(0))?;
+    if !known {
+        for (i, (name, role)) in d.people.iter().enumerate() {
+            db::add_edition_contributor(&tx, id, name, role, i as i64)?;
+        }
+    }
+    let linked: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM series_entry_edition WHERE edition_id = ?1)", [id], |r| r.get(0))?;
+    match &d.series {
+        Some((name, number)) if !linked => {
+            crate::resolve::attach_series(&tx, id, &crate::bnf::SeriesRef { title: name.clone(), number: Some(number.clone()), bnf_id: None })?;
+        }
+        _ => {
+            crate::resolve::attach_by_title(&tx, id)?;
+        }
+    }
+    crate::resolve::align_type(&tx, id)?;
+    tx.commit()?;
+    tracing::info!("fiche complétée chez le libraire : « {title} »");
+    Ok(true)
 }
 
 /// Décode les entités HTML courantes et retire les balises (les <br> deviennent des retours à la ligne).
@@ -114,7 +237,12 @@ pub fn parse(page: &str, isbn13: &str) -> Option<Details> {
         let rest = &page[i + "itemprop=\"datePublished\" datetime=\"".len()..];
         rest.get(..10).filter(|d| d.chars().filter(|c| *c == '-').count() == 2).map(str::to_string)
     });
+    let (title, series) = title_of(page);
     Some(Details {
+        title,
+        series,
+        publisher: row(page, "Éditeur"),
+        people: people_of(page),
         description,
         format: row(page, "Format"),
         dimensions: row(page, "Dimensions"),
@@ -208,22 +336,32 @@ pub async fn current_edition_price(http: &reqwest::Client, title: &str, author: 
 
 /// Complète les fiches (résumé, format, dimensions…) des éditions à ISBN, les livres possédés d'abord.
 /// Ne remplace jamais une valeur déjà renseignée. Renvoie (essayées, complétées).
-pub async fn fill_details(database: &db::Db, http: &reqwest::Client, pace: Duration, limit: usize) -> Result<(usize, usize)> {
-    let todo: Vec<(String, String)> = with_db(database, move |c| {
+/// Une fiche possédée au titre provisoire revient chaque jour, par les catalogues (BnF, Google, Open Library) puis le
+/// libraire : un livre qui vient de paraître y arrive souvent après son achat.
+pub async fn fill_details(database: &db::Db, resolver: &crate::resolve::Resolver, pace: Duration, limit: usize) -> Result<(usize, usize)> {
+    let http = &resolver.http;
+    let todo: Vec<(String, String, bool)> = with_db(database, move |c| {
         let mut q = c.prepare(
-            "SELECT id, isbn13 FROM edition
-              WHERE deleted_at IS NULL AND isbn13 IS NOT NULL AND details_checked_at IS NULL
-              ORDER BY EXISTS (SELECT 1 FROM copy WHERE copy.edition_id = edition.id AND copy.deleted_at IS NULL) DESC, created_at
+            "SELECT id, isbn13, details_checked_at IS NOT NULL FROM edition
+              WHERE deleted_at IS NULL AND isbn13 IS NOT NULL
+                AND (details_checked_at IS NULL
+                     OR title LIKE 'ISBN % (à compléter)' AND details_checked_at < ?2
+                        AND EXISTS (SELECT 1 FROM copy WHERE copy.edition_id = edition.id AND copy.deleted_at IS NULL))
+              ORDER BY title LIKE '% (à compléter)' DESC,
+                       EXISTS (SELECT 1 FROM copy WHERE copy.edition_id = edition.id AND copy.deleted_at IS NULL) DESC, created_at
               LIMIT ?1",
         )?;
-        let rows = q.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = q.query_map([limit as i64, db::now_ms() - 24 * 3600 * 1000], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
     .await?;
     let (mut tried, mut found) = (0, 0);
-    for (id, isbn) in todo {
+    for (id, isbn, again) in todo {
         tokio::time::sleep(pace).await;
         tried += 1;
+        if again && let Err(e) = resolver.resolve(database, &isbn).await {
+            tracing::warn!("fiche provisoire {isbn} : {e:#}");
+        }
         // Le site refuse les rafales (503) : une minute de patience, puis on réessaie une fois.
         let d = match fetch(http, &isbn).await {
             Ok(d) => d,
@@ -250,6 +388,7 @@ pub async fn fill_details(database: &db::Db, http: &reqwest::Client, pace: Durat
                  WHERE id = ?1",
                 rusqlite::params![id, d.description, d.format, d.dimensions, d.pages, d.published, d.collection, db::now_ms(), d.price_cents],
             )?;
+            name_draft(c, &id, &d)?;
             Ok(())
         })
         .await?;
@@ -269,11 +408,12 @@ pub async fn fill_details(database: &db::Db, http: &reqwest::Client, pace: Durat
     Ok((tried, found))
 }
 
-/// Tâche de fond : une fiche toutes les `pace`, une pause d'une heure en cas d'erreur, six heures quand tout est fait.
-pub async fn details_trickle(database: db::Db, http: reqwest::Client, pace: Duration) {
+/// Tâche de fond : une fiche toutes les `pace`, une pause d'une heure en cas d'erreur, dix minutes quand tout est fait
+/// (un coup d'œil à la base seulement : un livre tout juste scanné n'attend pas).
+pub async fn details_trickle(database: db::Db, resolver: crate::resolve::Resolver, pace: Duration) {
     loop {
-        let pause = match fill_details(&database, &http, pace, 100).await {
-            Ok((0, _)) => 6 * 3600,
+        let pause = match fill_details(&database, &resolver, pace, 100).await {
+            Ok((0, _)) => 600,
             Ok((tried, found)) => {
                 tracing::info!("fiches libraires : {found} trouvées sur {tried}");
                 30
@@ -311,6 +451,41 @@ mod tests {
         assert_eq!(d.dimensions.as_deref(), Some("32,1 x 21,2 x 2,8 cm"));
         assert_eq!(d.price_cents, Some(1550));
         assert!(parse(page, "9782000000000").is_none());
+    }
+
+    #[test]
+    fn titre_auteurs_serie() {
+        // Roman, auteur sans page à lui : nom d'abord.
+        let d = parse(r#"<h1 class="product-details__title" itemprop="name"> Le Phare (Collector) </h1>
+          <h2 class="product-details__author" itemprop="author">Martin Alice</h2>
+          <tr><th scope="row">EAN13</th><td itemprop="gtin13">9791026820550</td></tr>
+          <tr><th scope="row">Éditeur</th><td itemprop="publisher"> <a href="/x/">Maison</a> </td></tr>"#, "9791026820550").unwrap();
+        assert_eq!((d.title.as_deref(), d.publisher.as_deref(), &d.series), (Some("Le Phare (Collector)"), Some("Maison"), &None));
+        assert_eq!(d.people, [("Alice Martin".to_string(), "auteur".to_string())]);
+        // Tome d'une série : rôles donnés, bloc répété, titre porté par le sous-titre.
+        let bloc = r##"<h1 class="product-details__title" > <a href="#">La Saga.</a> 2 - La Saga </h1>
+          <h2 class="product-details__subtitle">T2 : Les Hérétiques</h2>
+          <h2 class="product-details__author">De <a href="/p/1/" class="link">Alice Martin</a></h2>
+          <p class="product-details__author">Dessins de <a href="/p/2/" class="link">Bob Durand</a></p>"##;
+        let d = parse(&format!("{bloc}{bloc}<td>9791026820550</td>"), "9791026820550").unwrap();
+        assert_eq!(d.title.as_deref(), Some("Les Hérétiques"));
+        assert_eq!(d.series, Some(("La Saga".into(), "2".into())));
+        assert_eq!(d.people, [("Alice Martin".to_string(), "auteur".to_string()), ("Bob Durand".to_string(), "dessin".to_string())]);
+        assert_eq!(first_name_first("Martin A. B."), "A. B. Martin");
+        assert_eq!(first_name_first("Le Goff Jean"), "Jean Le Goff");
+    }
+
+    /// Le titre provisoire est remplacé une fois ; un titre saisi à la main ne bouge plus.
+    #[test]
+    fn fiche_provisoire_nommee() {
+        let mut c = db::open(std::path::Path::new(":memory:")).unwrap();
+        c.execute("INSERT INTO edition (id, isbn13, title, created_at, updated_at) VALUES ('e', '9791026820550', 'ISBN 9791026820550 (à compléter)', 1, 1)", []).unwrap();
+        let d = Details { title: Some("Le Phare".into()), publisher: Some("Maison".into()), people: vec![("Alice Martin".into(), "auteur".into())], ..Default::default() };
+        assert!(name_draft(&mut c, "e", &d).unwrap());
+        let got: (String, String, String) = c.query_row("SELECT e.title, e.publisher, k.name FROM edition e JOIN edition_contributor x ON x.edition_id = e.id JOIN contributor k ON k.id = x.contributor_id", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(got, ("Le Phare".into(), "Maison".into(), "Alice Martin".into()));
+        c.execute("UPDATE edition SET title = 'À la main'", []).unwrap();
+        assert!(!name_draft(&mut c, "e", &d).unwrap());
     }
 
     /// Une balise encodée dans la page (&lt;img onerror=…&gt;, &#60;…) ne devient jamais une balise stockée.

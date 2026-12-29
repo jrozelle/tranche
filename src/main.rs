@@ -246,7 +246,7 @@ async fn serve(database: db::Db, resolver: resolve::Resolver) -> Result<()> {
     if pace > 0 {
         tokio::spawn(resolver.clone().cover_trickle(database.clone(), std::time::Duration::from_secs(pace)));
         // Fiches détaillées des libraires (résumé, format, dimensions) : un appel toutes les 6 s.
-        tokio::spawn(libraires::details_trickle(database.clone(), resolver.http.clone(), std::time::Duration::from_secs(6)));
+        tokio::spawn(libraires::details_trickle(database.clone(), resolver.clone(), std::time::Duration::from_secs(6)));
         // Prix manquants des livres possédés : une recherche par livre, une seule fois, 20 s entre deux.
         let (r, db) = (resolver.clone(), database.clone());
         tokio::spawn(async move {
