@@ -4,7 +4,7 @@
 
 use crate::{db, resolve::with_db};
 use anyhow::Result;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 #[derive(Debug, Default)]
 pub struct Details {
@@ -113,7 +113,9 @@ fn name_draft(c: &mut rusqlite::Connection, id: &str, d: &Details) -> Result<boo
     let Some(title) = &d.title else { return Ok(false) };
     let tx = c.transaction()?;
     let n = tx.execute(
-        "UPDATE edition SET title = ?2, publisher = COALESCE(publisher, ?3), sources = json_set(sources, '$.title', 'libraire'), updated_at = ?4
+        "UPDATE edition SET title = ?2,
+                publisher = CASE WHEN EXISTS (SELECT 1 FROM json_each(locked) WHERE value = 'publisher') THEN publisher ELSE COALESCE(publisher, ?3) END,
+                sources = json_set(sources, '$.title', 'libraire'), updated_at = ?4
           WHERE id = ?1 AND title LIKE '% (à compléter)' AND NOT EXISTS (SELECT 1 FROM json_each(locked) WHERE value = 'title')",
         rusqlite::params![id, title, d.publisher, db::now_ms()],
     )?;
@@ -212,8 +214,9 @@ fn new_price(page: &str) -> Option<i64> {
     while let Some(i) = rest.find(P) {
         rest = &rest[i + P.len()..];
         let v = &rest[..rest.find('"')?];
-        let block = &rest[..rest.find(P).unwrap_or(rest.len()).min(2000)];
-        if block.contains("NewCondition") {
+        // Dans les 2 000 octets qui suivent : on compare la position, couper là pourrait tomber au milieu d'un « é ».
+        let offer = &rest[..rest.find(P).unwrap_or(rest.len())];
+        if offer.find("NewCondition").is_some_and(|i| i < 2000) {
             let (e, c) = v.split_once('.').unwrap_or((v, "0"));
             let c = format!("{c:0<2}");
             return Some(e.parse::<i64>().ok()? * 100 + c.get(..2)?.parse::<i64>().ok()?).filter(|p| *p > 0);
@@ -264,11 +267,15 @@ pub async fn fetch(http: &reqwest::Client, isbn13: &str) -> Result<Option<Detail
     if res.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    if !res.status().is_success() {
-        anyhow::bail!("leslibraires : {}", res.status());
-    }
-    let page = res.text().await?;
+    // L'erreur garde son code HTTP : `is_outage` distingue un site qui refuse d'une page en panne.
+    let page = res.error_for_status()?.text().await?;
     Ok(parse(&page, isbn13))
+}
+
+/// Le site refuse ou ne répond pas (429, 503, accès refusé, réseau) : insister sur d'autres fiches n'avancerait à rien.
+/// Toute autre erreur (500 sur une page, page illisible…) ne concerne que la fiche demandée.
+fn is_outage(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.status().is_none_or(|s| matches!(s.as_u16(), 401 | 403 | 429 | 503)))
 }
 
 /// Livre épuisé : le prix neuf de l'édition actuelle du même livre (même titre, même auteur), pour une valeur
@@ -334,8 +341,13 @@ pub async fn current_edition_price(http: &reqwest::Client, title: &str, author: 
     Ok(None)
 }
 
-/// Range une fiche de libraire : seuls les champs vides se remplissent.
+/// Range une fiche de libraire : seuls les champs vides se remplissent, jamais un champ corrigé à la main (même vidé).
 fn store(c: &mut rusqlite::Connection, id: &str, d: &Details) -> Result<()> {
+    let locked: String = c.query_row("SELECT locked FROM edition WHERE id = ?1", [id], |r| r.get(0))?;
+    let locked: Vec<String> = serde_json::from_str(&locked).unwrap_or_default();
+    let free = |field: &str| !locked.iter().any(|l| l == field);
+    let pages = d.pages.filter(|_| free("pages"));
+    let published = d.published.as_ref().filter(|_| free("published"));
     c.execute(
         "UPDATE edition SET
             description = COALESCE(description, ?2),
@@ -349,7 +361,7 @@ fn store(c: &mut rusqlite::Connection, id: &str, d: &Details) -> Result<()> {
             details_checked_at = ?8,
             updated_at = ?8
          WHERE id = ?1",
-        rusqlite::params![id, d.description, d.format, d.dimensions, d.pages, d.published, d.collection, db::now_ms(), d.price_cents],
+        rusqlite::params![id, d.description, d.format, d.dimensions, pages, published, d.collection, db::now_ms(), d.price_cents],
     )?;
     name_draft(c, id, d)?;
     Ok(())
@@ -403,13 +415,48 @@ pub async fn complete_now(database: &db::Db, resolver: &crate::resolve::Resolver
     }
 }
 
+/// Une fiche à compléter : édition, ISBN, déjà cherchée.
+type Todo = (String, String, bool);
+
+/// Traite les fiches une par une, chacune dans sa propre tâche : une erreur ou une panique sur l'une est notée dans
+/// `failed` et la suivante passe. Err quand le site refuse ou ne répond pas, ou après trois fiches en erreur de suite
+/// (panne générale probable). Renvoie (essayées, trouvées).
+async fn each_apart<F>(todo: Vec<Todo>, failed: &mut HashMap<String, i64>, work: impl Fn(Todo) -> F) -> Result<(usize, usize)>
+where
+    F: Future<Output = Result<bool>> + Send + 'static,
+{
+    let (mut tried, mut found, mut in_a_row) = (0, 0, 0);
+    for t in todo {
+        tried += 1;
+        let (id, isbn) = (t.0.clone(), t.1.clone());
+        match tokio::spawn(work(t)).await.unwrap_or_else(|panic| Err(panic.into())) {
+            Ok(ok) => {
+                found += ok as usize;
+                in_a_row = 0;
+            }
+            Err(e) if is_outage(&e) => return Err(e),
+            Err(e) => {
+                failed.insert(id, db::now_ms());
+                in_a_row += 1;
+                if in_a_row == 3 {
+                    return Err(e.context("trois fiches en erreur de suite"));
+                }
+                tracing::warn!("fiche libraire {isbn} : {e:#} ; nouvel essai demain");
+            }
+        }
+    }
+    Ok((tried, found))
+}
+
 /// Complète les fiches (résumé, format, dimensions…) des éditions à ISBN, les livres possédés d'abord.
 /// Ne remplace jamais une valeur déjà renseignée. Renvoie (essayées, complétées).
 /// Une fiche possédée au titre provisoire revient chaque jour, par les catalogues (BnF, Google, Open Library) puis le
 /// libraire : un livre qui vient de paraître y arrive souvent après son achat.
-pub async fn fill_details(database: &db::Db, resolver: &crate::resolve::Resolver, pace: Duration, limit: usize) -> Result<(usize, usize)> {
-    let http = &resolver.http;
-    let todo: Vec<(String, String, bool)> = with_db(database, move |c| {
+/// `failed` : fiches en erreur et l'heure de l'échec, laissées de côté un jour pour ne pas revenir toujours en tête.
+pub async fn fill_details(database: &db::Db, resolver: &crate::resolve::Resolver, pace: Duration, limit: usize, failed: &mut HashMap<String, i64>) -> Result<(usize, usize)> {
+    const DAY: i64 = 24 * 3600 * 1000;
+    failed.retain(|_, at| *at > db::now_ms() - DAY);
+    let mut todo: Vec<Todo> = with_db(database, move |c| {
         let mut q = c.prepare(
             "SELECT id, isbn13, details_checked_at IS NOT NULL FROM edition
               WHERE deleted_at IS NULL AND isbn13 IS NOT NULL
@@ -420,32 +467,33 @@ pub async fn fill_details(database: &db::Db, resolver: &crate::resolve::Resolver
                        EXISTS (SELECT 1 FROM copy WHERE copy.edition_id = edition.id AND copy.deleted_at IS NULL) DESC, created_at
               LIMIT ?1",
         )?;
-        let rows = q.query_map([limit as i64, db::now_ms() - 24 * 3600 * 1000], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = q.query_map([limit as i64, db::now_ms() - DAY], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
     .await?;
-    let (mut tried, mut found) = (0, 0);
-    for (id, isbn, again) in todo {
-        tokio::time::sleep(pace).await;
-        tried += 1;
-        if again && let Err(e) = resolver.resolve(database, &isbn).await {
-            tracing::warn!("fiche provisoire {isbn} : {e:#}");
-        }
-        // Le site refuse les rafales (503) : une minute de patience, puis on réessaie une fois.
-        let d = match fetch(http, &isbn).await {
-            Ok(d) => d,
-            Err(_) => {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                fetch(http, &isbn).await?
+    todo.retain(|(id, _, _)| !failed.contains_key(id));
+    let (tried, found) = each_apart(todo, failed, |(id, isbn, again)| {
+        let (database, resolver) = (database.clone(), resolver.clone());
+        async move {
+            tokio::time::sleep(pace).await;
+            if again && let Err(e) = resolver.resolve(&database, &isbn).await {
+                tracing::warn!("fiche provisoire {isbn} : {e:#}");
             }
-        };
-        found += d.is_some() as usize;
-        let d = d.unwrap_or_default();
-        with_db(database, move |c| {
-            store(c, &id, &d)
-        })
-        .await?;
-    }
+            // Le site refuse les rafales (503) : une minute de patience, puis on réessaie une fois.
+            let d = match fetch(&resolver.http, &isbn).await {
+                Ok(d) => d,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    fetch(&resolver.http, &isbn).await?
+                }
+            };
+            let found = d.is_some();
+            let d = d.unwrap_or_default();
+            with_db(&database, move |c| store(c, &id, &d)).await?;
+            Ok(found)
+        }
+    })
+    .await?;
     // Collection, format et résumé arrivés : ils disent souvent le type mieux que la BnF (manga, comics, beau livre…).
     if found > 0 {
         let _ = with_db(database, |c| {
@@ -461,11 +509,12 @@ pub async fn fill_details(database: &db::Db, resolver: &crate::resolve::Resolver
     Ok((tried, found))
 }
 
-/// Tâche de fond : une fiche toutes les `pace`, une pause d'une heure en cas d'erreur, dix minutes quand tout est fait
+/// Tâche de fond : une fiche toutes les `pace`, une pause d'une heure quand le site ne répond plus, dix minutes quand tout est fait
 /// (un coup d'œil à la base seulement : un livre tout juste scanné n'attend pas).
 pub async fn details_trickle(database: db::Db, resolver: crate::resolve::Resolver, pace: Duration) {
+    let mut failed = HashMap::new();
     loop {
-        let pause = match fill_details(&database, &resolver, pace, 100).await {
+        let pause = match fill_details(&database, &resolver, pace, 100, &mut failed).await {
             Ok((0, _)) => 600,
             Ok((tried, found)) => {
                 tracing::info!("fiches libraires : {found} trouvées sur {tried}");
@@ -539,6 +588,91 @@ mod tests {
         assert_eq!(got, ("Le Phare".into(), "Maison".into(), "Alice Martin".into()));
         c.execute("UPDATE edition SET title = 'À la main'", []).unwrap();
         assert!(!name_draft(&mut c, "e", &d).unwrap());
+    }
+
+    /// L'offre est cherchée dans les 2 000 premiers octets : la limite peut tomber au milieu d'un « é ».
+    #[test]
+    fn prix_page_accentuee() {
+        const V: &str = "12.50";
+        for decalage in 0..2 {
+            let page = format!("<meta itemprop=\"price\" content=\"{V}\"/>{}{}", "a".repeat(1980 + decalage), "é".repeat(50));
+            assert_eq!(new_price(&page), None);
+        }
+        let page = format!("<meta itemprop=\"price\" content=\"{V}\"/>{}NewCondition", "é".repeat(500));
+        assert_eq!(new_price(&page), Some(1250));
+    }
+
+    /// Une panique ou une page en erreur ne retient que sa fiche ; un refus du site (503) arrête la série d'essais.
+    #[tokio::test]
+    async fn fiche_en_erreur_a_part() {
+        fn http(status: u16) -> anyhow::Error {
+            let r = axum::http::Response::builder().status(status).body(String::new()).unwrap();
+            reqwest::Response::from(r).error_for_status().unwrap_err().into()
+        }
+        async fn run(plan: &[&'static str], failed: &mut HashMap<String, i64>) -> Result<(usize, usize)> {
+            let todo = plan.iter().enumerate().map(|(i, p)| (format!("{i}"), p.to_string(), false)).collect();
+            each_apart(todo, failed, |(_, what, _)| async move {
+                match what.as_str() {
+                    "panique" => panic!("page illisible (essai)"),
+                    "500" => Err(http(500)),
+                    "503" => Err(http(503)),
+                    _ => Ok(true),
+                }
+            })
+            .await
+        }
+        let mut failed = HashMap::new();
+        assert_eq!(run(&["panique", "500", "ok", "500", "ok"], &mut failed).await.unwrap(), (5, 2));
+        let mut ids: Vec<_> = failed.keys().cloned().collect();
+        ids.sort();
+        assert_eq!(ids, ["0", "1", "3"]);
+        // Site qui refuse : la pause d'une heure, et la fiche garde sa place.
+        failed.clear();
+        assert!(run(&["ok", "503", "ok"], &mut failed).await.is_err());
+        assert!(failed.is_empty());
+        // Tout échoue : panne générale probable, on n'use pas toute la liste.
+        assert!(run(&["500", "500", "500", "500"], &mut failed).await.is_err());
+        assert_eq!(failed.len(), 3);
+    }
+
+    /// Une panique pendant un accès à la base ne condamne pas les suivants.
+    #[tokio::test]
+    async fn base_utilisable_apres_panique() {
+        let base: db::Db = std::sync::Arc::new(std::sync::Mutex::new(db::open(std::path::Path::new(":memory:")).unwrap()));
+        assert!(with_db(&base, |_| -> Result<()> { panic!("essai") }).await.is_err());
+        assert_eq!(with_db(&base, |c| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?)).await.unwrap(), 1);
+    }
+
+    /// Un champ corrigé à la main (verrouillé), même vidé, ne reçoit rien du libraire ; les autres se remplissent.
+    #[test]
+    fn champs_verrouilles() {
+        let mut c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let d = Details {
+            pages: Some(200), published: Some("2020-05-06".into()), publisher: Some("Maison".into()),
+            title: Some("Le Phare".into()), description: Some("Résumé".into()), ..Default::default()
+        };
+        let draft = "ISBN 9791026820550 (à compléter)";
+        for (id, title, published, locked) in [
+            ("verrou", "À la main", "2020", r#"["pages","published"]"#),
+            ("libre", "À la main", "2020", "[]"),
+            ("editeur", draft, "2020", r#"["publisher"]"#),
+        ] {
+            c.execute(
+                "INSERT INTO edition (id, title, published, locked, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 1)",
+                [id, title, published, locked],
+            ).unwrap();
+            store(&mut c, id, &d).unwrap();
+        }
+        type Row = (String, Option<i64>, String, Option<String>, Option<String>);
+        let get = |id: &str| -> Row {
+            c.query_row("SELECT title, pages, published, publisher, description FROM edition WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            }).unwrap()
+        };
+        assert_eq!(get("verrou"), ("À la main".into(), None, "2020".into(), None, Some("Résumé".into())));
+        assert_eq!(get("libre"), ("À la main".into(), Some(200), "2020-05-06".into(), None, Some("Résumé".into())));
+        // Titre provisoire remplacé, mais l'éditeur vidé à la main reste vide.
+        assert_eq!(get("editeur"), ("Le Phare".into(), Some(200), "2020-05-06".into(), None, Some("Résumé".into())));
     }
 
     /// Une balise encodée dans la page (&lt;img onerror=…&gt;, &#60;…) ne devient jamais une balise stockée.

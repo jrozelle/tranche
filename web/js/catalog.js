@@ -138,6 +138,26 @@ export class Catalog {
     return this.copiesByEdition.get(editionId) ?? [];
   }
 
+  /**
+   * Même livre hors série : même titre et sous-titre, et un auteur en commun. Deux tomes numérotés n'en relèvent
+   * pas (des tomes portent parfois tous le même titre) : leur numéro décide.
+   */
+  sameWork(a, b) {
+    const numbered = (id) => this.entriesOf(id).some((e) => !e.out_of_numbering);
+    const t = workTitle(this.editions.get(a));
+    if (!t || t !== workTitle(this.editions.get(b)) || (numbered(a) && numbered(b))) return false;
+    const names = new Set((this.authorsByEdition.get(a) ?? []).map((x) => normalize(x.name)));
+    return (this.authorsByEdition.get(b) ?? []).some((x) => names.has(normalize(x.name)));
+  }
+
+  /** Envie comblée : cette édition est là, ou le livre est arrivé dans une autre édition après qu'on en a eu envie. */
+  wishFilled(w) {
+    const since = (c) => c.created_at >= w.created_at;
+    return this.copiesOf(w.edition_id).length > 0
+      || this.entriesOf(w.edition_id).some((e) => !e.out_of_numbering && this.copiesOfEntry(e.id).some(since))
+      || this.copies.some((c) => since(c) && this.sameWork(w.edition_id, c.edition_id));
+  }
+
   /** Exemplaires d'un tome, toutes éditions confondues. */
   /** Marque « lu » de cette édition pour cette personne, ou null. */
   /** « a_lire », « en_cours » ou null. */
@@ -815,6 +835,9 @@ export class Catalog {
     return null;
   }
 }
+
+/** Titre et sous-titre d'une édition, sans articles : « X - Intégrale » et « X », « l'intégrale » se valent. */
+const workTitle = (ed) => normalize([ed?.title, ed?.subtitle].filter(Boolean).join(' ')).split(' ').filter((w) => !/^(le|la|les|l)$/.test(w)).join(' ');
 
 const SPECIAL_WORDS = /\b(edition (limitee|speciale|collector|luxe|prestige)|dossier special|tirage (de tete|limite)|coffret|luxe)\b/;
 /** Clé d'une personne : son nom de famille (l'import n'a que lui, la BnF a le prénom). */

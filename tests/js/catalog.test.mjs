@@ -246,3 +246,19 @@ test('ligatures en majuscule : Œ et Æ comme œ et æ', () => {
   const c = new Catalog(d, d.year);
   for (const q of ['oedipe', 'œdipe', 'Œdipe', 'OEDIPE']) assert.ok(c.search(q).some((r) => r.edition.id === 'oe1'), q);
 });
+
+test("envie d'un livre hors série : comblée par une autre édition arrivée depuis", () => {
+  const base = Object.fromEntries(['edition', 'contributor', 'edition_contributor', 'series', 'series_entry', 'series_entry_edition', 'copy'].map((t) => [t, []]));
+  const w = { id: 'w', user: 'alice', edition_id: 'a', created_at: 10 };
+  const filled = (copy, extra = {}) => new Catalog({
+    ...base,
+    edition: [{ id: 'a', title: 'Guerre une', subtitle: "l'intégrale" }, { id: 'b', title: 'Guerre Une - Intégrale' }, { id: 'd', title: 'Guerre deux', subtitle: "l'intégrale" }],
+    contributor: [{ id: 'p', name: 'Anne Auteur' }],
+    edition_contributor: ['a', 'b', 'd'].map((e) => ({ id: e, edition_id: e, contributor_id: 'p', role: 'auteur', position: 0 })),
+    copy: [{ id: 'k', owner: 'alice', ...copy }], wish: [w], ...extra,
+  }, 2026).wishFilled(w);
+  assert.equal(filled({ edition_id: 'b', created_at: 20 }), true);
+  assert.equal(filled({ edition_id: 'b', created_at: 5 }), false, 'exemplaire plus ancien que l’envie');
+  assert.equal(filled({ edition_id: 'd', created_at: 20 }), false, 'autre titre du même auteur');
+  assert.equal(filled({ edition_id: 'b', created_at: 20 }, { edition_contributor: [] }), false, 'sans auteur commun');
+});

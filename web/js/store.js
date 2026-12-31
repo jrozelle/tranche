@@ -166,6 +166,24 @@ export async function putPending(table, row) {
   return done(tx);
 }
 
+/**
+ * « Annuler » un ajout : efface les exemplaires donnés de la copie locale, et la fiche provisoire créée avec eux si plus aucun
+ * exemplaire ne s'en sert. Tout le reste de ce qui attend l'envoi (autres ajouts, corrections) reste à l'écran.
+ */
+export async function dropPendingCopies(copyIds) {
+  const db = await open();
+  const tx = db.transaction(['copy', 'edition'], 'readwrite');
+  const [copies, editions] = [tx.objectStore('copy'), tx.objectStore('edition')];
+  const rows = await all(copies);
+  const gone = new Set(rows.filter((c) => copyIds.includes(c.id)));
+  for (const c of gone) copies.delete(c.id);
+  const used = new Set(rows.filter((c) => !gone.has(c)).map((c) => c.edition_id));
+  const orphans = new Set([...gone].map((c) => c.edition_id).filter((id) => id.startsWith('local-') && !used.has(id)));
+  for (const e of await all(editions)) if (orphans.has(e.id)) editions.delete(e.id);
+  return done(tx);
+}
+
+/** Après un envoi : toutes les lignes en attente s'effacent, celles du serveur les remplacent (sync.js seulement). */
 export async function dropPending() {
   const db = await open();
   const tx = db.transaction(TABLES, 'readwrite');

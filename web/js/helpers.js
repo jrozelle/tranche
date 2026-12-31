@@ -84,6 +84,9 @@ export function parseAmount(raw, label = 'Montant') {
   return { error: `${label} : un montant entre 0 et ${(EDIT_LIMITS.priceCents / 100).toLocaleString('fr-FR')} € (par exemple 14,95).` };
 }
 
+/** Champs que la personne a changés dans un formulaire : ceux dont la valeur n'est plus celle de l'ouverture. */
+export const typedFields = (start, now) => Object.fromEntries(Object.entries(now).filter(([k, v]) => v !== start[k]));
+
 /**
  * « Corriger la fiche » : les champs modifiés, nettoyés ({ changed }), ou la première erreur ({ error, field }).
  * Une valeur inchangée n'est pas revérifiée : une date venue d'une source peut avoir une autre forme.

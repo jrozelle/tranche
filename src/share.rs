@@ -141,9 +141,9 @@ pub struct Giver {
 /// Envies encore ouvertes d'une personne : (édition, note), dans l'ordre où elles ont été notées. Comme dans
 /// l'appli, une envie comblée (le livre, ou ce tome arrivé depuis) ne s'affiche plus.
 fn open_wishes(c: &Connection, user: &str) -> Result<Vec<(String, Option<String>)>> {
-    Ok(c
+    let open: Vec<(String, Option<String>, i64)> = c
         .prepare(
-            "SELECT w.edition_id, w.note FROM wish w WHERE w.user = ?1 AND w.deleted_at IS NULL
+            "SELECT w.edition_id, w.note, w.created_at FROM wish w WHERE w.user = ?1 AND w.deleted_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM copy k WHERE k.edition_id = w.edition_id AND k.deleted_at IS NULL)
                AND NOT EXISTS (SELECT 1 FROM series_entry_edition l JOIN series_entry en ON en.id = l.entry_id AND en.out_of_numbering = 0
                                  JOIN series_entry_edition l2 ON l2.entry_id = en.id AND l2.deleted_at IS NULL
@@ -151,8 +151,41 @@ fn open_wishes(c: &Connection, user: &str) -> Result<Vec<(String, Option<String>
                                 WHERE l.edition_id = w.edition_id AND l.deleted_at IS NULL)
              ORDER BY w.created_at",
         )?
-        .query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?)
+        .query_map([user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::with_capacity(open.len());
+    for (edition, note, since) in open {
+        if !same_work_arrived(c, &edition, since)? {
+            out.push((edition, note));
+        }
+    }
+    Ok(out)
+}
+
+/// Le même livre, hors série, est-il arrivé dans une autre édition depuis `since` ? Même titre et sous-titre, un
+/// auteur en commun ; deux tomes numérotés n'en relèvent pas (leur numéro décide). Même règle que `sameWork` (appli).
+fn same_work_arrived(c: &Connection, edition: &str, since: i64) -> Result<bool> {
+    let work = |title: &str, subtitle: Option<&str>| {
+        let key = db::name_key(&format!("{title} {}", subtitle.unwrap_or("")));
+        key.split(' ').filter(|w| !matches!(*w, "le" | "la" | "les" | "l")).collect::<Vec<_>>().join(" ")
+    };
+    let (title, subtitle): (String, Option<String>) =
+        c.query_row("SELECT title, subtitle FROM edition WHERE id = ?1", [edition], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let wanted = work(&title, subtitle.as_deref());
+    let mut arrived = c.prepare(
+        "WITH numbered AS (SELECT l.edition_id FROM series_entry_edition l JOIN series_entry en ON en.id = l.entry_id
+                            WHERE l.deleted_at IS NULL AND en.deleted_at IS NULL AND en.out_of_numbering = 0)
+         SELECT DISTINCT e.title, e.subtitle FROM edition_contributor mine
+           JOIN edition_contributor theirs ON theirs.contributor_id = mine.contributor_id AND theirs.deleted_at IS NULL
+           JOIN edition e ON e.id = theirs.edition_id AND e.deleted_at IS NULL
+           JOIN copy k ON k.edition_id = e.id AND k.deleted_at IS NULL AND k.created_at >= ?2
+          WHERE mine.edition_id = ?1 AND mine.deleted_at IS NULL
+            AND NOT (?1 IN (SELECT edition_id FROM numbered) AND e.id IN (SELECT edition_id FROM numbered))",
+    )?;
+    let titles = arrived
+        .query_map(rusqlite::params![edition, since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(!wanted.is_empty() && titles.iter().any(|(t, s)| work(t, s.as_deref()) == wanted))
 }
 
 /// Les personnes d'un lien d'envies : la cible, ou tout le foyer (lien de famille) qui a au moins une envie ouverte.
@@ -460,7 +493,7 @@ pub fn page_for(
             let rows: Vec<String> = tomes
                 .iter()
                 .map(|(n, t, p, have, cover)| {
-                    let soon = p.as_deref().is_some_and(|p| if p.len() >= 10 { p[..10] > *today } else { p.get(..4).and_then(|y| y.parse::<i64>().ok()).is_some_and(|y| y > year) });
+                    let soon = p.as_deref().is_some_and(|p| if p.len() >= 10 { p.get(..10).is_some_and(|d| d > today.as_str()) } else { p.get(..4).and_then(|y| y.parse::<i64>().ok()).is_some_and(|y| y > year) });
                     let (cls, word) = if *have { ("ok", "Nous l’avons") } else if soon { ("soon", "À paraître") } else { ("miss", "Manque") };
                     format!(
                         r#"<li class="{cls}">{}<div><b>T.{} {}</b><span class="tag">{word}</span></div></li>"#,
@@ -540,6 +573,39 @@ mod tests {
         revoke(&c, &l).unwrap();
         assert!(page(&c, &l).unwrap().is_none());
         assert!(page(&c, "nimporte").unwrap().is_none());
+    }
+
+    /// Livre hors série acheté dans une autre édition : l'envie est comblée ; pas par un autre titre du même auteur,
+    /// ni par un exemplaire plus ancien que l'envie.
+    #[test]
+    fn wish_filled_by_other_edition() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        db::declare_user(&c, "alice", "Alice").unwrap();
+        c.execute_batch(
+            "INSERT INTO edition (id, title, subtitle, created_at, updated_at) VALUES
+               ('a', 'Guerre une', 'l''intégrale', 0, 0), ('b', 'Guerre Une - Intégrale', NULL, 0, 0), ('d', 'Guerre deux', 'l''intégrale', 0, 0);
+             INSERT INTO contributor (id, name, created_at, updated_at) VALUES ('p', 'Anne Auteur', 0, 0);
+             INSERT INTO edition_contributor (id, edition_id, contributor_id, role, created_at, updated_at) VALUES
+               ('1', 'a', 'p', 'auteur', 0, 0), ('2', 'b', 'p', 'auteur', 0, 0), ('3', 'd', 'p', 'auteur', 0, 0);
+             INSERT INTO wish (id, user, edition_id, created_at, updated_at) VALUES ('w', 'alice', 'a', 10, 10);
+             INSERT INTO copy (id, edition_id, owner, status, created_at, updated_at) VALUES
+               ('k1', 'd', 'alice', 'possede', 20, 20), ('k2', 'b', 'alice', 'possede', 5, 5);",
+        )
+        .unwrap();
+        assert_eq!(open_wishes(&c, "alice").unwrap().len(), 1);
+        c.execute("UPDATE copy SET created_at = 20 WHERE id = 'k2'", []).unwrap();
+        assert!(open_wishes(&c, "alice").unwrap().is_empty());
+    }
+
+    /// Une date de parution écrite en toutes lettres (« … dé|but ») est coupée au 10e octet : pas de panique.
+    #[test]
+    fn serie_parution_accentuee() {
+        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        db::declare_user(&c, "alice", "Alice").unwrap();
+        c.execute("INSERT INTO series (id, name, name_key, created_at, updated_at) VALUES ('s', 'Saga', 'saga', 0, 0)", []).unwrap();
+        c.execute("INSERT INTO series_entry (id, series_id, number, sort_key, title, published, created_at, updated_at) VALUES ('t', 's', '1', 1, 'Un', 'paru en début 2001', 0, 0)", []).unwrap();
+        let t = create(&c, "serie", "s", "alice").unwrap();
+        assert!(page(&c, &t).unwrap().unwrap().0.contains("T.1 Un"));
     }
 
     #[test]

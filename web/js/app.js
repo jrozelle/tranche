@@ -1,11 +1,11 @@
 // Tranche. On arrive sur la bibliothèque ; le scanner est un onglet (au centre sur téléphone, dans la barre latérale ailleurs).
 // Les modules sont importés avec la version du service worker : jamais de mélange entre deux versions.
 
-import * as store from './store.js?v=80';
-import * as sync from './sync.js?v=80';
-import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=80';
-import { Scanner, feedback, unlockAudio } from './scanner.js?v=80';
-import { EDIT_LIMITS, basketView, catalogState, editionChanges, editionFacts, euros, exclusive, forgetRefused, h, parseAmount } from './helpers.js?v=80';
+import * as store from './store.js?v=82';
+import * as sync from './sync.js?v=82';
+import { Catalog, bookCode, isbn13, normalize, surname } from './catalog.js?v=82';
+import { Scanner, feedback, unlockAudio } from './scanner.js?v=82';
+import { EDIT_LIMITS, basketView, catalogState, editionChanges, editionFacts, euros, exclusive, forgetRefused, h, parseAmount, typedFields } from './helpers.js?v=82';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -938,7 +938,7 @@ async function assocScan(code, force = false) {
     label: 'Annuler',
     run: async () => {
       if (await sync.unqueue((o) => o.kind === 'confirm_copy' && o.copy_id === c.id)) {
-        // L'exemplaire tel qu'il était (dropPending l'effacerait de la copie locale jusqu'à la prochaine synchro complète).
+        // L'exemplaire tel qu'il était : l'effacer le ferait disparaître jusqu'à la prochaine synchro complète.
         await store.restoreRow('copy', c);
         await reload();
         toast('Association annulée');
@@ -1293,7 +1293,7 @@ async function busy(button, action) {
 async function undoAdd(copyId) {
   const removed = await sync.unqueue((o) => o.kind === 'add_copy' && o.copy_id === copyId);
   if (!removed) await sync.queue({ kind: 'delete_copy', copy_id: copyId });
-  await store.dropPending();
+  await store.dropPendingCopies([copyId]);
   await reload();
   toast('Ajout annulé');
 }
@@ -1429,7 +1429,7 @@ async function inventoryScan(code, v) {
   if (pending && (v.kind === 'owned' || v.kind === 'owned_other')) {
     if (v.edition) await store.putPending('copy', { ...pending, edition_id: v.edition.id, edition_verified: 1, updated_at: Date.now() });
     await sync.queue({ kind: 'confirm_copy', copy_id: pending.id, isbn: v.isbn });
-    item = { isbn: v.isbn, what: 'confirme', copyId: pending.id, title };
+    item = { isbn: v.isbn, what: 'confirme', copyId: pending.id, title, before: pending };
     feedback('owned');
   } else if (v.kind === 'owned' && mine.length) {
     item = { isbn: v.isbn, what: 'deja', title };
@@ -1486,11 +1486,12 @@ async function undoBurst() {
   if (last.what === 'ajoute' || last.what === 'attente') {
     const removed = await sync.unqueue((o) => o.kind === 'add_copy' && o.copy_id === last.copyId);
     if (!removed) await sync.queue({ kind: 'delete_copy', copy_id: last.copyId });
+    await store.dropPendingCopies([last.copyId]);
   } else if (last.what === 'confirme') {
     const removed = await sync.unqueue((o) => o.kind === 'confirm_copy' && o.copy_id === last.copyId);
+    if (removed && last.before) await store.restoreRow('copy', last.before); // l'exemplaire tel qu'il était
     if (!removed) toast('Déjà envoyé : corrigez depuis la fiche du livre');
   }
-  await store.dropPending();
   await reload();
   updateInventoryBar();
   toast(`« ${h(last.title)} » retiré de la rafale`);
@@ -2464,23 +2465,36 @@ function afterShelves() {
     skipFarCards();
   });
 }
-/** Écrans tactiles : au-delà de deux hauteurs d'écran, étagères et cartes ne sont plus dessinées. Safari parcourt tout
- * le contenu à chaque mouvement, et des centaines de cartes font saccader un iPad. Chacune garde sa hauteur mesurée :
- * rien ne bouge, ni pendant le défilement ni au retour d'une fiche. */
+/** Écrans tactiles : au-delà de deux hauteurs d'écran, les cartes ne sont plus dessinées. Safari parcourt tout le
+ * contenu à chaque mouvement, et des centaines de cartes font saccader un iPad. Chacune garde sa hauteur mesurée :
+ * rien ne bouge, ni pendant le défilement ni au retour d'une fiche. Leur texte sort alors de l'arbre d'accessibilité
+ * (« auto » n'y change rien) : aria-label dit leur nom, le même que celui tiré du texte. La recherche dans la page ne
+ * les trouve pas : « auto » le permettrait, pour 8 % de travail en plus au défilement (Chromium, processeur ralenti). */
 let farCards = null;
+/** Nom accessible d'une carte, tiré de son texte comme le ferait le navigateur (voir card()). */
+const cardName = (card) => $$('.t, .a, .sr-only', card).map((x) => x.textContent.trim()).join(' ');
+const drawCard = (card) => (card.style.contentVisibility = card.style.containIntrinsicBlockSize = '');
 function skipFarCards() {
   farCards?.disconnect();
   const els = $$('#lib-results .grid > .card, #lib-results .strip-wrap');
-  for (const el of els) el.style.contentVisibility = el.style.containIntrinsicBlockSize = '';
+  // Une étagère est suivie d'un bloc, mais ce sont ses cartes qu'on saute : elles restent des boutons nommés.
+  const cardsOf = (el) => (el.matches('.card') ? [el] : $$('.card', el));
+  const cards = els.flatMap(cardsOf);
+  cards.forEach(drawCard);
   if (!(navigator.maxTouchPoints > 1) || !CSS.supports('content-visibility', 'hidden')) return;
+  for (const card of cards) card.setAttribute('aria-label', cardName(card));
   farCards = new IntersectionObserver((entries) => {
+    const far = [];
     for (const { target, isIntersecting, boundingClientRect: r } of entries) {
-      if (isIntersecting) target.style.contentVisibility = '';
-      else if (r.height) { // 0 : la Bibliothèque est masquée derrière une fiche, on ne touche à rien.
-        target.style.containIntrinsicBlockSize = `${r.height}px`;
-        target.style.contentVisibility = 'hidden';
-      }
+      if (isIntersecting) cardsOf(target).forEach(drawCard);
+      else if (r.height) far.push(...cardsOf(target)); // 0 : la Bibliothèque est masquée derrière une fiche, on ne touche à rien.
     }
+    // Toutes les mesures avant la première écriture : une seule mise en page.
+    const heights = far.map((card) => card.getBoundingClientRect().height);
+    far.forEach((card, i) => {
+      card.style.containIntrinsicBlockSize = `${heights[i]}px`;
+      card.style.contentVisibility = 'hidden';
+    });
   }, { root: $('#view-library'), rootMargin: '200% 0px' });
   for (const el of els) farCards.observe(el);
 }
@@ -3131,7 +3145,7 @@ async function addTiles(entryIds, owner = me, editionId = null, onUndo = null) {
       for (const id of added) {
         if (!(await sync.unqueue((o) => o.kind === 'add_copy' && o.copy_id === id))) await sync.queue({ kind: 'delete_copy', copy_id: id });
       }
-      await store.dropPending();
+      await store.dropPendingCopies(added);
       onUndo?.();
       await sync.sync();
       await reload();
@@ -3842,7 +3856,7 @@ async function fetchInfos(btn, ed, done) {
   btn.textContent = 'Chercher les infos';
 }
 
-function openEditBook(editionId, { after } = {}) {
+function openEditBook(editionId, { after, typed = {} } = {}) {
   const ed = cat.editions.get(editionId);
   // Titre provisoire (« Code-barre … (à compléter) ») : champ vide, le code reste visible en indication.
   const provisional = PROVISIONAL.test(ed.title ?? '');
@@ -3869,9 +3883,12 @@ function openEditBook(editionId, { after } = {}) {
     </form>`);
   const form = $('#edit-form');
   $('[data-act=cancel]', form).onclick = () => (after ? after() : closeSheet());
-  // Des infos trouvées : le formulaire se rouvre avec elles (sinon il reste tel quel, saisie comprise).
+  // Des infos trouvées : le formulaire se rouvre avec elles, sauf dans les champs que la personne avait changés.
+  const values = () => Object.fromEntries(new FormData(form));
+  const start = values();
+  for (const [k, v] of Object.entries(typed)) form.elements[k].value = v;
   const find = $('#edit-fetch');
-  if (find) find.onclick = () => fetchInfos(find, ed, (filled) => filled.length && openEditBook(editionId, { after }));
+  if (find) find.onclick = () => fetchInfos(find, ed, (filled) => filled.length && openEditBook(editionId, { after, typed: typedFields(start, values()) }));
   form.onsubmit = async (e) => {
     e.preventDefault();
     // Titre fait d'espaces, pages ou prix impossibles : refusés ici comme par le serveur. Un champ vidé efface
@@ -4852,13 +4869,10 @@ async function wishByIsbn(isbn, who = me) {
 
 /** Envies encore à combler (personne n'a ce livre ni ce tome), par personne. */
 function openWishes() {
-  // Comblée : cette édition est là, ou le tome est arrivé (autre édition) après qu'on en a eu envie.
-  const owned = (w) => cat.copiesOf(w.edition_id).length
-    || cat.entriesOf(w.edition_id).some((e) => !e.out_of_numbering && cat.copiesOfEntry(e.id).some((c) => c.created_at >= w.created_at));
   const by = new Map();
   for (const w of cat.wishes) {
     const ed = cat.editions.get(w.edition_id);
-    if (!ed || owned(w)) continue;
+    if (!ed || cat.wishFilled(w)) continue;
     (by.get(w.user) ?? by.set(w.user, []).get(w.user)).push({ w, ed });
   }
   return by;

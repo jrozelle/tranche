@@ -19,7 +19,9 @@ pub async fn with_db<T: Send + 'static>(
 ) -> Result<T> {
     let db = db.clone();
     tokio::task::spawn_blocking(move || {
-        let mut conn = db.lock().map_err(|_| anyhow::anyhow!("verrou de base empoisonné"))?;
+        // Une panique pendant un accès précédent a annulé sa transaction : la connexion reste bonne. Refuser le verrou
+        // rendrait toute l'appli inutilisable jusqu'au redémarrage.
+        let mut conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         f(&mut conn)
     })
     .await?

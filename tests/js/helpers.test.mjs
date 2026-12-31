@@ -1,7 +1,7 @@
 // Règles de l'interface sans DOM (web/js/helpers.js) : échappement, saisies, panier, état de chargement.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { basketView, catalogState, editionChanges, editionFacts, exclusive, forgetRefused, h, parseAmount } from '../../web/js/helpers.js';
+import { basketView, catalogState, editionChanges, editionFacts, exclusive, forgetRefused, h, parseAmount, typedFields } from '../../web/js/helpers.js';
 
 test('h échappe le HTML, attributs compris', () => {
   assert.equal(h(`<img src=x onerror="alert('x')">&`), '&lt;img src=x onerror=&quot;alert(&#39;x&#39;)&quot;&gt;&amp;');
@@ -124,4 +124,10 @@ test('parseAmount : un seul analyseur de montant, mêmes bornes que le serveur',
   assert.deepEqual(parseAmount('1 499,00'), { cents: 149900 });
   assert.deepEqual(parseAmount('5000'), { cents: 500000 });
   for (const bad of ['-5', '1e6', '5000,01', '1.499,00', 'abc', '12,345', '+3']) assert.ok(parseAmount(bad, 'Prix payé').error?.startsWith('Prix payé : un montant entre 0 et'), bad);
+});
+
+test('« Chercher les infos » : seuls les champs changés par la personne sont gardés, vidés compris', () => {
+  const ouverture = { title: '', subtitle: '', pages: '48', published: '2004' };
+  assert.deepEqual(typedFields(ouverture, { title: 'Tapé', subtitle: '', pages: '', published: '2004' }), { title: 'Tapé', pages: '' });
+  assert.deepEqual(typedFields(ouverture, { ...ouverture }), {});
 });
